@@ -19,25 +19,6 @@ const TWIPS: f64 = 20.0;
 const KEY_PLAIN: &str = "9728";
 const KEY_MOTION: &str = "22017";
 const KEY_SHAPE: &str = "17922";
-const EASE_IN: Easing = Easing {
-    x1: 0.42,
-    y1: 0.0,
-    x2: 1.0,
-    y2: 1.0,
-};
-const EASE_OUT: Easing = Easing {
-    x1: 0.0,
-    y1: 0.0,
-    x2: 0.58,
-    y2: 1.0,
-};
-const EASE_IN_OUT: Easing = Easing {
-    x1: 0.42,
-    y1: 0.0,
-    x2: 0.58,
-    y2: 1.0,
-};
-
 #[derive(Debug)]
 pub struct Import {
     pub doc: Document,
@@ -939,7 +920,7 @@ fn easing(frame: &Element, notes: &mut Notes) -> Easing {
         if curve.len() == 4 && curve[0] == (0.0, 0.0) && curve[3] == (1.0, 1.0) &&
             curve[1..3].iter().all(|(x, y)| (0.0..=1.0).contains(x) && (-1.0..=2.0).contains(y))
         {
-            return Easing { x1: curve[1].0, y1: curve[1].1, x2: curve[2].0, y2: curve[2].1 };
+            return Easing { method: None, x1: curve[1].0, y1: curve[1].1, x2: curve[2].0, y2: curve[2].1 };
         }
         notes.easing += 1;
         return Easing::linear();
@@ -959,18 +940,10 @@ fn easing(frame: &Element, notes: &mut Notes) -> Easing {
 }
 
 fn preset(method: &str) -> Option<Easing> {
-    if method.ends_with("InOut") {
-        return Some(EASE_IN_OUT);
-    }
-    if method.ends_with("In") {
-        return Some(EASE_IN);
-    }
-    if method.ends_with("Out") {
-        return Some(EASE_OUT);
-    }
-    match method.to_ascii_lowercase().as_str() {
+    match method {
         "linear" | "none" => Some(Easing::linear()),
-        _ => None,
+        _ => serde_json::from_value::<crate::document::EasingMethod>(serde_json::Value::String(method.to_string()))
+            .ok().map(|method| Easing { method: Some(method), ..Easing::linear() }),
     }
 }
 
@@ -2164,7 +2137,7 @@ mod tests {
         let layer = &doc.scenes[0].layers[0];
         assert!(layer.keys[0].tween);
         assert!(!layer.keys[1].tween);
-        assert_eq!(layer.keys[0].easing, EASE_OUT);
+        assert_eq!(layer.keys[0].easing.method, Some(crate::document::EasingMethod::CircOut));
         assert!(layer.keys[1].easing == Easing::linear());
     }
 

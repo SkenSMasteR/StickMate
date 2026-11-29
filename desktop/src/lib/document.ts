@@ -717,7 +717,43 @@ export interface Transform {
   opacity: number;
 }
 
+export type EasingMethod = `${"quad" | "cubic" | "quart" | "quint" | "sine" | "circ" | "expo" | "back" | "bounce" | "elastic"}${"In" | "Out" | "InOut"}`;
+
+export const easingMethods: EasingMethod[] = [
+  "quadIn",
+  "quadOut",
+  "quadInOut",
+  "cubicIn",
+  "cubicOut",
+  "cubicInOut",
+  "quartIn",
+  "quartOut",
+  "quartInOut",
+  "quintIn",
+  "quintOut",
+  "quintInOut",
+  "sineIn",
+  "sineOut",
+  "sineInOut",
+  "circIn",
+  "circOut",
+  "circInOut",
+  "expoIn",
+  "expoOut",
+  "expoInOut",
+  "backIn",
+  "backOut",
+  "backInOut",
+  "bounceIn",
+  "bounceOut",
+  "bounceInOut",
+  "elasticIn",
+  "elasticOut",
+  "elasticInOut",
+];
+
 export interface Easing {
+  method?: EasingMethod;
   x1: number;
   y1: number;
   x2: number;
@@ -736,7 +772,7 @@ export const easingPresets: Array<{ id: EasingPresetId; easing: Easing }> = [
 ];
 
 export function isLinearEasing(easing: Easing): boolean {
-  return easing.x1 === easing.y1 && easing.x2 === easing.y2;
+  return !easing.method && easing.x1 === easing.y1 && easing.x2 === easing.y2;
 }
 
 export function clampEasing(easing: Easing): Easing {
@@ -745,6 +781,7 @@ export function clampEasing(easing: Easing): Easing {
     return { ...linearEasing };
   }
   return {
+    ...(easing.method && easingMethods.includes(easing.method) ? { method: easing.method } : {}),
     x1: Math.min(1, Math.max(0, easing.x1)),
     y1: Math.min(2, Math.max(-1, easing.y1)),
     x2: Math.min(1, Math.max(0, easing.x2)),
@@ -754,6 +791,7 @@ export function clampEasing(easing: Easing): Easing {
 
 export function sameEasing(left: Easing, right: Easing): boolean {
   return (
+    left.method === right.method &&
     left.x1 === right.x1 &&
     left.y1 === right.y1 &&
     left.x2 === right.x2 &&
@@ -801,12 +839,56 @@ function curveUnit(x1: number, x2: number, target: number): number {
   return (low + high) / 2;
 }
 
+function namedEaseIn(family: string, t: number, combined: boolean): number {
+  switch (family) {
+    case "quad": return t ** 2;
+    case "cubic": return t ** 3;
+    case "quart": return t ** 4;
+    case "quint": return t ** 5;
+    case "sine": return 1 - Math.cos(t * Math.PI / 2);
+    case "circ": return 1 - Math.sqrt(Math.max(0, 1 - t * t));
+    case "expo": return 2 ** (10 * (t - 1));
+    case "back": {
+      const amount = combined ? 1.7 * 1.525 : 1.7;
+      return t * t * ((amount + 1) * t - amount);
+    }
+    case "bounce": {
+      const u = 1 - t;
+      const [offset, height] = u < 1 / 2.75 ? [0, 0]
+        : u < 2 / 2.75 ? [1.5 / 2.75, 0.75]
+        : u < 2.5 / 2.75 ? [2.25 / 2.75, 0.9375]
+        : [2.625 / 2.75, 0.984375];
+      return 1 - (7.5625 * (u - offset) ** 2 + height);
+    }
+    case "elastic": {
+      const period = combined ? 0.45 : 0.3;
+      return -(2 ** (10 * (t - 1))) * Math.sin((t - 1 - period / 4) * 2 * Math.PI / period);
+    }
+    default: return t;
+  }
+}
+
+function namedEaseProgress(t: number, method: EasingMethod): number {
+  if (method.endsWith("InOut")) {
+    const family = method.slice(0, -5);
+    return t < 0.5 ? namedEaseIn(family, t * 2, true) / 2
+      : 1 - namedEaseIn(family, (1 - t) * 2, true) / 2;
+  }
+  if (method.endsWith("Out")) {
+    return 1 - namedEaseIn(method.slice(0, -3), 1 - t, false);
+  }
+  return namedEaseIn(method.slice(0, -2), t, false);
+}
+
 export function easeProgress(t: number, easing: Easing | null | undefined): number {
   if (t <= 0) {
     return 0;
   }
   if (t >= 1) {
     return 1;
+  }
+  if (easing?.method && easingMethods.includes(easing.method)) {
+    return namedEaseProgress(t, easing.method);
   }
   if (!easing || isLinearEasing(easing)) {
     return t;

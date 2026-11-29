@@ -482,6 +482,8 @@
   "easing.easeOut": "Забавување",
   "easing.easeInOut": "Забрзување и забавување",
   "easing.custom": "Прилагодено",
+  "easing.animateMethod": "Animate олеснување",
+  "easing.bezier": "Безјерова крива",
   "easing.handle1": "Рачка 1",
   "easing.handle2": "Рачка 2",
   "panel.tools": "Алатки",

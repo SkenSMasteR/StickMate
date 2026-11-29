@@ -1469,7 +1469,132 @@ impl Transform {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EasingMethod {
+    QuadIn,
+    QuadOut,
+    QuadInOut,
+    CubicIn,
+    CubicOut,
+    CubicInOut,
+    QuartIn,
+    QuartOut,
+    QuartInOut,
+    QuintIn,
+    QuintOut,
+    QuintInOut,
+    SineIn,
+    SineOut,
+    SineInOut,
+    CircIn,
+    CircOut,
+    CircInOut,
+    ExpoIn,
+    ExpoOut,
+    ExpoInOut,
+    BackIn,
+    BackOut,
+    BackInOut,
+    BounceIn,
+    BounceOut,
+    BounceInOut,
+    ElasticIn,
+    ElasticOut,
+    ElasticInOut,
+}
+
+impl EasingMethod {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::QuadIn => "quadIn",
+            Self::QuadOut => "quadOut",
+            Self::QuadInOut => "quadInOut",
+            Self::CubicIn => "cubicIn",
+            Self::CubicOut => "cubicOut",
+            Self::CubicInOut => "cubicInOut",
+            Self::QuartIn => "quartIn",
+            Self::QuartOut => "quartOut",
+            Self::QuartInOut => "quartInOut",
+            Self::QuintIn => "quintIn",
+            Self::QuintOut => "quintOut",
+            Self::QuintInOut => "quintInOut",
+            Self::SineIn => "sineIn",
+            Self::SineOut => "sineOut",
+            Self::SineInOut => "sineInOut",
+            Self::CircIn => "circIn",
+            Self::CircOut => "circOut",
+            Self::CircInOut => "circInOut",
+            Self::ExpoIn => "expoIn",
+            Self::ExpoOut => "expoOut",
+            Self::ExpoInOut => "expoInOut",
+            Self::BackIn => "backIn",
+            Self::BackOut => "backOut",
+            Self::BackInOut => "backInOut",
+            Self::BounceIn => "bounceIn",
+            Self::BounceOut => "bounceOut",
+            Self::BounceInOut => "bounceInOut",
+            Self::ElasticIn => "elasticIn",
+            Self::ElasticOut => "elasticOut",
+            Self::ElasticInOut => "elasticInOut",
+        }
+    }
+
+    fn progress(self, t: f64) -> f64 {
+        let name = self.name();
+        if let Some(family) = name.strip_suffix("InOut") {
+            if t < 0.5 {
+                named_ease_in(family, t * 2.0, true) / 2.0
+            } else {
+                1.0 - named_ease_in(family, (1.0 - t) * 2.0, true) / 2.0
+            }
+        } else if let Some(family) = name.strip_suffix("Out") {
+            1.0 - named_ease_in(family, 1.0 - t, false)
+        } else {
+            named_ease_in(name.strip_suffix("In").unwrap_or(name), t, false)
+        }
+    }
+}
+
+fn bounce_out(t: f64) -> f64 {
+    let (offset, height) = if t < 1.0 / 2.75 {
+        (0.0, 0.0)
+    } else if t < 2.0 / 2.75 {
+        (1.5 / 2.75, 0.75)
+    } else if t < 2.5 / 2.75 {
+        (2.25 / 2.75, 0.9375)
+    } else {
+        (2.625 / 2.75, 0.984375)
+    };
+    7.5625 * (t - offset).powi(2) + height
+}
+
+fn named_ease_in(family: &str, t: f64, combined: bool) -> f64 {
+    match family {
+        "quad" => t.powi(2),
+        "cubic" => t.powi(3),
+        "quart" => t.powi(4),
+        "quint" => t.powi(5),
+        "sine" => 1.0 - (t * std::f64::consts::FRAC_PI_2).cos(),
+        "circ" => 1.0 - (1.0 - t * t).max(0.0).sqrt(),
+        "expo" => 2.0_f64.powf(10.0 * (t - 1.0)),
+        "back" => {
+            let amount = if combined { 1.7 * 1.525 } else { 1.7 };
+            t * t * ((amount + 1.0) * t - amount)
+        }
+        "bounce" => 1.0 - bounce_out(1.0 - t),
+        "elastic" => {
+            let period = if combined { 0.45 } else { 0.3 };
+            -2.0_f64.powf(10.0 * (t - 1.0)) *
+                ((t - 1.0 - period / 4.0) * std::f64::consts::TAU / period).sin()
+        }
+        _ => t,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Easing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<EasingMethod>,
     #[serde(default = "Easing::linear_x1")]
     pub x1: f64,
     #[serde(default = "Easing::linear_y1")]
@@ -1483,6 +1608,7 @@ pub struct Easing {
 impl Easing {
     pub fn linear() -> Self {
         Self {
+            method: None,
             x1: 0.0,
             y1: 0.0,
             x2: 1.0,
@@ -1507,7 +1633,7 @@ impl Easing {
     }
 
     fn is_linear(self) -> bool {
-        self.x1 == self.y1 && self.x2 == self.y2
+        self.method.is_none() && self.x1 == self.y1 && self.x2 == self.y2
     }
 
     fn sanitized(self) -> Self {
@@ -1516,6 +1642,7 @@ impl Easing {
             return Self::linear();
         }
         Self {
+            method: self.method,
             x1: self.x1.clamp(0.0, 1.0),
             y1: self.y1.clamp(-1.0, 2.0),
             x2: self.x2.clamp(0.0, 1.0),
@@ -1572,6 +1699,9 @@ pub fn ease_progress(t: f64, easing: Easing) -> f64 {
     }
     if t >= 1.0 {
         return 1.0;
+    }
+    if let Some(method) = easing.method {
+        return method.progress(t);
     }
     if easing.is_linear() {
         return t;
@@ -5664,10 +5794,26 @@ mod tests {
 
     fn ease_in() -> Easing {
         Easing {
+            method: None,
             x1: 0.42,
             y1: 0.0,
             x2: 1.0,
             y2: 1.0,
+        }
+    }
+
+    #[test]
+    fn animate_easing_matches_reference_samples() {
+        let samples: std::collections::HashMap<String, Vec<f64>> = serde_json::from_str(
+            include_str!("../../src/test/animate-easing-samples.json")
+        ).unwrap();
+        for (name, values) in samples {
+            let method: EasingMethod = serde_json::from_value(serde_json::Value::String(name.clone())).unwrap();
+            let easing = Easing { method: Some(method), ..Easing::linear() };
+            for (index, expected) in values.iter().enumerate() {
+                let actual = ease_progress(index as f64 / 8.0, easing);
+                assert!((actual - expected).abs() < 1e-9, "{name} at {index}: {actual} != {expected}");
+            }
         }
     }
 
@@ -5684,6 +5830,7 @@ mod tests {
             assert_eq!(ease_progress(t, linear), t);
         }
         let mirrored = Easing {
+            method: None,
             x1: 0.5,
             y1: 0.5,
             x2: 0.8,
@@ -5711,6 +5858,7 @@ mod tests {
     #[test]
     fn overshoot_curve_passes_the_transform_and_holds_the_shapes() {
         let back = Easing {
+            method: None,
             x1: 0.34,
             y1: 1.56,
             x2: 0.64,
@@ -5775,6 +5923,7 @@ mod tests {
     #[test]
     fn easing_control_points_are_clamped() {
         let clamped = Easing {
+            method: None,
             x1: -2.0,
             y1: 5.0,
             x2: 3.0,
@@ -5784,6 +5933,7 @@ mod tests {
         assert_eq!(
             clamped,
             Easing {
+                method: None,
                 x1: 0.0,
                 y1: 2.0,
                 x2: 1.0,
@@ -5792,6 +5942,7 @@ mod tests {
         );
         assert_eq!(
             Easing {
+                method: None,
                 x1: f64::NAN,
                 y1: 0.4,
                 x2: 0.6,
@@ -5811,6 +5962,7 @@ mod tests {
                 0,
                 true,
                 Some(Easing {
+                    method: None,
                     x1: -1.0,
                     y1: 4.0,
                     x2: 2.0,
@@ -5821,6 +5973,7 @@ mod tests {
         assert_eq!(
             fixture.target(&edited).keys[0].easing,
             Easing {
+                method: None,
                 x1: 0.0,
                 y1: 2.0,
                 x2: 1.0,
@@ -5935,6 +6088,7 @@ mod tests {
         assert_eq!(
             partial.easing,
             Easing {
+                method: None,
                 x1: 0.42,
                 y1: 0.0,
                 x2: 1.0,

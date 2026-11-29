@@ -78,6 +78,47 @@
     return (low + high) / 2;
   }
 
+  function namedEaseIn(family, t, combined) {
+    switch (family) {
+      case "quad": return t ** 2;
+      case "cubic": return t ** 3;
+      case "quart": return t ** 4;
+      case "quint": return t ** 5;
+      case "sine": return 1 - Math.cos(t * Math.PI / 2);
+      case "circ": return 1 - Math.sqrt(Math.max(0, 1 - t * t));
+      case "expo": return 2 ** (10 * (t - 1));
+      case "back": {
+        const amount = combined ? 1.7 * 1.525 : 1.7;
+        return t * t * ((amount + 1) * t - amount);
+      }
+      case "bounce": {
+        const u = 1 - t;
+        const [offset, height] = u < 1 / 2.75 ? [0, 0]
+          : u < 2 / 2.75 ? [1.5 / 2.75, 0.75]
+          : u < 2.5 / 2.75 ? [2.25 / 2.75, 0.9375]
+          : [2.625 / 2.75, 0.984375];
+        return 1 - (7.5625 * (u - offset) ** 2 + height);
+      }
+      case "elastic": {
+        const period = combined ? 0.45 : 0.3;
+        return -(2 ** (10 * (t - 1))) * Math.sin((t - 1 - period / 4) * 2 * Math.PI / period);
+      }
+      default: return t;
+    }
+  }
+
+  function namedEaseProgress(t, method) {
+    if (method.endsWith("InOut")) {
+      const family = method.slice(0, -5);
+      return t < 0.5 ? namedEaseIn(family, t * 2, true) / 2
+        : 1 - namedEaseIn(family, (1 - t) * 2, true) / 2;
+    }
+    if (method.endsWith("Out")) {
+      return 1 - namedEaseIn(method.slice(0, -3), 1 - t, false);
+    }
+    return namedEaseIn(method.slice(0, -2), t, false);
+  }
+
   function easeProgress(t, easing) {
     if (t <= 0) {
       return 0;
@@ -86,6 +127,9 @@
       return 1;
     }
     const curve = easing || LINEAR_EASING;
+    if (typeof curve.method === "string") {
+      return namedEaseProgress(t, curve.method);
+    }
     if (curve.x1 === curve.y1 && curve.x2 === curve.y2) {
       return t;
     }

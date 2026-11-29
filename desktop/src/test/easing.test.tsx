@@ -3,6 +3,7 @@ import { describe, expect, test, vi } from "vitest";
 import { act, fireEvent, screen, within } from "@testing-library/react";
 import en from "@/i18n/en.json";
 import source from "@/export/runtime.js?raw";
+import animateSamples from "./animate-easing-samples.json";
 import {
   clampEasing,
   docDraw,
@@ -13,6 +14,7 @@ import {
   easeProgress,
   easingPresets,
   linearEasing,
+  easingMethods,
   sameEasing
 } from "@/lib/document";
 import type {
@@ -45,6 +47,36 @@ const springy: Easing = { x1: 0.34, y1: 1.56, x2: 0.64, y2: 1 };
 const half = 0.3153568125058931;
 const presetIds = ["linear", "easeIn", "easeOut", "easeInOut", "custom"];
 const still: Transform = { x: 0, y: 0, rotation: 0, scale: 1, opacity: 1 };
+
+test.each(Object.entries(animateSamples))("Animate %s matches reference timing in editor and export", (name, samples) => {
+  const method = easingMethods.find((value) => value === name)!;
+  const easing = { ...linearEasing, method };
+  recordCanvas();
+  const layer = animated(easing);
+  layer.keys[1].frame = 80;
+  layer.length = 81;
+  const player = StickMate.load({
+    width: 800, height: 600, fps: 24, scale: 1, startFrame: 0, endFrame: null,
+    loop: false, scenes: [{ layers: [layer] }]
+  });
+  player.mount(document.createElement("canvas"));
+  for (const [index, expected] of samples.entries()) {
+    expect(easeProgress(index / 8, easing)).toBeCloseTo(expected, 9);
+    log = [];
+    player.seek(index * 10);
+    const translation = log.find((entry) => entry[1] === "translate");
+    expect(Number(translation?.[2])).toBeCloseTo(200 * expected, 7);
+  }
+  player.pause();
+});
+
+test("exponential timing and named easing survive sanitizing", () => {
+  expect(easeProgress(0.5, { ...linearEasing, method: "expoIn" })).toBeCloseTo(1 / 32);
+  expect(easeProgress(0.5, { ...linearEasing, method: "expoOut" })).toBeCloseTo(31 / 32);
+  expect(easeProgress(0.5, { ...linearEasing, method: "expoInOut" })).toBeCloseTo(0.5);
+  expect(clampEasing({ ...linearEasing, method: "bounceOut" }).method).toBe("bounceOut");
+  expect(sameEasing(linearEasing, { ...linearEasing, method: "bounceOut" })).toBe(false);
+});
 
 type Entry = unknown[];
 let log: Entry[] = [];
@@ -423,6 +455,25 @@ async function stage(): Promise<Document> {
 }
 
 describe("easing controls", () => {
+  test("named timing can be selected, undone, and converted to editable bezier handles", async () => {
+    const doc = await stage();
+    await click(tweenToggle());
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText(en["easing.animateMethod"]), { target: { value: "bounceOut" } });
+    });
+    await flush();
+    expect(curve(doc.id).method).toBe("bounceOut");
+    const evaluated = await docEvaluate(doc.id, doc.scenes[0].id, 5, 5);
+    expect(painted(evaluated[0].layers[0].shapes[0])).toBeCloseTo(76.5625);
+    await press("z", { ctrlKey: true });
+    expect(curve(doc.id).method).toBeUndefined();
+    await press("z", { ctrlKey: true, shiftKey: true });
+    expect(curve(doc.id).method).toBe("bounceOut");
+    await write(handle("1x"), "0.25");
+    expect(curve(doc.id).method).toBeUndefined();
+    expect(curve(doc.id).x1).toBe(0.25);
+  });
+
   test("the curve stays off until the keyframe tweens", async () => {
     const doc = await stage();
     for (const id of presetIds) {

@@ -34,6 +34,7 @@ import {
   leafCount,
   linearEasing,
   sameEasing,
+  easingMethods,
   shapeGradient,
   textLayout,
   unionBounds,
@@ -1016,7 +1017,7 @@ export default function SidePanel() {
       (choice) => choice.easing !== null && sameEasing(choice.easing, easing)
     )?.id ?? "custom";
   const setEasingAxis = (axis: keyof Easing, value: number) => {
-    actions.setEasing(clampEasing({ ...easing, [axis]: value }));
+    actions.setEasing(clampEasing({ ...easing, method: undefined, [axis]: value }));
   };
   const pathNode =
     selectedShape?.kind === "Path" && nodeIndex !== null
@@ -1273,6 +1274,20 @@ export default function SidePanel() {
               </button>
             ))}
           </div>
+          <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+            {t("easing.animateMethod")}
+            <select aria-label={t("easing.animateMethod")} value={easing.method ?? ""}
+              disabled={!tweened} className="h-7 border border-border bg-background px-1"
+              onChange={(event) => actions.setEasing({
+                ...linearEasing,
+                ...(event.target.value ? { method: event.target.value as Easing["method"] } : {})
+              })}>
+              <option value="">{t("easing.bezier")}</option>
+              {easingMethods.map((method) => (
+                <option key={method} value={method}>{method.replace(/([A-Z])/g, " $1")}</option>
+              ))}
+            </select>
+          </label>
           <div className="flex items-center gap-2">
             <HandleField
               label={`${t("easing.handle1")} x`}

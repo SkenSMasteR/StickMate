@@ -482,6 +482,8 @@
   "easing.easeOut": "Ease out",
   "easing.easeInOut": "Ease in and out",
   "easing.custom": "Custom",
+  "easing.animateMethod": "Animate easing",
+  "easing.bezier": "Bezier curve",
   "easing.handle1": "Handle 1",
   "easing.handle2": "Handle 2",
   "panel.tools": "Tools",
