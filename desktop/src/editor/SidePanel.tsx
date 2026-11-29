@@ -1017,7 +1017,7 @@ export default function SidePanel() {
       (choice) => choice.easing !== null && sameEasing(choice.easing, easing)
     )?.id ?? "custom";
   const setEasingAxis = (axis: keyof Easing, value: number) => {
-    actions.setEasing(clampEasing({ ...easing, method: undefined, [axis]: value }));
+    actions.setEasing(clampEasing({ ...easing, method: undefined, points: undefined, [axis]: value }));
   };
   const pathNode =
     selectedShape?.kind === "Path" && nodeIndex !== null

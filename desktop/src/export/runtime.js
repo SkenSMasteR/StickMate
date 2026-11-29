@@ -119,6 +119,40 @@
     return namedEaseIn(method.slice(0, -2), t, false);
   }
 
+  function validEasingPoints(points) {
+    if (!points || points.length < 4 || (points.length - 1) % 3 !== 0 ||
+      points[0].x !== 0 || points[0].y !== 0 ||
+      points[points.length - 1].x !== 1 || points[points.length - 1].y !== 1) {
+      return false;
+    }
+    for (let index = 0; index + 3 < points.length; index += 3) {
+      const start = points[index].x;
+      const end = points[index + 3].x;
+      if (end <= start || !points.slice(index, index + 4).every(point =>
+        Number.isFinite(point.x) && Number.isFinite(point.y) && point.x >= start && point.x <= end
+      )) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function easingChainProgress(t, points) {
+    for (let index = 0; index + 3 < points.length; index += 3) {
+      const start = points[index];
+      const end = points[index + 3];
+      if (t <= end.x) {
+        const span = end.x - start.x;
+        const u = curveUnit((points[index + 1].x - start.x) / span,
+          (points[index + 2].x - start.x) / span, (t - start.x) / span);
+        const inv = 1 - u;
+        return inv ** 3 * start.y + 3 * inv * inv * u * points[index + 1].y +
+          3 * inv * u * u * points[index + 2].y + u ** 3 * end.y;
+      }
+    }
+    return 1;
+  }
+
   function easeProgress(t, easing) {
     if (t <= 0) {
       return 0;
@@ -127,6 +161,9 @@
       return 1;
     }
     const curve = easing || LINEAR_EASING;
+    if (validEasingPoints(curve.points)) {
+      return easingChainProgress(t, curve.points);
+    }
     if (typeof curve.method === "string") {
       return namedEaseProgress(t, curve.method);
     }

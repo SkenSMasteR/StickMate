@@ -913,14 +913,18 @@ fn easing(frame: &Element, notes: &mut Notes) -> Easing {
     if let Some(custom) = child(frame, "tweens").and_then(|tweens| {
         named(tweens, "CustomEase").into_iter().find(|ease| ease.attr("target").unwrap_or("all") == "all")
     }) {
-        let points = named(custom, "Point");
-        let curve: Vec<(f64, f64)> = points.iter()
-            .map(|point| (point.number("x", f64::NAN), point.number("y", f64::NAN)))
-            .collect();
-        if curve.len() == 4 && curve[0] == (0.0, 0.0) && curve[3] == (1.0, 1.0) &&
-            curve[1..3].iter().all(|(x, y)| (0.0..=1.0).contains(x) && (-1.0..=2.0).contains(y))
-        {
-            return Easing { method: None, x1: curve[1].0, y1: curve[1].1, x2: curve[2].0, y2: curve[2].1 };
+        let points: Vec<Point> = named(custom, "Point").iter().map(|point| Point {
+            x: if point.attr("x").is_none() { 0.0 } else { point.number("x", f64::NAN) },
+            y: if point.attr("y").is_none() { 0.0 } else { point.number("y", f64::NAN) },
+        }).collect();
+        if crate::document::valid_easing_points(&points) {
+            if points.len() == 4 && points.iter().all(|point| (-1.0..=2.0).contains(&point.y)) {
+                return Easing {
+                    x1: points[1].x, y1: points[1].y, x2: points[2].x, y2: points[2].y,
+                    ..Easing::linear()
+                };
+            }
+            return Easing { points, ..Easing::linear() };
         }
         notes.easing += 1;
         return Easing::linear();
@@ -2142,10 +2146,35 @@ mod tests {
     }
 
     #[test]
+    fn custom_easing_defaults_omitted_coordinates_and_preserves_segments() {
+        for controls in [
+            "<Point/><Point x=\"0.25\"/><Point x=\"0.75\" y=\"1\"/><Point x=\"1\" y=\"1\"/>",
+            "<Point/><Point x=\"0.16666666666666666\"/><Point x=\"0.3333333333333333\"/><Point x=\"0.5\"/><Point x=\"0.6666666666666666\" y=\"0.3333333333333333\"/><Point x=\"0.8333333333333334\" y=\"0.6666666666666666\"/><Point x=\"1\" y=\"1\"/>",
+        ] {
+            let frame = format!("<DOMFrame index=\"0\" duration=\"12\" tweenType=\"motion\" keyMode=\"22017\"><tweens><CustomEase target=\"all\">{controls}</CustomEase></tweens><elements/></DOMFrame>");
+            let frames = format!("{frame}{}", plain(12, 1, ""));
+            let import = parse(&stage_xml(&art(&frames)), "Imported", &[]).expect("parse");
+            assert!(import.notes.is_empty());
+            let easing = &import.doc.scenes[0].layers[0].keys[0].easing;
+            if easing.points.is_empty() {
+                assert_eq!(easing.x1, 0.25);
+                assert_eq!(easing.y1, 0.0);
+            } else {
+                assert_eq!(easing.points.len(), 7);
+                assert_eq!(crate::document::ease_progress(0.25, easing), 0.0);
+                assert!((crate::document::ease_progress(0.75, easing) - 0.5).abs() < 1e-9);
+            }
+            let (xml, members) = crate::xfl::export_package(&import.doc);
+            let restored = parse(&xml, "Restored", &members).expect("restore");
+            assert_eq!(&restored.doc.scenes[0].layers[0].keys[0].easing, easing);
+        }
+    }
+
+    #[test]
     fn unsupported_custom_curves_are_reported_instead_of_discarded_silently() {
         for points in [
             "<Point x=\"0\" y=\"0\"/><Point x=\"NaN\" y=\"0\"/><Point x=\"1\" y=\"1\"/><Point x=\"1\" y=\"1\"/>",
-            "<Point x=\"0\" y=\"0\"/><Point x=\"0.2\" y=\"0.1\"/><Point x=\"0.3\" y=\"0.3\"/><Point x=\"0.5\" y=\"0.5\"/><Point x=\"0.7\" y=\"0.7\"/><Point x=\"0.8\" y=\"0.9\"/><Point x=\"1\" y=\"1\"/>",
+            "<Point x=\"0\" y=\"0\"/><Point x=\"0.6\" y=\"0.1\"/><Point x=\"0.3\" y=\"0.3\"/><Point x=\"0.5\" y=\"0.5\"/><Point x=\"0.7\" y=\"0.7\"/><Point x=\"0.8\" y=\"0.9\"/><Point x=\"1\" y=\"1\"/>",
         ] {
             let frame = format!("<DOMFrame index=\"0\" duration=\"12\" tweenType=\"motion\" keyMode=\"22017\"><tweens><CustomEase target=\"all\">{points}</CustomEase></tweens><elements/></DOMFrame>");
             let import = parse(&stage_xml(&art(&frame)), "Imported", &[]).expect("parse");

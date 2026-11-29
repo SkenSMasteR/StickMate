@@ -919,7 +919,7 @@ pub fn export_frames(layer: &Layer, library: &mut Library) -> Vec<XflFrame> {
             index: key.frame,
             duration: end.saturating_sub(key.frame).max(1),
             tween: key.tween && position + 1 < layer.keys.len(),
-            easing: key.easing,
+            easing: key.easing.clone(),
             label: key.label.clone(),
             elements: frame_elements(key, &key.transform, library),
         });
@@ -1125,8 +1125,15 @@ fn frame_xml(frame: &XflFrame, indent: &str) -> String {
         (KEY_MODE, String::new())
     };
     let easing = if frame.tween {
-        let ease = frame.easing;
-        if let Some(method) = ease.method {
+        let ease = &frame.easing;
+        if !ease.points.is_empty() {
+            let mut xml = format!("{indent}     <tweens><CustomEase target=\"all\">");
+            for point in &ease.points {
+                xml.push_str(&format!("<Point x=\"{}\" y=\"{}\"/>", point.x, point.y));
+            }
+            xml.push_str("</CustomEase></tweens>\n");
+            xml
+        } else if let Some(method) = ease.method {
             format!("{indent}     <tweens><Ease target=\"all\" method=\"{}\"/></tweens>\n", method.name())
         } else {
             format!(
@@ -1709,7 +1716,7 @@ mod tests {
     fn tween_spans_and_custom_easing_survive_export() {
         let mut first = key(0, vec![rect(0.0, 0.0, 20.0, 20.0)]);
         first.tween = true;
-        first.easing = Easing { method: None, x1: 0.123456, y1: -0.25, x2: 0.765432, y2: 1.4 };
+        first.easing = Easing { points: Vec::new(), method: None, x1: 0.123456, y1: -0.25, x2: 0.765432, y2: 1.4 };
         let mut last = key(12, vec![rect(120.0, 0.0, 20.0, 20.0)]);
         last.tween = true;
         let mut doc = book(Vec::new());

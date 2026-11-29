@@ -119,7 +119,7 @@ IMPORT symbols 6
 IMPORT layers 25
 IMPORT keyframes 159
 IMPORT tweens 50
-IMPORT eased 43
+IMPORT eased 50
 IMPORT labels 0
 IMPORT masks 0
 IMPORT folders 0
@@ -135,13 +135,12 @@ IMPORT shapes Path 36
 IMPORT shapes Group 0
 IMPORT shapes Figure 0
 IMPORT shapes Instance 17
-IMPORT notes 6
+IMPORT notes 5
 NOTE 95 symbol instances were skipped
 NOTE 204 library symbols were not imported
 NOTE 1 frame sound was skipped
 NOTE 2 guide layers were skipped
 NOTE 1 camera layer was skipped
-NOTE 7 custom easing curves were imported as linear
 VALID imported ok
 COVERAGE library_symbols 6 6 2
 COVERAGE placements 117 17 3
@@ -161,8 +160,8 @@ COVERAGE filters 0 0 2
 COVERAGE brush_widths 80 0 2
 COVERAGE motion_keys 51 50 2
 COVERAGE shape_keys 11 0 1
-COVERAGE custom_easing 46 43 2
-SCORE 56.44
+COVERAGE custom_easing 46 50 2
+SCORE 57.01
 ROUNDTRIP edge_nodes 111 -> edge_nodes 112
 
 FILE layers.fla

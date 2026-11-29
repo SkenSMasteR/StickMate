@@ -753,6 +753,7 @@ export const easingMethods: EasingMethod[] = [
 ];
 
 export interface Easing {
+  points?: Point[];
   method?: EasingMethod;
   x1: number;
   y1: number;
@@ -772,7 +773,7 @@ export const easingPresets: Array<{ id: EasingPresetId; easing: Easing }> = [
 ];
 
 export function isLinearEasing(easing: Easing): boolean {
-  return !easing.method && easing.x1 === easing.y1 && easing.x2 === easing.y2;
+  return !easing.points?.length && !easing.method && easing.x1 === easing.y1 && easing.x2 === easing.y2;
 }
 
 export function clampEasing(easing: Easing): Easing {
@@ -780,8 +781,10 @@ export function clampEasing(easing: Easing): Easing {
   if (values.some((value) => !Number.isFinite(value))) {
     return { ...linearEasing };
   }
+  const points = validEasingPoints(easing.points) ? easing.points!.map(point => ({ ...point })) : undefined;
   return {
-    ...(easing.method && easingMethods.includes(easing.method) ? { method: easing.method } : {}),
+    ...(points ? { points } : {}),
+    ...(!points && easing.method && easingMethods.includes(easing.method) ? { method: easing.method } : {}),
     x1: Math.min(1, Math.max(0, easing.x1)),
     y1: Math.min(2, Math.max(-1, easing.y1)),
     x2: Math.min(1, Math.max(0, easing.x2)),
@@ -790,7 +793,11 @@ export function clampEasing(easing: Easing): Easing {
 }
 
 export function sameEasing(left: Easing, right: Easing): boolean {
+  const leftPoints = left.points ?? [];
+  const rightPoints = right.points ?? [];
   return (
+    leftPoints.length === rightPoints.length &&
+    leftPoints.every((point, index) => point.x === rightPoints[index].x && point.y === rightPoints[index].y) &&
     left.method === right.method &&
     left.x1 === right.x1 &&
     left.y1 === right.y1 &&
@@ -880,12 +887,49 @@ function namedEaseProgress(t: number, method: EasingMethod): number {
   return namedEaseIn(method.slice(0, -2), t, false);
 }
 
+function validEasingPoints(points: Point[] | undefined): boolean {
+  if (!points || points.length < 4 || (points.length - 1) % 3 !== 0 ||
+    points[0].x !== 0 || points[0].y !== 0 ||
+    points[points.length - 1].x !== 1 || points[points.length - 1].y !== 1) {
+    return false;
+  }
+  for (let index = 0; index + 3 < points.length; index += 3) {
+    const start = points[index].x;
+    const end = points[index + 3].x;
+    if (end <= start || !points.slice(index, index + 4).every(point =>
+      Number.isFinite(point.x) && Number.isFinite(point.y) && point.x >= start && point.x <= end
+    )) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function easingChainProgress(t: number, points: Point[]): number {
+  for (let index = 0; index + 3 < points.length; index += 3) {
+    const start = points[index];
+    const end = points[index + 3];
+    if (t <= end.x) {
+      const span = end.x - start.x;
+      const u = curveUnit((points[index + 1].x - start.x) / span,
+        (points[index + 2].x - start.x) / span, (t - start.x) / span);
+      const inv = 1 - u;
+      return inv ** 3 * start.y + 3 * inv * inv * u * points[index + 1].y +
+        3 * inv * u * u * points[index + 2].y + u ** 3 * end.y;
+    }
+  }
+  return 1;
+}
+
 export function easeProgress(t: number, easing: Easing | null | undefined): number {
   if (t <= 0) {
     return 0;
   }
   if (t >= 1) {
     return 1;
+  }
+  if (validEasingPoints(easing?.points)) {
+    return easingChainProgress(t, easing!.points!);
   }
   if (easing?.method && easingMethods.includes(easing.method)) {
     return namedEaseProgress(t, easing.method);

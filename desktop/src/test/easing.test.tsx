@@ -78,6 +78,34 @@ test("exponential timing and named easing survive sanitizing", () => {
   expect(sameEasing(linearEasing, { ...linearEasing, method: "bounceOut" })).toBe(false);
 });
 
+test("segmented timing holds a plateau and exports the same second segment", () => {
+  const easing: Easing = {
+    ...linearEasing,
+    points: [
+      { x: 0, y: 0 }, { x: 1 / 6, y: 0 }, { x: 1 / 3, y: 0 }, { x: 0.5, y: 0 },
+      { x: 2 / 3, y: 1 / 3 }, { x: 5 / 6, y: 2 / 3 }, { x: 1, y: 1 }
+    ]
+  };
+  expect(clampEasing(easing).points).toEqual(easing.points);
+  expect(sameEasing(easing, linearEasing)).toBe(false);
+  recordCanvas();
+  const layer = animated(easing);
+  layer.keys[1].frame = 80;
+  layer.length = 81;
+  const player = StickMate.load({
+    width: 800, height: 600, fps: 24, scale: 1, startFrame: 0, endFrame: null,
+    loop: false, scenes: [{ layers: [layer] }]
+  });
+  player.mount(document.createElement("canvas"));
+  for (const [frame, expected] of [[0, 0], [20, 0], [40, 0], [60, 0.5], [80, 1]]) {
+    expect(easeProgress(frame / 80, easing)).toBeCloseTo(expected, 9);
+    log = [];
+    player.seek(frame);
+    expect(Number(log.find(entry => entry[1] === "translate")?.[2])).toBeCloseTo(200 * expected, 7);
+  }
+  player.pause();
+});
+
 type Entry = unknown[];
 let log: Entry[] = [];
 let ids = new Map<HTMLCanvasElement, number>();

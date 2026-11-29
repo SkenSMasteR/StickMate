@@ -1591,8 +1591,10 @@ fn named_ease_in(family: &str, t: f64, combined: bool) -> f64 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Easing {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<Point>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<EasingMethod>,
     #[serde(default = "Easing::linear_x1")]
@@ -1608,6 +1610,7 @@ pub struct Easing {
 impl Easing {
     pub fn linear() -> Self {
         Self {
+            points: Vec::new(),
             method: None,
             x1: 0.0,
             y1: 0.0,
@@ -1632,8 +1635,8 @@ impl Easing {
         1.0
     }
 
-    fn is_linear(self) -> bool {
-        self.method.is_none() && self.x1 == self.y1 && self.x2 == self.y2
+    fn is_linear(&self) -> bool {
+        self.points.is_empty() && self.method.is_none() && self.x1 == self.y1 && self.x2 == self.y2
     }
 
     fn sanitized(self) -> Self {
@@ -1641,14 +1644,49 @@ impl Easing {
         if value.iter().any(|number| !number.is_finite()) {
             return Self::linear();
         }
+        let points = if valid_easing_points(&self.points) { self.points } else { Vec::new() };
         Self {
-            method: self.method,
+            method: if points.is_empty() { self.method } else { None },
+            points,
             x1: self.x1.clamp(0.0, 1.0),
             y1: self.y1.clamp(-1.0, 2.0),
             x2: self.x2.clamp(0.0, 1.0),
             y2: self.y2.clamp(-1.0, 2.0),
         }
     }
+}
+
+pub(crate) fn valid_easing_points(points: &[Point]) -> bool {
+    if points.len() < 4 || (points.len() - 1) % 3 != 0 ||
+        points.first() != Some(&Point { x: 0.0, y: 0.0 }) ||
+        points.last() != Some(&Point { x: 1.0, y: 1.0 })
+    {
+        return false;
+    }
+    points.windows(4).step_by(3).all(|segment| {
+        let start = segment[0].x;
+        let end = segment[3].x;
+        end > start && segment.iter().all(|point| {
+            point.x.is_finite() && point.y.is_finite() &&
+                (start..=end).contains(&point.x)
+        })
+    })
+}
+
+fn easing_chain_progress(t: f64, points: &[Point]) -> f64 {
+    let segment = points.windows(4).step_by(3)
+        .find(|segment| t <= segment[3].x).unwrap();
+    let start = segment[0];
+    let end = segment[3];
+    let span = end.x - start.x;
+    let u = solve_curve_unit(
+        (segment[1].x - start.x) / span,
+        (segment[2].x - start.x) / span,
+        (t - start.x) / span,
+    );
+    let inv = 1.0 - u;
+    inv.powi(3) * start.y + 3.0 * inv * inv * u * segment[1].y +
+        3.0 * inv * u * u * segment[2].y + u.powi(3) * end.y
 }
 
 fn cubic_value(p1: f64, p2: f64, u: f64) -> f64 {
@@ -1693,12 +1731,15 @@ fn solve_curve_unit(x1: f64, x2: f64, target: f64) -> f64 {
     (low + high) / 2.0
 }
 
-pub fn ease_progress(t: f64, easing: Easing) -> f64 {
+pub fn ease_progress(t: f64, easing: &Easing) -> f64 {
     if t <= 0.0 {
         return 0.0;
     }
     if t >= 1.0 {
         return 1.0;
+    }
+    if !easing.points.is_empty() && valid_easing_points(&easing.points) {
+        return easing_chain_progress(t, &easing.points);
     }
     if let Some(method) = easing.method {
         return method.progress(t);
@@ -2680,7 +2721,7 @@ pub fn evaluate_layer(layer: &Layer, frame: u32) -> Option<EvalLayer> {
             let span = next.frame.saturating_sub(key.frame);
             if span > 0 {
                 let raw = ((frame - key.frame) as f64 / span as f64).clamp(0.0, 1.0);
-                let t = ease_progress(raw, key.easing);
+                let t = ease_progress(raw, &key.easing);
                 transform = transform.lerp(next.transform, t);
                 shapes = shapes
                     .iter()
@@ -5794,6 +5835,7 @@ mod tests {
 
     fn ease_in() -> Easing {
         Easing {
+            points: Vec::new(),
             method: None,
             x1: 0.42,
             y1: 0.0,
@@ -5811,7 +5853,7 @@ mod tests {
             let method: EasingMethod = serde_json::from_value(serde_json::Value::String(name.clone())).unwrap();
             let easing = Easing { method: Some(method), ..Easing::linear() };
             for (index, expected) in values.iter().enumerate() {
-                let actual = ease_progress(index as f64 / 8.0, easing);
+                let actual = ease_progress(index as f64 / 8.0, &easing);
                 assert!((actual - expected).abs() < 1e-9, "{name} at {index}: {actual} != {expected}");
             }
         }
@@ -5819,24 +5861,25 @@ mod tests {
 
     #[test]
     fn ease_progress_holds_the_endpoints_and_the_linear_curve() {
-        assert_eq!(ease_progress(0.0, ease_in()), 0.0);
-        assert_eq!(ease_progress(1.0, ease_in()), 1.0);
-        assert_eq!(ease_progress(-0.4, ease_in()), 0.0);
-        assert_eq!(ease_progress(1.6, ease_in()), 1.0);
+        assert_eq!(ease_progress(0.0, &ease_in()), 0.0);
+        assert_eq!(ease_progress(1.0, &ease_in()), 1.0);
+        assert_eq!(ease_progress(-0.4, &ease_in()), 0.0);
+        assert_eq!(ease_progress(1.6, &ease_in()), 1.0);
         let linear = Easing::linear();
         assert!(linear.is_linear());
         for step in 0..=10 {
             let t = step as f64 / 10.0;
-            assert_eq!(ease_progress(t, linear), t);
+            assert_eq!(ease_progress(t, &linear), t);
         }
         let mirrored = Easing {
+            points: Vec::new(),
             method: None,
             x1: 0.5,
             y1: 0.5,
             x2: 0.8,
             y2: 0.8,
         };
-        assert_eq!(ease_progress(0.25, mirrored), 0.25);
+        assert_eq!(ease_progress(0.25, &mirrored), 0.25);
     }
 
     #[test]
@@ -5844,7 +5887,7 @@ mod tests {
         let mut previous = 0.0;
         for step in 0..=10 {
             let t = step as f64 / 10.0;
-            let eased = ease_progress(t, ease_in());
+            let eased = ease_progress(t, &ease_in());
             assert!(eased >= previous, "easing must not run backwards");
             previous = eased;
             if t > 0.0 && t < 1.0 {
@@ -5852,21 +5895,22 @@ mod tests {
             }
         }
         assert!((previous - 1.0).abs() < 1e-12);
-        assert!((ease_progress(0.5, ease_in()) - 0.315_356_812_505_893).abs() < 1e-12);
+        assert!((ease_progress(0.5, &ease_in()) - 0.315_356_812_505_893).abs() < 1e-12);
     }
 
     #[test]
     fn overshoot_curve_passes_the_transform_and_holds_the_shapes() {
         let back = Easing {
+            points: Vec::new(),
             method: None,
             x1: 0.34,
             y1: 1.56,
             x2: 0.64,
             y2: 1.0,
         };
-        assert_eq!(ease_progress(0.0, back), 0.0);
-        assert_eq!(ease_progress(1.0, back), 1.0);
-        assert!(ease_progress(0.5, back) > 1.0);
+        assert_eq!(ease_progress(0.0, &back), 0.0);
+        assert_eq!(ease_progress(1.0, &back), 1.0);
+        assert!(ease_progress(0.5, &back) > 1.0);
         let fixture = Fixture::new("easing-overshoot");
         let id = &fixture.doc.id;
         fixture
@@ -5923,6 +5967,7 @@ mod tests {
     #[test]
     fn easing_control_points_are_clamped() {
         let clamped = Easing {
+            points: Vec::new(),
             method: None,
             x1: -2.0,
             y1: 5.0,
@@ -5933,6 +5978,7 @@ mod tests {
         assert_eq!(
             clamped,
             Easing {
+                points: Vec::new(),
                 method: None,
                 x1: 0.0,
                 y1: 2.0,
@@ -5942,6 +5988,7 @@ mod tests {
         );
         assert_eq!(
             Easing {
+                points: Vec::new(),
                 method: None,
                 x1: f64::NAN,
                 y1: 0.4,
@@ -5962,6 +6009,7 @@ mod tests {
                 0,
                 true,
                 Some(Easing {
+                    points: Vec::new(),
                     method: None,
                     x1: -1.0,
                     y1: 4.0,
@@ -5973,6 +6021,7 @@ mod tests {
         assert_eq!(
             fixture.target(&edited).keys[0].easing,
             Easing {
+                points: Vec::new(),
                 method: None,
                 x1: 0.0,
                 y1: 2.0,
@@ -6088,6 +6137,7 @@ mod tests {
         assert_eq!(
             partial.easing,
             Easing {
+                points: Vec::new(),
                 method: None,
                 x1: 0.42,
                 y1: 0.0,
