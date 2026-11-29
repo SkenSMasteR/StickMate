@@ -929,6 +929,21 @@ fn frames(holder: &Element, media: &Media, notes: &mut Notes) -> (Vec<Keyframe>,
 }
 
 fn easing(frame: &Element, notes: &mut Notes) -> Easing {
+    if let Some(custom) = child(frame, "tweens").and_then(|tweens| {
+        named(tweens, "CustomEase").into_iter().find(|ease| ease.attr("target").unwrap_or("all") == "all")
+    }) {
+        let points = named(custom, "Point");
+        let curve: Vec<(f64, f64)> = points.iter()
+            .map(|point| (point.number("x", f64::NAN), point.number("y", f64::NAN)))
+            .collect();
+        if curve.len() == 4 && curve[0] == (0.0, 0.0) && curve[3] == (1.0, 1.0) &&
+            curve[1..3].iter().all(|(x, y)| (0.0..=1.0).contains(x) && (-1.0..=2.0).contains(y))
+        {
+            return Easing { x1: curve[1].0, y1: curve[1].1, x2: curve[2].0, y2: curve[2].1 };
+        }
+        notes.easing += 1;
+        return Easing::linear();
+    }
     let method = child(frame, "tweens")
         .and_then(|tweens| child(tweens, "Ease"))
         .and_then(|ease| ease.attr("method"))
@@ -2151,6 +2166,19 @@ mod tests {
         assert!(!layer.keys[1].tween);
         assert_eq!(layer.keys[0].easing, EASE_OUT);
         assert!(layer.keys[1].easing == Easing::linear());
+    }
+
+    #[test]
+    fn unsupported_custom_curves_are_reported_instead_of_discarded_silently() {
+        for points in [
+            "<Point x=\"0\" y=\"0\"/><Point x=\"NaN\" y=\"0\"/><Point x=\"1\" y=\"1\"/><Point x=\"1\" y=\"1\"/>",
+            "<Point x=\"0\" y=\"0\"/><Point x=\"0.2\" y=\"0.1\"/><Point x=\"0.3\" y=\"0.3\"/><Point x=\"0.5\" y=\"0.5\"/><Point x=\"0.7\" y=\"0.7\"/><Point x=\"0.8\" y=\"0.9\"/><Point x=\"1\" y=\"1\"/>",
+        ] {
+            let frame = format!("<DOMFrame index=\"0\" duration=\"12\" tweenType=\"motion\" keyMode=\"22017\"><tweens><CustomEase target=\"all\">{points}</CustomEase></tweens><elements/></DOMFrame>");
+            let import = parse(&stage_xml(&art(&frame)), "Imported", &[]).expect("parse");
+            assert_eq!(import.doc.scenes[0].layers[0].keys[0].easing, Easing::linear());
+            assert_eq!(import.notes, vec!["1 custom easing curve was imported as linear"]);
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::f64::consts::TAU;
 
 use crate::document::{
     polygon_vertices, shape_gradient, text_block_height, text_block_width, text_lines, Affine,
-    Document, Gradient, Keyframe, Layer, LoopMode, Point, Scene, Shape, Symbol, SymbolKind,
+    Document, Easing, Gradient, Keyframe, Layer, LoopMode, Point, Scene, Shape, Symbol, SymbolKind,
     Transform, TextAlign,
 };
 use crate::path::PathNode;
@@ -213,6 +213,8 @@ pub enum Element {
 pub struct XflFrame {
     pub index: u32,
     pub duration: u32,
+    pub tween: bool,
+    pub easing: Easing,
     pub label: Option<String>,
     pub elements: Vec<Element>,
 }
@@ -902,6 +904,8 @@ pub fn export_frames(layer: &Layer, library: &mut Library) -> Vec<XflFrame> {
             frames.push(XflFrame {
                 index: 0,
                 duration: key.frame,
+                tween: false,
+                easing: Easing::linear(),
                 label: None,
                 elements: Vec::new(),
             });
@@ -914,6 +918,8 @@ pub fn export_frames(layer: &Layer, library: &mut Library) -> Vec<XflFrame> {
         frames.push(XflFrame {
             index: key.frame,
             duration: end.saturating_sub(key.frame).max(1),
+            tween: key.tween && position + 1 < layer.keys.len(),
+            easing: key.easing,
             label: key.label.clone(),
             elements: frame_elements(key, &key.transform, library),
         });
@@ -1111,8 +1117,24 @@ fn frame_xml(frame: &XflFrame, indent: &str) -> String {
         Some(name) => format!("{indent}     <FrameLabel name=\"{}\"/>\n", escape(name)),
         None => String::new(),
     };
+    let (mode, tween) = if frame.tween {
+        let shape = frame.elements.iter().all(|element| matches!(element, Element::Shape(_)));
+        let (mode, kind) = if shape { ("17922", "shape") } else { ("22017", "motion") };
+        (mode, format!(" tweenType=\"{kind}\" hasCustomEase=\"true\" useSingleEaseCurve=\"true\""))
+    } else {
+        (KEY_MODE, String::new())
+    };
+    let easing = if frame.tween {
+        let ease = frame.easing;
+        format!(
+            "{indent}     <tweens><CustomEase target=\"all\"><Point x=\"0\" y=\"0\"/><Point x=\"{}\" y=\"{}\"/><Point x=\"{}\" y=\"{}\"/><Point x=\"1\" y=\"1\"/></CustomEase></tweens>\n",
+            ease.x1, ease.y1, ease.x2, ease.y2
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{indent}<DOMFrame index=\"{}\" duration=\"{}\" keyMode=\"{KEY_MODE}\">\n{elements}{label}{indent}</DOMFrame>\n",
+        "{indent}<DOMFrame index=\"{}\" duration=\"{}\" keyMode=\"{mode}\"{tween}>\n{easing}{elements}{label}{indent}</DOMFrame>\n",
         frame.index,
         frame.duration.max(1)
     )
@@ -1658,6 +1680,30 @@ mod tests {
         let clipped = layer_xml(&exported.layers[1], "", false);
         assert!(clipped.contains("parentLayerIndex=\"0\""));
         assert!(!clipped.contains("layerType"));
+    }
+
+    #[test]
+    fn tween_spans_and_custom_easing_survive_export() {
+        let mut first = key(0, vec![rect(0.0, 0.0, 20.0, 20.0)]);
+        first.tween = true;
+        first.easing = Easing { x1: 0.123456, y1: -0.25, x2: 0.765432, y2: 1.4 };
+        let mut last = key(12, vec![rect(120.0, 0.0, 20.0, 20.0)]);
+        last.tween = true;
+        let mut doc = book(Vec::new());
+        doc.scenes[0].layers = vec![layer(vec![first.clone(), last], 24)];
+        let (xml, members) = export_package(&doc);
+        assert!(xml.contains("tweenType=\"shape\""));
+        assert_eq!(xml.matches("<CustomEase").count(), 1);
+        let imported = crate::xfl_read::parse(&xml, "Book", &members).expect("parse");
+        let keys = &imported.doc.scenes[0].layers[0].keys;
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[1].frame, 12);
+        assert!(keys[0].tween);
+        assert!(!keys[1].tween);
+        assert_eq!(keys[0].easing, first.easing);
+        let frame = imported.doc.evaluate(&imported.doc.scenes[0].id, 6).expect("evaluate");
+        assert_ne!(frame.layers[0].shapes, keys[0].shapes);
+        assert_ne!(frame.layers[0].shapes, keys[1].shapes);
     }
 
     #[test]

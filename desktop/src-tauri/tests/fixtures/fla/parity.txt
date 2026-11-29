@@ -79,7 +79,7 @@ COVERAGE motion_keys 2 1 2
 COVERAGE shape_keys 13 0 1
 COVERAGE custom_easing 4 0 2
 SCORE 39.33
-ROUNDTRIP tweens 1 -> tweens 0
+ROUNDTRIP same
 
 FILE characters.fla
 CENSUS DOMSymbolItem 6
@@ -135,12 +135,13 @@ IMPORT shapes Path 36
 IMPORT shapes Group 0
 IMPORT shapes Figure 0
 IMPORT shapes Instance 17
-IMPORT notes 5
+IMPORT notes 6
 NOTE 95 symbol instances were skipped
 NOTE 204 library symbols were not imported
 NOTE 1 frame sound was skipped
 NOTE 2 guide layers were skipped
 NOTE 1 camera layer was skipped
+NOTE 7 custom easing curves were imported as linear
 VALID imported ok
 COVERAGE library_symbols 6 6 2
 COVERAGE placements 117 17 3
@@ -162,8 +163,6 @@ COVERAGE motion_keys 51 50 2
 COVERAGE shape_keys 11 0 1
 COVERAGE custom_easing 46 43 2
 SCORE 56.44
-ROUNDTRIP tweens 50 -> tweens 0
-ROUNDTRIP eased 43 -> eased 0
 ROUNDTRIP edge_nodes 111 -> edge_nodes 112
 
 FILE layers.fla
@@ -247,6 +246,4 @@ COVERAGE motion_keys 117 6 2
 COVERAGE shape_keys 0 0 1
 COVERAGE custom_easing 78 6 2
 SCORE 14.89
-ROUNDTRIP tweens 6 -> tweens 0
-ROUNDTRIP eased 6 -> eased 0
 ROUNDTRIP edge_nodes 43 -> edge_nodes 44
