@@ -212,7 +212,6 @@ struct Gaps {
     blend: bool,
     effect: bool,
     opacity: bool,
-    tween: bool,
     figure: bool,
 }
 
@@ -222,7 +221,6 @@ fn scan_layers(layers: &[Layer], gaps: &mut Gaps) {
         gaps.effect |= !layer.effects.is_empty();
         gaps.opacity |= layer.opacity < 0.999;
         for key in &layer.keys {
-            gaps.tween |= key.tween;
             gaps.opacity |= key.transform.opacity < 0.999;
             for shape in &key.shapes {
                 gaps.figure |= has_figure(shape);
@@ -257,9 +255,6 @@ pub fn export_warnings(doc: &Document) -> Vec<String> {
     }
     if gaps.opacity {
         warnings.push("layer and keyframe opacity are exported as shape transparency".to_string());
-    }
-    if gaps.tween {
-        warnings.push("tweens are exported as keyframes that hold until the next key".to_string());
     }
     if gaps.figure {
         warnings.push("stick figures are exported as the lines they draw, without the rig".to_string());
@@ -682,7 +677,7 @@ mod tests {
         doc.scenes[0].layers[0].keys.push(gradient_key());
         let warnings = export_warnings(&doc);
         assert!(warnings.contains(&"blend modes are not exported".to_string()));
-        assert!(warnings.iter().any(|text| text.starts_with("tweens are exported")));
+        assert!(!warnings.iter().any(|text| text.starts_with("tweens are exported")));
         assert!(!warnings.iter().any(|text| text.starts_with("gradient fills")));
         assert!(!warnings.iter().any(|text| text.starts_with("layer masks")));
         assert!(!warnings.iter().any(|text| text.starts_with("placed images")));
@@ -696,8 +691,7 @@ mod tests {
         assert_eq!(
             export_warnings(&doc),
             vec![
-                "blend modes are not exported".to_string(),
-                "tweens are exported as keyframes that hold until the next key".to_string()
+                "blend modes are not exported".to_string()
             ]
         );
         let members = archive_members(&doc);

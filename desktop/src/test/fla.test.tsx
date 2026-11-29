@@ -174,7 +174,6 @@ describe("animate project exchange", () => {
     expect(getFlaReport()[0].kind).toBe("export");
     expect(getFlaReport()[0].lines).toEqual([
       "blend modes are not exported",
-      "tweens are exported as keyframes that hold until the next key",
       "stick figures are exported as the lines they draw, without the rig"
     ]);
     expect(screen.queryByText("blend modes are not exported")).toBeNull();

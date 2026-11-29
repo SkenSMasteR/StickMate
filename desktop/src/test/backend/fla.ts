@@ -26,9 +26,6 @@ function gaps(flags: Set<string>, layer: Layer) {
     flags.add("opacity");
   }
   for (const key of layer.keys) {
-    if (key.tween) {
-      flags.add("tween");
-    }
     if (key.transform.opacity !== 1) {
       flags.add("opacity");
     }
@@ -52,11 +49,10 @@ const TEXTS: Record<string, string> = {
   blend: "blend modes are not exported",
   effect: "layer effects are not exported",
   opacity: "layer and keyframe opacity are exported as shape transparency",
-  tween: "tweens are exported as keyframes that hold until the next key",
   figure: "stick figures are exported as the lines they draw, without the rig"
 };
 
-const ORDER = ["blend", "effect", "opacity", "tween", "figure"];
+const ORDER = ["blend", "effect", "opacity", "figure"];
 
 export const handlers: MockExtension = (context) => ({
   project_export_fla: (args): FlaExportResult => {

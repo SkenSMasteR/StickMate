@@ -198,7 +198,10 @@ fn loop_mode(value: Option<&str>) -> LoopMode {
     }
 }
 
-fn instance(el: &Element, media: &Media) -> Option<Shape> {
+fn instance(el: &Element, media: &Media, notes: &mut Notes) -> Option<Shape> {
+    if let Some(filters) = child(el, "filters") {
+        notes.filters += filters.children.len();
+    }
     let id = media.library.get(el.attr("libraryItemName")?)?;
     let mut place = matrix(el);
     if el.flag("FlipX", false) {
@@ -284,8 +287,8 @@ impl Notes {
         said(
             &mut out,
             self.filters,
-            "layer filter was skipped",
-            "layer filters were skipped",
+            "filter was skipped",
+            "filters were skipped",
         );
         said(
             &mut out,
@@ -961,7 +964,7 @@ fn elements(holder: &Element, media: &Media, notes: &mut Notes) -> Vec<Shape> {
                 Some(shape) => out.push(shape),
                 None => notes.unread += 1,
             },
-            "DOMSymbolInstance" | "DOMInstance" => match instance(item, media) {
+            "DOMSymbolInstance" | "DOMInstance" => match instance(item, media, notes) {
                 Some(shape) => out.push(shape),
                 None => notes.symbols += 1,
             },
@@ -2286,6 +2289,20 @@ mod tests {
         )
         .expect("parse");
         assert_eq!(import.doc.symbols[0].kind, SymbolKind::MovieClip);
+    }
+
+    #[test]
+    fn instance_filters_are_reported_without_losing_the_placement() {
+        let members = vec![symbol_member("Guy", "id-1", &art(&plain(0, 1, &square(0.0))))];
+        let body = placement(
+            "libraryItemName=\"Guy\"",
+            "<filters><GlowFilter color=\"#FF3333\" blurX=\"44\" blurY=\"56\"/><BlurFilter blurX=\"0\" blurY=\"4\"/></filters>",
+        );
+        let xml = library_stage(&include("Guy.xml", "id-1"), &art(&plain(0, 1, &body)));
+        let import = parse(&xml, "Imported", &members).expect("parse");
+        assert_eq!(import.notes, vec!["2 filters were skipped"]);
+        assert!(matches!(&import.doc.scenes[0].layers[0].keys[0].shapes[0], Shape::Instance { symbol, .. } if symbol == "id-1"));
+        assert_eq!(import.doc.symbols.len(), 1);
     }
 
     #[test]
