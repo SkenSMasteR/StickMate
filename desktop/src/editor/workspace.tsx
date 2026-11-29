@@ -275,6 +275,7 @@ export interface Actions {
   selectScene: (sceneId: string) => void;
   seek: (frame: number) => void;
   step: (delta: number) => void;
+  stepKeyframe: (direction: number) => void;
   togglePlay: () => void;
   toggleLoop: () => void;
   toggleOnion: () => void;
@@ -508,14 +509,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [doc, layer, run, scene]
   );
 
+  const onion = tab?.onion ?? false;
+  const onionRange = tab?.onionRange ?? 2;
+  const futureOnion = tab?.futureOnion ?? true;
+
   useEffect(() => {
-    if (!doc || !scene || !tab) {
+    if (!doc || !scene) {
       setFrames([]);
       return;
     }
     let cancelled = false;
-    const start = tab.onion ? Math.max(0, frame - tab.onionRange) : frame;
-    const end = tab.onion && tab.futureOnion ? Math.min(total - 1, frame + tab.onionRange) : frame;
+    const start = onion ? Math.max(0, frame - onionRange) : frame;
+    const end = onion && futureOnion ? Math.min(total - 1, frame + onionRange) : frame;
     const finished = new Set(inkRef.current.filter((entry) =>
       entry.docId === doc.id && acceptedInk.current.has(entry)
     ));
@@ -534,7 +539,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [doc, frame, scene, tab, total]);
+  }, [doc, frame, scene, onion, onionRange, futureOnion, total, removeInk]);
 
   useEffect(() => {
     if (!doc || !tab?.playing) {
@@ -764,6 +769,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         selectedFrames: [],
         playing: false
       });
+    },
+    stepKeyframe: (direction) => {
+      const keys = layer?.keys ?? [];
+      const target = direction < 0
+        ? [...keys].reverse().find((key) => key.frame < frame)
+        : keys.find((key) => key.frame > frame);
+      if (target) {
+        setTab({ frame: target.frame, playing: false, selectedFrames: [] });
+      }
     },
     seek: (next) => setTab({ frame: clamp(next, 0, total - 1), playing: false }),
     step: (delta) =>

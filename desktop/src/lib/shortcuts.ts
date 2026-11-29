@@ -82,7 +82,8 @@ export function formatCombo(combo: string): string {
 }
 
 export function comboFromEvent(event: KeyboardEvent): string | null {
-  const key = event.key === " " ? "space" : event.key.toLowerCase();
+  const shiftedPunctuation: Record<string, string> = { "<": ",", ">": "." };
+  const key = event.key === " " ? "space" : shiftedPunctuation[event.key] ?? event.key.toLowerCase();
   if (key === "control" || key === "alt" || key === "shift" || key === "meta") {
     return null;
   }

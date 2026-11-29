@@ -1,3 +1,4 @@
+import { emit } from "@tauri-apps/api/event";
 import { describe, expect, test } from "vitest";
 import { act, fireEvent, screen } from "@testing-library/react";
 import en from "@/i18n/en.json";
@@ -153,6 +154,7 @@ async function marquee(x1: number, y1: number, x2: number, y2: number): Promise<
 async function addRect(id: string, shape: Shape): Promise<void> {
   const { sceneId, layerId } = ids(id);
   await docDraw(id, sceneId, layerId, 0, shape);
+  await act(async () => { await emit("editor-open", id); });
   await flush();
 }
 

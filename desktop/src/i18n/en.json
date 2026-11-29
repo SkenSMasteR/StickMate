@@ -111,6 +111,8 @@
   "command.eyedropper": "Eyedropper",
   "command.text": "Text",
   "command.play": "Play",
+  "command.previousKeyframe": "Previous keyframe",
+  "command.nextKeyframe": "Next keyframe",
   "command.stepBack": "Step back",
   "command.stepForward": "Step forward",
   "command.loop": "Loop",

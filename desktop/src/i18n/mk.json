@@ -111,6 +111,8 @@
   "command.eyedropper": "Пипета",
   "command.text": "Текст",
   "command.play": "Пушти",
+  "command.previousKeyframe": "Претходен клучен кадар",
+  "command.nextKeyframe": "Следен клучен кадар",
   "command.stepBack": "Чекор назад",
   "command.stepForward": "Чекор напред",
   "command.loop": "Повторување",

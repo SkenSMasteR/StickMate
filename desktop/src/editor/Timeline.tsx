@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import {
   ArrowRight,
+  ChevronFirst,
+  ChevronLast,
   ChevronDown,
   ChevronRight,
   ClipboardPaste,
@@ -226,6 +228,8 @@ export default function Timeline({ bare }: { bare?: BareChrome | null }) {
           active={tab.playing}
           onClick={actions.togglePlay}
         />
+        <ToolButton icon={ChevronFirst} label={t("command.previousKeyframe")} onClick={() => actions.stepKeyframe(-1)} />
+        <ToolButton icon={ChevronLast} label={t("command.nextKeyframe")} onClick={() => actions.stepKeyframe(1)} />
         <ToolButton icon={SkipBack} label={t("command.stepBack")} onClick={() => actions.step(-1)} />
         <ToolButton icon={SkipForward} label={t("command.stepForward")} onClick={() => actions.step(1)} />
         <ToolButton icon={Repeat} label={t("command.loop")} active={tab.loop} onClick={actions.toggleLoop} />

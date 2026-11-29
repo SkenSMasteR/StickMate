@@ -657,6 +657,8 @@ export function buildCommands(
     },
     { id: "playback.toggle", label: t("command.play"), keys: "space", run: actions.togglePlay },
     { id: "playback.back", label: t("command.stepBack"), keys: ",", run: () => actions.step(-1) },
+    { id: "playback.previousKeyframe", label: t("command.previousKeyframe"), keys: "shift+,", run: () => actions.stepKeyframe(-1) },
+    { id: "playback.nextKeyframe", label: t("command.nextKeyframe"), keys: "shift+.", run: () => actions.stepKeyframe(1) },
     { id: "playback.forward", label: t("command.stepForward"), keys: ".", run: () => actions.step(1) },
     { id: "playback.loop", label: t("command.loop"), keys: "ctrl+l", run: actions.toggleLoop },
     { id: "edit.undo", label: t("command.undo"), keys: "ctrl+z", run: actions.undo },

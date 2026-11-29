@@ -27,6 +27,23 @@ import type { FrameClip } from "@/lib/frames";
 const CELL = 16;
 const ROW_Y = 31;
 
+it("jumps between keyframes with shifted punctuation and timeline buttons", async () => {
+  const { doc } = await renderEditor();
+  await extend(doc.id, doc.scenes[0].id, doc.scenes[0].layers[0].id, 9, [4, 8]);
+  await press("F6");
+  const position = () => Number((screen.getByLabelText("Frame") as HTMLInputElement).value);
+  await press(">", { shiftKey: true });
+  await waitFor(() => expect(position()).toBe(5));
+  await press(">", { shiftKey: true });
+  await waitFor(() => expect(position()).toBe(9));
+  await press(">", { shiftKey: true });
+  expect(position()).toBe(9);
+  await press("<", { shiftKey: true });
+  await waitFor(() => expect(position()).toBe(5));
+  fireEvent.click(screen.getByRole("button", { name: "Previous keyframe" }));
+  await waitFor(() => expect(position()).toBe(1));
+});
+
 interface Modifiers {
   ctrlKey?: boolean;
   shiftKey?: boolean;
