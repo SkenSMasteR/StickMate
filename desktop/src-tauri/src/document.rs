@@ -2257,7 +2257,7 @@ fn evaluate_layers(
         };
         if !layer.folder {
             let elapsed = frame - held_frame(layer, frame);
-            item.shapes = expand_shapes(&item.shapes, elapsed, symbols, book);
+            expand_shapes(&mut item.shapes, elapsed, symbols, book);
         }
         if layer.masked && position > 0 {
             item.mask = mask_from(&layers[position - 1], frame, symbols, book);
@@ -2715,25 +2715,23 @@ pub fn evaluate_layer(layer: &Layer, frame: u32) -> Option<EvalLayer> {
     let index = layer.held_index(frame)?;
     let key = &layer.keys[index];
     let mut transform = key.transform;
-    let mut shapes = key.shapes.clone();
-    if key.tween {
-        if let Some(next) = layer.keys.get(index + 1) {
-            let span = next.frame.saturating_sub(key.frame);
-            if span > 0 {
-                let raw = ((frame - key.frame) as f64 / span as f64).clamp(0.0, 1.0);
-                let t = ease_progress(raw, &key.easing);
-                transform = transform.lerp(next.transform, t);
-                shapes = shapes
-                    .iter()
-                    .enumerate()
-                    .map(|(position, shape)| match next.shapes.get(position) {
-                        Some(other) => mix_shape(shape, other, t),
-                        None => shape.clone(),
-                    })
-                    .collect();
-            }
+    let shapes = match layer.keys.get(index + 1) {
+        Some(next) if key.tween && next.frame > key.frame => {
+            let span = next.frame - key.frame;
+            let raw = ((frame - key.frame) as f64 / span as f64).clamp(0.0, 1.0);
+            let t = ease_progress(raw, &key.easing);
+            transform = transform.lerp(next.transform, t);
+            key.shapes
+                .iter()
+                .enumerate()
+                .map(|(position, shape)| match next.shapes.get(position) {
+                    Some(other) => mix_shape(shape, other, t),
+                    None => shape.clone(),
+                })
+                .collect()
         }
-    }
+        _ => key.shapes.clone(),
+    };
     Some(EvalLayer {
         id: layer.id.clone(),
         folder: false,
@@ -2756,11 +2754,12 @@ fn mask_from(
     if layer.folder || !layer.visible || frame >= layer.length {
         return None;
     }
-    let evaluated = evaluate_layer(layer, frame)?;
+    let mut evaluated = evaluate_layer(layer, frame)?;
     let elapsed = frame.saturating_sub(held_frame(layer, frame));
+    expand_shapes(&mut evaluated.shapes, elapsed, symbols, book);
     Some(EvalMask {
         transform: evaluated.transform,
-        shapes: expand_shapes(&evaluated.shapes, elapsed, symbols, book),
+        shapes: evaluated.shapes,
     })
 }
 
@@ -2840,6 +2839,9 @@ fn curved_ellipse(shape: &Shape, rotation: f64) -> Shape {
 
 fn bake(shape: &Shape, matrix: &Affine) -> Option<Shape> {
     let (sx, sy, rotation) = decompose(matrix);
+    if rotation % 90.0 == 0.0 {
+        return transform_shape(shape, matrix, sx, sy, rotation).ok();
+    }
     let ready = curved_ellipse(shape, rotation);
     transform_shape(&ready, matrix, sx, sy, rotation).ok()
 }
@@ -2864,12 +2866,11 @@ fn shade(value: &str, opacity: f64) -> String {
     format!("{hex}{byte:02x}")
 }
 
-fn tinted(shape: &Shape, opacity: f64) -> Shape {
-    let mut out = shape.clone();
+fn tint(shape: &mut Shape, opacity: f64) {
     if opacity >= 0.999 {
-        return out;
+        return;
     }
-    match &mut out {
+    match shape {
         Shape::Stroke { color, .. } => *color = shade(color, opacity),
         Shape::Text { color, .. } => *color = shade(color, opacity),
         Shape::Rect {
@@ -2909,41 +2910,28 @@ fn tinted(shape: &Shape, opacity: f64) -> Shape {
         }
         Shape::Group { children } => {
             for child in children {
-                *child = tinted(child, opacity);
+                tint(child, opacity);
             }
         }
         Shape::Figure { figure } => {
             for bone in &mut figure.bones {
                 bone.color = shade(&bone.color, opacity);
                 for item in &mut bone.art {
-                    *item = tinted(item, opacity);
+                    tint(item, opacity);
                 }
             }
         }
         Shape::Bitmap { .. } | Shape::Instance { .. } => {}
     }
-    out
 }
 
 fn expand_shapes(
-    shapes: &[Shape],
+    shapes: &mut Vec<Shape>,
     elapsed: u32,
     symbols: &[Symbol],
     book: &mut Placements,
-) -> Vec<Shape> {
-    shapes
-        .iter()
-        .flat_map(|shape| expand_shape(shape, elapsed, symbols, book))
-        .collect()
-}
-
-fn expand_shape(
-    shape: &Shape,
-    elapsed: u32,
-    symbols: &[Symbol],
-    book: &mut Placements,
-) -> Vec<Shape> {
-    match shape {
+) {
+    shapes.retain_mut(|shape| match shape {
         Shape::Instance {
             symbol,
             matrix,
@@ -2952,11 +2940,11 @@ fn expand_shape(
             looping,
             ..
         } => {
-            if !visible {
-                return Vec::new();
+            if !*visible {
+                return false;
             }
             let Some(index) = symbols.iter().position(|item| item.id == *symbol) else {
-                return vec![shape.clone()];
+                return true;
             };
             let local = local_frame(
                 symbols[index].length(),
@@ -2965,40 +2953,40 @@ fn expand_shape(
                 elapsed,
             );
             let place = instance_matrix(matrix);
-            vec![Shape::Group {
+            *shape = Shape::Group {
                 children: symbol_shapes(index, local, symbols, book)
-                    .into_iter()
-                    .map(|item| bake(&item, &place).unwrap_or(item))
+                    .iter()
+                    .map(|item| bake(item, &place).unwrap_or_else(|| item.clone()))
                     .collect(),
-            }]
+            };
+            true
         }
-        Shape::Group { children } => vec![Shape::Group {
-            children: expand_shapes(children, elapsed, symbols, book),
-        }],
-        other => vec![other.clone()],
-    }
+        Shape::Group { children } => {
+            expand_shapes(children, elapsed, symbols, book);
+            true
+        }
+        _ => true,
+    });
 }
 
-fn symbol_shapes(
+fn symbol_shapes<'a>(
     index: usize,
     frame: u32,
     symbols: &[Symbol],
-    book: &mut Placements,
-) -> Vec<Shape> {
-    if let Some(found) = book.memo.get(&(index, frame)) {
-        return found.clone();
+    book: &'a mut Placements,
+) -> &'a [Shape] {
+    let key = (index, frame);
+    if !book.memo.contains_key(&key) {
+        if book.chain.contains(&index) {
+            return &[];
+        }
+        let symbol = &symbols[index];
+        book.chain.push(index);
+        let shapes = symbol_layers(&symbol.layers, frame, 1.0, symbols, book);
+        book.chain.pop();
+        book.memo.insert(key, shapes);
     }
-    if book.chain.contains(&index) {
-        return Vec::new();
-    }
-    let Some(symbol) = symbols.get(index) else {
-        return Vec::new();
-    };
-    book.chain.push(index);
-    let out = symbol_layers(&symbol.layers, frame, 1.0, symbols, book);
-    book.chain.pop();
-    book.memo.insert((index, frame), out.clone());
-    out
+    &book.memo[&key]
 }
 
 fn symbol_layers(
@@ -3020,17 +3008,17 @@ fn symbol_layers(
             ));
             continue;
         }
-        let Some(item) = evaluate_layer(layer, frame) else {
+        let Some(mut item) = evaluate_layer(layer, frame) else {
             continue;
         };
         let ink = (opacity * item.opacity).clamp(0.0, 1.0);
         let elapsed = frame.saturating_sub(held_frame(layer, frame));
         let place = layer_matrix(&item.transform);
-        for shape in expand_shapes(&item.shapes, elapsed, symbols, book) {
-            match bake(&shape, &place) {
-                Some(moved) => out.push(tinted(&moved, ink)),
-                None => out.push(tinted(&shape, ink)),
-            }
+        expand_shapes(&mut item.shapes, elapsed, symbols, book);
+        for shape in item.shapes {
+            let mut moved = bake(&shape, &place).unwrap_or(shape);
+            tint(&mut moved, ink);
+            out.push(moved);
         }
     }
     out
