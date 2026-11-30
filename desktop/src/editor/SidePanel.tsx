@@ -59,6 +59,7 @@ import type {
 import { cn } from "@/lib/utils";
 import Picker from "@/components/color-field";
 import NumberField from "./NumberField";
+import BitmapRig from "./BitmapRig";
 import { useWorkspace } from "./workspace";
 
 const alignModes: Array<{
@@ -879,6 +880,7 @@ function ShapeFields({
   if (shape.kind === "Bitmap") {
     return (
       <>
+        <BitmapRig bitmap={shape} onBind={(rig) => onReplace(index, rig)} />
         <NumberField
           label={t("editor.x")}
           value={rounded(shape.x)}

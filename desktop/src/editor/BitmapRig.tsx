@@ -1,0 +1,16 @@
+import { useState } from 'react';
+import { shapeBounds, type Point, type Shape } from '@/lib/document';
+import { bindBitmap, type RigSegment } from '@/lib/bitmap-rig';
+export default function BitmapRig({ bitmap, onBind }: { bitmap: Extract<Shape,{kind:'Bitmap'}>; onBind:(shape:Shape)=>void }) {
+ const [open,show]=useState(false), [bones,setBones]=useState<RigSegment[]>([]), [start,setStart]=useState<{point:Point;parent:number|null}|null>(null), [busy,setBusy]=useState(false), [error,setError]=useState('');
+ const b=shapeBounds(bitmap), size=Math.max(b.w,b.h), m=bitmap.matrix;
+ return <><button className="h-8 border px-2 text-xs" onClick={()=>{setBones([]);show(true);}}>Rig PNG with bones</button>{open && <div role="dialog" aria-modal="true" aria-label="Rig PNG" className="fixed inset-0 z-50 flex items-center justify-center bg-black/70" onKeyDown={e=>{e.stopPropagation();if(e.key==='Escape'&&!busy)show(false);}}><div className="w-[min(900px,95vw)] space-y-3 rounded border bg-background p-4 text-foreground">
+ <h2>Rig PNG with bones</h2><p className="text-xs">Drag over the image to draw bones. Start at a bone tip to connect a child. Image regions follow their nearest bone. After binding, use the Figure tool to pose joints and timeline keyframes to animate. Images are processed at up to 2048 pixels.</p>
+ <svg className="h-[60vh] w-full border bg-muted" style={{touchAction:'none'}} viewBox={`${b.x-size*.05} ${b.y-size*.05} ${b.w+size*.1} ${b.h+size*.1}`} onPointerDown={e=>{
+ if(busy||bones.length>=64)return; e.currentTarget.setPointerCapture(e.pointerId);const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(e.currentTarget.getScreenCTM()!.inverse());const parent=bones.findIndex(s=>Math.hypot(s.end.x-p.x,s.end.y-p.y)<size*.035);setStart({point:parent<0?{x:p.x,y:p.y}:bones[parent].end,parent:parent<0?null:parent});
+ }} onPointerCancel={()=>setStart(null)} onPointerUp={e=>{if(!start)return;const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(e.currentTarget.getScreenCTM()!.inverse());if(Math.hypot(p.x-start.point.x,p.y-start.point.y)>size*.01)setBones([...bones,{start:start.point,end:{x:p.x,y:p.y},parent:start.parent}]);setStart(null);}}>
+ <image href={bitmap.source} x={bitmap.x} y={bitmap.y} width={bitmap.w} height={bitmap.h} preserveAspectRatio="none" transform={m?`matrix(${m.a} ${m.b} ${m.c} ${m.d} ${m.e} ${m.f})`:undefined}/>
+ {bones.map((s,i)=><g key={i} stroke="#00bfff" strokeWidth={size*.006}><line x1={s.start.x} y1={s.start.y} x2={s.end.x} y2={s.end.y}/><circle cx={s.end.x} cy={s.end.y} r={size*.012} fill="white"/></g>)}</svg>
+ {error&&<p role="alert">{error}</p>}<div className="flex gap-4 text-xs"><span>{bones.length}/64 bones</span><button disabled={busy||!bones.length} onClick={()=>setBones(bones.slice(0,-1))}>Undo bone</button><button disabled={busy} onClick={()=>show(false)}>Cancel</button><button className="ml-auto border px-3 py-2" disabled={busy||!bones.length} onClick={async()=>{setBusy(true);setError('');try{onBind(await bindBitmap(bitmap,bones));show(false);}catch(e){setError(e instanceof Error?e.message:'Binding failed');}finally{setBusy(false);}}}>{busy?'Binding…':'Bind image to bones'}</button></div>
+ </div></div>}</>;
+}
