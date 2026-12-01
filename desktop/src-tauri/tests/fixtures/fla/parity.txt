@@ -43,22 +43,21 @@ IMPORT folders 0
 IMPORT effects 0
 IMPORT sound_assets 0
 IMPORT sound_cues 0
-IMPORT edge_nodes 22
+IMPORT edge_nodes 26
 IMPORT shapes Stroke 0
 IMPORT shapes Rect 0
 IMPORT shapes Ellipse 0
 IMPORT shapes Polygon 0
 IMPORT shapes Bitmap 0
 IMPORT shapes Text 14
-IMPORT shapes Path 9
+IMPORT shapes Path 10
 IMPORT shapes Group 0
 IMPORT shapes Figure 0
 IMPORT shapes Instance 0
-IMPORT notes 5
+IMPORT notes 4
 NOTE 25 symbol instances were skipped
 NOTE 2201 library symbols were not imported
 NOTE 1 frame sound was skipped
-NOTE 1 shape tween was imported as a keyframe
 NOTE 1 brush stroke was imported as a plain stroke
 VALID imported ok
 COVERAGE library_symbols 6 5 2
@@ -66,7 +65,7 @@ COVERAGE placements 28 0 3
 COVERAGE layers 19 16 2
 COVERAGE frames 81 38 1
 COVERAGE static_texts 14 14 3
-COVERAGE edges 50 22 1
+COVERAGE edges 50 26 1
 COVERAGE cubic_edges 0 0 1
 COVERAGE frame_labels 0 0 3
 COVERAGE mask_layers 0 0 3
@@ -80,7 +79,7 @@ COVERAGE brush_widths 94 0 2
 COVERAGE motion_keys 2 1 2
 COVERAGE shape_keys 13 0 1
 COVERAGE custom_easing 4 0 2
-SCORE 39.33
+SCORE 39.71
 ROUNDTRIP same
 
 FILE characters.fla
@@ -119,7 +118,7 @@ IMPORT members 13
 IMPORT scenes 1
 IMPORT symbols 6
 IMPORT layers 25
-IMPORT keyframes 159
+IMPORT keyframes 161
 IMPORT tweens 50
 IMPORT eased 50
 IMPORT labels 0
@@ -128,14 +127,14 @@ IMPORT folders 0
 IMPORT effects 0
 IMPORT sound_assets 0
 IMPORT sound_cues 0
-IMPORT edge_nodes 111
+IMPORT edge_nodes 115
 IMPORT shapes Stroke 0
 IMPORT shapes Rect 0
 IMPORT shapes Ellipse 0
 IMPORT shapes Polygon 0
 IMPORT shapes Bitmap 0
 IMPORT shapes Text 1
-IMPORT shapes Path 36
+IMPORT shapes Path 38
 IMPORT shapes Group 0
 IMPORT shapes Figure 0
 IMPORT shapes Instance 17
@@ -149,9 +148,9 @@ VALID imported ok
 COVERAGE library_symbols 6 6 2
 COVERAGE placements 117 17 3
 COVERAGE layers 28 25 2
-COVERAGE frames 171 159 1
+COVERAGE frames 171 161 1
 COVERAGE static_texts 1 1 3
-COVERAGE edges 78 111 1
+COVERAGE edges 78 115 1
 COVERAGE cubic_edges 37 0 1
 COVERAGE frame_labels 0 0 3
 COVERAGE mask_layers 0 0 3
@@ -165,8 +164,8 @@ COVERAGE brush_widths 80 0 2
 COVERAGE motion_keys 51 50 2
 COVERAGE shape_keys 11 0 1
 COVERAGE custom_easing 46 50 2
-SCORE 57.01
-ROUNDTRIP edge_nodes 111 -> edge_nodes 112
+SCORE 57.06
+ROUNDTRIP edge_nodes 115 -> edge_nodes 116
 
 FILE layers.fla
 CENSUS DOMSymbolItem 4

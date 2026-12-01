@@ -35,7 +35,6 @@ struct Element {
 }
 
 struct Run {
-    style: Option<usize>,
     nodes: Vec<PathNode>,
 }
 
@@ -782,7 +781,7 @@ fn scene(timeline: &Element, index: usize, media: &Media, notes: &mut Notes) -> 
 }
 
 fn blank_key(frame: u32) -> Keyframe {
-    Keyframe { sound: None,
+    Keyframe { morph: None, sound: None,
         frame,
         shapes: Vec::new(),
         transform: Transform::default(),
@@ -1020,7 +1019,7 @@ fn frames(holder: &Element, media: &Media, notes: &mut Notes) -> (Vec<Keyframe>,
         if morph {
             notes.morphs += 1;
         }
-        keys.push(Keyframe {
+        keys.push(Keyframe { morph: None,
             sound,
             frame: index,
             shapes,
@@ -1033,7 +1032,87 @@ fn frames(holder: &Element, media: &Media, notes: &mut Notes) -> (Vec<Keyframe>,
         });
     }
     keys.sort_by_key(|key| key.frame);
+    for index in 0..keys.len().saturating_sub(1) {
+        let key = &keys[index];
+        let frame = named(holder, "DOMFrame").into_iter().find(|frame| frame.number("index", -1.0) == f64::from(key.frame));
+        let Some(frame) = frame else { continue; };
+        if frame.attr("tweenType") != Some("shape") && frame.attr("keyMode") != Some(KEY_SHAPE) { continue; }
+        let next = &keys[index + 1];
+        let morph = child(frame, "MorphShape").and_then(morph_source)
+            .map(|mut source| {
+                let placement = |frame: &Element| child(frame, "elements").and_then(|elements| {
+                    let shapes = named(elements, "DOMShape");
+                    if shapes.len() == 1 { matrix(shapes[0]) } else { None }
+                }).unwrap_or_default();
+                let a = placement(frame);
+                let b = named(holder, "DOMFrame").into_iter().find(|frame| frame.number("index", -1.0) == f64::from(next.frame)).map(placement).unwrap_or_default();
+                for segment in &mut source.segments {
+                    segment.start_a = apply_affine(&a, &segment.start_a);
+                    segment.start_b = apply_affine(&b, &segment.start_b);
+                    for curve in &mut segment.curves {
+                        curve.control_a = apply_affine(&a, &curve.control_a);
+                        curve.anchor_a = apply_affine(&a, &curve.anchor_a);
+                        curve.control_b = apply_affine(&b, &curve.control_b);
+                        curve.anchor_b = apply_affine(&b, &curve.anchor_b);
+                    }
+                }
+                for hint in &mut source.hints {
+                    hint.start = apply_affine(&a, &hint.start);
+                    hint.end = apply_affine(&b, &hint.end);
+                }
+                source
+            })
+            .and_then(|source| crate::morph::from_source(source, &key.shapes, &next.shapes))
+            .or_else(|| crate::morph::prepare(&key.shapes, &next.shapes));
+        if morph.is_some() { notes.morphs = notes.morphs.saturating_sub(1); }
+        keys[index].morph = morph;
+    }
     (keys, length)
+}
+
+fn morph_point(text: &str) -> Option<Point> {
+    let values: Vec<_> = text.split(',').map(str::trim).collect();
+    if values.len() != 2 { return None; }
+    let number = |text: &str| match text.strip_prefix('#') {
+        Some(hex) => numeral_value(hex, 16),
+        None => numeral_value(text, 10),
+    }.map(|value| value * 256.0 / TWIPS).filter(|value| value.is_finite());
+    Some(Point { x: number(values[0])?, y: number(values[1])? })
+}
+
+fn morph_source(el: &Element) -> Option<crate::morph::MorphSource> {
+    use crate::morph::{MorphCurve, MorphHint, MorphSegment, MorphSource};
+    let mut segments = Vec::new();
+    for segment in named(child(el, "morphSegments")?, "MorphSegment") {
+        let start_a = morph_point(segment.attr("startPointA")?)?;
+        let start_b = morph_point(segment.attr("startPointB")?)?;
+        let mut curves = Vec::new();
+        let mut previous_a = start_a;
+        let mut previous_b = start_b;
+        for curve in named(segment, "MorphCurves") {
+            let anchor_a = morph_point(curve.attr("anchorPointA")?)?;
+            let anchor_b = morph_point(curve.attr("anchorPointB")?)?;
+            let midpoint = |a: Point, b: Point| Point { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 };
+            curves.push(MorphCurve {
+                control_a: curve.attr("controlPointA").and_then(morph_point).unwrap_or_else(|| midpoint(previous_a, anchor_a)),
+                control_b: curve.attr("controlPointB").and_then(morph_point).unwrap_or_else(|| midpoint(previous_b, anchor_b)),
+                anchor_a, anchor_b, line: curve.flag("isLine", false),
+            });
+            previous_a = anchor_a;
+            previous_b = anchor_b;
+        }
+        segments.push(MorphSegment { start_a, start_b, curves,
+            strokes: [segment.number("strokeIndex1", -1.0) as i32, segment.number("strokeIndex2", -1.0) as i32],
+            fills: [segment.number("fillIndex1", -1.0) as i32, segment.number("fillIndex2", -1.0) as i32],
+        });
+    }
+    let mut hints = Vec::new();
+    if let Some(holder) = child(el, "morphHintsList") {
+        for hint in named(holder, "MorphHint") {
+            hints.push(MorphHint { start: morph_point(hint.attr("startPoint")?)?, end: morph_point(hint.attr("endPoint")?)?, key: hint.number("key", -1.0) as i32 });
+        }
+    }
+    Some(MorphSource { segments, hints, mapping: el.attr("mappingType").unwrap_or("distributive").to_string(), acceleration: el.number("acceleration", 0.0) })
 }
 
 fn frame_sound(frame: &Element, media: &Media, notes: &mut Notes) -> Option<crate::sound::SoundCue> {
@@ -1254,13 +1333,8 @@ fn shape(el: &Element, place: Affine, notes: &mut Notes) -> Vec<Shape> {
                 if run.nodes.len() < 2 {
                     continue;
                 }
-                let stroke = run
-                    .style
-                    .or(stroke_index)
-                    .and_then(|index| stroke_at(&strokes, index));
-                let seal = run
-                    .style
-                    .or(fill1)
+                let stroke = stroke_index.and_then(|index| stroke_at(&strokes, index));
+                let seal = fill1
                     .or(fill0)
                     .or(fill2)
                     .and_then(|index| paint_at(&fills, index));
@@ -1662,10 +1736,11 @@ fn strokes(el: &Element, notes: &mut Notes) -> Vec<(usize, Option<(String, f64)>
             let ink = match style.children.first() {
                 None => None,
                 Some(value) if value.name == "SolidStroke" => {
-                    let color = child(value, "SolidColor")
+                    let color = child(value, "fill").and_then(|fill| child(fill, "SolidColor"))
+                        .or_else(|| child(value, "SolidColor"))
                         .map(ink_of)
                         .unwrap_or_else(|| "#000000".to_string());
-                    Some((color, value.number("w", 0.0) / TWIPS))
+                    Some((color, value.attr("weight").map(|_| value.number("weight", 0.0)).unwrap_or_else(|| value.number("w", 0.0) / TWIPS)))
                 }
                 Some(value) if value.name == "PaintBrushStroke" => {
                     notes.brush += 1;
@@ -1773,8 +1848,6 @@ fn runs(text: &str, notes: &mut Notes) -> Vec<Run> {
     let tokens = tokens(text);
     let mut out: Vec<Run> = Vec::new();
     let mut current: Vec<PathNode> = Vec::new();
-    let mut pen: Option<Point> = None;
-    let mut style: Option<usize> = None;
     let mut at = 0usize;
     while at < tokens.len() {
         let marker = match tokens[at] {
@@ -1798,16 +1871,13 @@ fn runs(text: &str, notes: &mut Notes) -> Vec<Run> {
         match marker {
             '!' => {
                 let value = point.unwrap_or_else(|| Point { x: 0.0, y: 0.0 });
-                pen = Some(value.clone());
                 if !current.last().is_some_and(|node| same(&node.point, &value)) {
-                    close(&mut out, &mut current, style);
-                    style = None;
+                    close(&mut out, &mut current);
                     current.push(anchor(&value));
                 }
             }
             '|' => {
                 let value = point.unwrap_or_else(|| Point { x: 0.0, y: 0.0 });
-                pen = Some(value.clone());
                 if current.is_empty() {
                     current.push(anchor(&value));
                 }
@@ -1822,7 +1892,6 @@ fn runs(text: &str, notes: &mut Notes) -> Vec<Run> {
                         break;
                     }
                 };
-                pen = Some(value.clone());
                 match current.last_mut() {
                     Some(last) => last.handle_out = Some(mix(&last.point, &control, 2.0 / 3.0)),
                     None => current.push(anchor(&control)),
@@ -1832,15 +1901,7 @@ fn runs(text: &str, notes: &mut Notes) -> Vec<Run> {
                 current.push(node);
             }
             'S' => {
-                let index = next_number(&tokens, &mut at);
-                close(&mut out, &mut current, style);
-                style = match index {
-                    Some(value) if value > 0.0 => Some(value as usize),
-                    _ => None,
-                };
-                if let Some(value) = &pen {
-                    current.push(anchor(value));
-                }
+                if next_number(&tokens, &mut at).is_none() { notes.broken += 1; break; }
             }
             _ => {
                 notes.broken += 1;
@@ -1848,14 +1909,13 @@ fn runs(text: &str, notes: &mut Notes) -> Vec<Run> {
             }
         }
     }
-    close(&mut out, &mut current, style);
+    close(&mut out, &mut current);
     out
 }
 
-fn close(out: &mut Vec<Run>, current: &mut Vec<PathNode>, style: Option<usize>) {
+fn close(out: &mut Vec<Run>, current: &mut Vec<PathNode>) {
     if current.len() >= 2 {
         out.push(Run {
-            style,
             nodes: std::mem::take(current),
         });
     }
@@ -1998,7 +2058,7 @@ mod tests {
                     masked: false,
                     mask_provider: false,
                     length: 1,
-                    keys: vec![Keyframe { sound: None,
+                    keys: vec![Keyframe { morph: None, sound: None,
                         frame: 0,
                         shapes: vec![Shape::Bitmap {
                             x,
@@ -3074,6 +3134,54 @@ mod tests {
     }
 
     #[test]
+    fn morph_curves_use_fractional_twips_and_endpoint_matrices() {
+        let stroke = |edge: &str, matrix: &str| format!("<DOMShape>{matrix}<strokes><StrokeStyle index=\"1\"><SolidStroke weight=\"15.4\" w=\"1\"><fill><SolidColor color=\"#123456\" alpha=\"0.5\"/></fill></SolidStroke></StrokeStyle></strokes><edges><Edge strokeStyle=\"1\" edges=\"{edge}\"/></edges></DOMShape>");
+        let start = stroke("!0 0|256 0", "<matrix><Matrix tx=\"5\"/></matrix>");
+        let end = stroke("!0 256[128 512 256 256", "<matrix><Matrix tx=\"15\"/></matrix>").replace("alpha=\"0.5\"", "alpha=\"1\"");
+        let morph = "<MorphShape mappingType=\"angular\"><morphSegments><MorphSegment startPointA=\"0, 0\" startPointB=\"0, 1\" strokeIndex1=\"0\" strokeIndex2=\"0\"><MorphCurves controlPointA=\"0.5, 0\" controlPointB=\"0.5, 2\" anchorPointA=\"#1.0, 0\" anchorPointB=\"1, 1\"/></MorphSegment></morphSegments><morphHintsList><MorphHint startPoint=\"0, 0\" endPoint=\"0, 1\" key=\"3\"/></morphHintsList></MorphShape>";
+        let xml = stage_xml(&art(&format!("<DOMFrame index=\"0\" duration=\"10\" tweenType=\"shape\">{morph}<elements>{start}</elements></DOMFrame>{}", plain(10, 1, &end))));
+        let import = parse(&xml, "Imported", &[]).unwrap();
+        assert!(!import.notes.iter().any(|note| note.contains("shape tween")));
+        let layer = &import.doc.scenes[0].layers[0];
+        let tween = layer.keys[0].morph.as_ref().unwrap();
+        assert_eq!(tween.source.as_ref().unwrap().hints[0].end, Point { x: 15.0, y: 12.8 });
+        let evaluated = crate::document::evaluate_layer(layer, 5).unwrap();
+        let Shape::Path { nodes, stroke, width, .. } = &evaluated.shapes[0] else { panic!("path"); };
+        assert!((nodes[0].point.x - 10.0).abs() < 1e-8);
+        assert!((nodes[0].point.y - 6.4).abs() < 1e-8);
+        assert_eq!(stroke, "#123456c0");
+        assert_eq!(*width, 15.4);
+        assert!(nodes[0].handle_out.unwrap().y > nodes[0].point.y);
+        let (xml, members) = xfl::export_package(&import.doc);
+        assert!(xml.contains("<MorphCurves "));
+        let roundtrip = parse(&xml, "Imported", &members).unwrap();
+        let evaluated_again = crate::document::evaluate_layer(&roundtrip.doc.scenes[0].layers[0], 5).unwrap();
+        assert_eq!(evaluated.shapes, evaluated_again.shapes);
+    }
+
+    #[test]
+    fn morph_coordinates_decode_signed_hexadecimal() {
+        assert_eq!(morph_point("#FFFFFD.01, #0.72"), Some(Point { x: -38.35, y: 5.7 }));
+        assert_eq!(morph_point("1, NaN"), None);
+        assert_eq!(morph_point("1, 2, 3"), None);
+    }
+
+    #[test]
+    fn selection_flags_do_not_change_paint_or_split_contours() {
+        let body = "<DOMShape><fills><FillStyle index=\"1\"><SolidColor color=\"#ff0000\" alpha=\"0.00392156862745098\"/></FillStyle></fills><strokes><StrokeStyle index=\"1\"><SolidStroke weight=\"4\"><fill><SolidColor color=\"#00ff00\"/></fill></SolidStroke></StrokeStyle></strokes><edges><Edge fillStyle1=\"1\" strokeStyle=\"1\" edges=\"!0 0S2|200 0!200 0S4|200 200!200 200S7|0 200!0 200S0|0 0\"/></edges></DOMShape>";
+        let import = parse(&stage_xml(&art(&plain(0, 1, body))), "Selected", &[]).unwrap();
+        assert!(import.notes.is_empty());
+        let shapes = &import.doc.scenes[0].layers[0].keys[0].shapes;
+        assert_eq!(shapes.len(), 1);
+        let Shape::Path { nodes, closed, fill, stroke, width, .. } = &shapes[0] else { panic!("path"); };
+        assert_eq!(nodes.len(), 4);
+        assert!(*closed);
+        assert_eq!(fill, "#ff000001");
+        assert_eq!(stroke, "#00ff00");
+        assert_eq!(*width, 4.0);
+    }
+
+    #[test]
     fn malformed_xml_is_rejected() {
         for case in ["<DOMDocument width=\"640\"", "<DOMDocument></DOMWrong>", "<DOMDocument><timelines></DOMDocument>"] {
             let error = parse(case, "Imported", &[]).expect_err("malformed");
@@ -3363,7 +3471,7 @@ mod tests {
                     mask_provider: false,
                     length: 6,
                     keys: vec![
-                        Keyframe { sound: None,
+                        Keyframe { morph: None, sound: None,
                             frame: 0,
                             shapes: vec![Shape::Rect {
                                 x: 100.0,
@@ -3380,7 +3488,7 @@ mod tests {
                             easing: Easing::linear(),
                             label: None,
                         },
-                        Keyframe { sound: None,
+                        Keyframe { morph: None, sound: None,
                             frame: 3,
                             shapes: Vec::new(),
                             transform: Transform::default(),

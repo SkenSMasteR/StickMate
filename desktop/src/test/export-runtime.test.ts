@@ -271,6 +271,25 @@ afterEach(() => {
 });
 
 describe("export runtime", () => {
+  test("mapped shape tweens drive playback while keyframes keep their artwork", () => {
+    const path = (points: number[][]): Extract<Shape, { kind: "Path" }> => ({ kind: "Path", nodes: points.map(([x, y]) => ({ point: { x, y }, handle_in: null, handle_out: null })), closed: false, fill: "none", stroke: "#000000", width: 4 });
+    const start = { ...path([[0, 0], [20, 0]]), stroke: "#00000000" };
+    const end = path([[0, 20], [10, 30], [20, 20]]);
+    const mapped = { ...path([[0, 0], [10, 0], [20, 0]]), stroke: "#00000000" };
+    const { player } = mountPlayer(project({ scenes: [scene("s0", [layer("l0", { length: 11, keys: [
+      key(0, [start], { tween: true, morph: { start: [mapped], end: [end], source_start: [start], source_end: [end], source: null } }), key(10, [end])
+    ] })])] }));
+    log = [];
+    player.seek(5);
+    expect(log.filter(call => call[1] === "bezierCurveTo").map(call => call.slice(-2))).toEqual([[10, 15], [20, 10]]);
+    expect(log.filter(call => call[1] === "set:strokeStyle").map(call => call[2])).toContain("#00000080");
+    log = [];
+    player.seek(0);
+    expect(log.filter(call => call[1] === "bezierCurveTo").map(call => call.slice(-2))).toEqual([[20, 0]]);
+    log = [];
+    player.seek(10);
+    expect(log.filter(call => call[1] === "bezierCurveTo").map(call => call.slice(-2))).toEqual([[10, 30], [20, 20]]);
+  });
   test("shared symbol masks use isolated surfaces and blank mask frames hide artwork", () => {
     const mask = layer("mask", { maskProvider: true, length: 2,
       keys: [key(0, [{ ...dot, fill: "#000000" }]), key(1, [])] });

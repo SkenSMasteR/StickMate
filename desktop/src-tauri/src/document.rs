@@ -1869,6 +1869,8 @@ pub struct FrameRun {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Keyframe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub morph: Option<crate::morph::MorphTween>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound: Option<crate::sound::SoundCue>,
     pub frame: u32,
     pub shapes: Vec<Shape>,
@@ -1881,7 +1883,7 @@ pub struct Keyframe {
 
 impl Keyframe {
     fn empty(frame: u32) -> Self {
-        Self { sound: None,
+        Self { morph: None, sound: None,
             frame,
             shapes: Vec::new(),
             transform: Transform::default(),
@@ -1964,11 +1966,13 @@ impl Layer {
         if let Some(index) = self.key_index(frame) {
             return index;
         }
+        let evaluated = self.held_index(frame).filter(|index| self.keys[*index].morph.is_some())
+            .and_then(|_| evaluate_layer(self, frame));
         let key = match self.held_index(frame) {
-            Some(index) => Keyframe { sound: None,
+            Some(index) => Keyframe { morph: None, sound: None,
                 frame,
-                shapes: self.keys[index].shapes.clone(),
-                transform: self.keys[index].transform,
+                shapes: evaluated.as_ref().map(|value| value.shapes.clone()).unwrap_or_else(|| self.keys[index].shapes.clone()),
+                transform: evaluated.as_ref().map(|value| value.transform).unwrap_or(self.keys[index].transform),
                 tween: false,
                 easing: Easing::linear(),
                 label: None,
@@ -2454,18 +2458,19 @@ fn mix_point(a: &Point, b: &Point, t: f64) -> Point {
     }
 }
 
-fn mix_bytes(value: &str) -> Option<[u8; 3]> {
+fn mix_bytes(value: &str) -> Option<[u8; 4]> {
     let hex = value.strip_prefix('#')?;
     let digits: Vec<u8> = hex
         .chars()
         .filter_map(|c| c.to_digit(16).map(|d| d as u8))
         .collect();
     match digits.len() {
-        3 if digits.len() == hex.len() => Some([digits[0] * 17, digits[1] * 17, digits[2] * 17]),
-        6 if digits.len() == hex.len() => Some([
+        3 | 4 if digits.len() == hex.len() => Some([digits[0] * 17, digits[1] * 17, digits[2] * 17, digits.get(3).map(|value| value * 17).unwrap_or(255)]),
+        6 | 8 if digits.len() == hex.len() => Some([
             digits[0] * 16 + digits[1],
             digits[2] * 16 + digits[3],
             digits[4] * 16 + digits[5],
+            if digits.len() == 8 { digits[6] * 16 + digits[7] } else { 255 },
         ]),
         _ => None,
     }
@@ -2477,7 +2482,8 @@ fn mix_color(a: &str, b: &str, t: f64) -> String {
             let channel = |index: usize| {
                 (mix(x[index] as f64, y[index] as f64, t) + 0.5).floor() as u8
             };
-            format!("#{:02x}{:02x}{:02x}", channel(0), channel(1), channel(2))
+            let color = format!("#{:02x}{:02x}{:02x}", channel(0), channel(1), channel(2));
+            if x[3] == 255 && y[3] == 255 { color } else { format!("{color}{:02x}", channel(3)) }
         }
         _ => a.to_string(),
     }
@@ -2930,10 +2936,12 @@ pub fn evaluate_layer(layer: &Layer, frame: u32) -> Option<EvalLayer> {
             let raw = ((frame - key.frame) as f64 / span as f64).clamp(0.0, 1.0);
             let t = ease_progress(raw, &key.easing);
             transform = transform.lerp(next.transform, t);
-            key.shapes
+            let (start, end) = key.morph.as_ref().filter(|_| frame > key.frame)
+                .map(|morph| (&morph.start, &morph.end)).unwrap_or((&key.shapes, &next.shapes));
+            start
                 .iter()
                 .enumerate()
-                .map(|(position, shape)| match next.shapes.get(position) {
+                .map(|(position, shape)| match end.get(position) {
                     Some(other) => mix_shape(shape, other, t),
                     None => shape.clone(),
                 })
@@ -3409,6 +3417,7 @@ impl DocStore {
         let before = state.doc.clone();
         let mut next = before.clone();
         change(&mut next)?;
+        crate::morph::refresh(&mut next);
         if next == before {
             return Ok(before);
         }
@@ -3855,8 +3864,11 @@ impl DocStore {
             let layer = doc.leaf_mut(scene_id, layer_id)?;
             layer.writable()?;
             let index = layer.key_at(frame);
+            let morph = if tween && layer.keys[index].morph.is_none() { layer.keys.get(index + 1).and_then(|next| crate::morph::prepare(&layer.keys[index].shapes, &next.shapes)) } else { None };
             let key = &mut layer.keys[index];
             key.tween = tween;
+            if key.morph.is_none() { key.morph = morph; }
+            if !tween { key.morph = None; }
             if let Some(curve) = easing {
                 key.easing = curve.sanitized();
             }
@@ -5748,6 +5760,37 @@ mod tests {
             .evaluate_range(id, &fixture.scene, 5, 5)
             .expect("evaluate");
         assert_eq!(again[0], frames[5]);
+    }
+
+    #[test]
+    fn shape_tween_endpoint_edits_refresh_mapping_and_undo() {
+        let fixture = Fixture::new("morph-edit");
+        let path = |points: &[(f64, f64)]| Shape::Path { nodes: points.iter().map(|&(x, y)| PathNode { point: Point { x, y }, handle_in: None, handle_out: None }).collect(), closed: false, fill: "none".into(), stroke: "#000000".into(), width: 2.0, gradient: None };
+        fixture.store.edit(&fixture.doc.id, |doc| {
+            let layer = doc.leaf_mut(&fixture.scene, &fixture.layer)?;
+            layer.keys[0].shapes = vec![path(&[(0.0, 0.0), (20.0, 0.0)])];
+            layer.key_at(10);
+            layer.keys[1].shapes = vec![path(&[(0.0, 20.0), (10.0, 30.0), (20.0, 20.0)])];
+            Ok(())
+        }).unwrap();
+        let tweened = fixture.store.set_tween(&fixture.doc.id, &fixture.scene, &fixture.layer, 0, true, None).unwrap();
+        let mapping = fixture.target(&tweened).keys[0].morph.as_ref().unwrap().clone();
+        let edited = fixture.store.edit_named(&fixture.doc.id, "edit_shape", |doc| {
+            let layer = doc.leaf_mut(&fixture.scene, &fixture.layer)?;
+            if let Shape::Path { nodes, .. } = &mut layer.keys[1].shapes[0] { nodes[1].point.y = 50.0; }
+            Ok(())
+        }).unwrap();
+        let updated = fixture.target(&edited).keys[0].morph.as_ref().unwrap();
+        assert_ne!(updated.end, mapping.end);
+        assert_eq!(updated.source_end, fixture.target(&edited).keys[1].shapes);
+        let undone = fixture.store.undo(&fixture.doc.id).unwrap();
+        assert_eq!(fixture.target(&undone).keys[0].morph.as_ref(), Some(&mapping));
+        let midpoint = evaluate_layer(fixture.target(&undone), 5).unwrap();
+        let inserted = fixture.store.keyframe(&fixture.doc.id, &fixture.scene, &fixture.layer, 5, false).unwrap();
+        assert_eq!(fixture.target(&inserted).keys[1].shapes, midpoint.shapes);
+        fixture.store.undo(&fixture.doc.id).unwrap();
+        let disabled = fixture.store.set_tween(&fixture.doc.id, &fixture.scene, &fixture.layer, 0, false, None).unwrap();
+        assert!(fixture.target(&disabled).keys[0].morph.is_none());
     }
 
     #[test]
@@ -11828,7 +11871,7 @@ mod tests {
     }
 
     fn held(frame: u32, shapes: Vec<Shape>) -> Keyframe {
-        Keyframe { sound: None,
+        Keyframe { morph: None, sound: None,
             frame,
             shapes,
             transform: Transform::default(),

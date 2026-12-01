@@ -186,20 +186,22 @@
       return null;
     }
     const hex = value.slice(1);
-    if (!/^[0-9a-fA-F]{3}$/.test(hex) && !/^[0-9a-fA-F]{6}$/.test(hex)) {
+    if (!/^(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(hex)) {
       return null;
     }
-    if (hex.length === 3) {
+    if (hex.length <= 4) {
       return [
         parseInt(hex.charAt(0), 16) * 17,
         parseInt(hex.charAt(1), 16) * 17,
-        parseInt(hex.charAt(2), 16) * 17
+        parseInt(hex.charAt(2), 16) * 17,
+        hex.length === 4 ? parseInt(hex.charAt(3), 16) * 17 : 255
       ];
     }
     return [
       parseInt(hex.slice(0, 2), 16),
       parseInt(hex.slice(2, 4), 16),
-      parseInt(hex.slice(4, 6), 16)
+      parseInt(hex.slice(4, 6), 16),
+      hex.length === 8 ? parseInt(hex.slice(6, 8), 16) : 255
     ];
   }
 
@@ -210,7 +212,7 @@
       return a;
     }
     let out = "#";
-    for (let index = 0; index < 3; index += 1) {
+    for (let index = 0; index < (from[3] === 255 && to[3] === 255 ? 3 : 4); index += 1) {
       out += Math.floor(mix(from[index], to[index], t) + 0.5)
         .toString(16)
         .padStart(2, "0");
@@ -1067,8 +1069,9 @@
             scale: transform.scale + (next.transform.scale - transform.scale) * t,
             opacity: transform.opacity + (next.transform.opacity - transform.opacity) * t
           };
-          shapes = key.shapes.map((shape, position) => {
-            const other = next.shapes[position];
+          const morph = frame > key.frame ? key.morph : null;
+          shapes = (morph ? morph.start : key.shapes).map((shape, position) => {
+            const other = (morph ? morph.end : next.shapes)[position];
             return other ? mixShape(shape, other, t) : shape;
           });
         }

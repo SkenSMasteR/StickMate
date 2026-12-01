@@ -215,6 +215,7 @@ pub enum Element {
 }
 
 pub struct XflFrame {
+    pub morph: Option<crate::morph::MorphSource>,
     pub sound: Option<crate::sound::SoundCue>,
     pub index: u32,
     pub duration: u32,
@@ -922,6 +923,7 @@ pub fn export_frames(layer: &Layer, library: &mut Library) -> Vec<XflFrame> {
     for (position, key) in layer.keys.iter().enumerate() {
         if position == 0 && key.frame > 0 {
             frames.push(XflFrame {
+                morph: None,
                 sound: None,
                 index: 0,
                 duration: key.frame,
@@ -937,6 +939,25 @@ pub fn export_frames(layer: &Layer, library: &mut Library) -> Vec<XflFrame> {
             .map(|next| next.frame)
             .unwrap_or_else(|| layer.length.max(key.frame + 1));
         frames.push(XflFrame {
+            morph: key.morph.as_ref().map(|morph| {
+                let mut source = crate::morph::export_source(morph);
+                let next = layer.keys.get(position + 1).unwrap_or(key);
+                for segment in &mut source.segments {
+                    segment.start_a = place(&key.transform, &segment.start_a);
+                    segment.start_b = place(&next.transform, &segment.start_b);
+                    for curve in &mut segment.curves {
+                        curve.control_a = place(&key.transform, &curve.control_a);
+                        curve.anchor_a = place(&key.transform, &curve.anchor_a);
+                        curve.control_b = place(&next.transform, &curve.control_b);
+                        curve.anchor_b = place(&next.transform, &curve.anchor_b);
+                    }
+                }
+                for hint in &mut source.hints {
+                    hint.start = place(&key.transform, &hint.start);
+                    hint.end = place(&next.transform, &hint.end);
+                }
+                source
+            }),
             sound: key.sound.clone().and_then(|mut cue| {
                 cue.sound = library.sound_names.get(&cue.sound)?.clone();
                 Some(cue)
@@ -1213,11 +1234,30 @@ fn frame_xml(frame: &XflFrame, indent: &str) -> String {
     } else {
         String::new()
     };
+    let morph = frame.morph.as_ref().filter(|_| frame.tween).map(|source| morph_xml(source, &format!("{indent}     "))).unwrap_or_default();
     format!(
-        "{indent}<DOMFrame index=\"{}\" duration=\"{}\" keyMode=\"{mode}\"{tween}{sound_flags}>\n{envelope}{easing}{elements}{label}{indent}</DOMFrame>\n",
+        "{indent}<DOMFrame index=\"{}\" duration=\"{}\" keyMode=\"{mode}\"{tween}{sound_flags}>\n{envelope}{easing}{morph}{elements}{label}{indent}</DOMFrame>\n",
         frame.index,
         frame.duration.max(1)
     )
+}
+
+fn morph_xml(source: &crate::morph::MorphSource, indent: &str) -> String {
+    let point = |p: &Point| format!("{}, {}", p.x * 20.0 / 256.0, p.y * 20.0 / 256.0);
+    let mut out = format!("{indent}<MorphShape mappingType=\"{}\" acceleration=\"{}\"><morphSegments>\n", escape(&source.mapping), source.acceleration);
+    for segment in &source.segments {
+        out.push_str(&format!("{indent}<MorphSegment startPointA=\"{}\" startPointB=\"{}\" strokeIndex1=\"{}\" strokeIndex2=\"{}\" fillIndex1=\"{}\" fillIndex2=\"{}\">\n", point(&segment.start_a), point(&segment.start_b), segment.strokes[0], segment.strokes[1], segment.fills[0], segment.fills[1]));
+        for curve in &segment.curves {
+            out.push_str(&format!("{indent}<MorphCurves controlPointA=\"{}\" controlPointB=\"{}\" anchorPointA=\"{}\" anchorPointB=\"{}\" isLine=\"{}\"/>\n", point(&curve.control_a), point(&curve.control_b), point(&curve.anchor_a), point(&curve.anchor_b), curve.line));
+        }
+        out.push_str(&format!("{indent}</MorphSegment>\n"));
+    }
+    out.push_str(&format!("{indent}</morphSegments><morphHintsList>\n"));
+    for hint in &source.hints {
+        out.push_str(&format!("{indent}<MorphHint startPoint=\"{}\" endPoint=\"{}\" key=\"{}\"/>\n", point(&hint.start), point(&hint.end), hint.key));
+    }
+    out.push_str(&format!("{indent}</morphHintsList></MorphShape>\n"));
+    out
 }
 
 fn shape_xml(shape: &XflShape, indent: &str) -> String {
@@ -1450,7 +1490,7 @@ mod tests {
     use crate::media::png;
 
     fn key(frame: u32, shapes: Vec<Shape>) -> Keyframe {
-        Keyframe { sound: None,
+        Keyframe { morph: None, sound: None,
             frame,
             shapes,
             transform: Transform::default(),

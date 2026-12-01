@@ -6,6 +6,7 @@ mod export;
 pub mod fla;
 mod frames;
 mod media;
+pub mod morph;
 mod path;
 mod prefs;
 mod rig;

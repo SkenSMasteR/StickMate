@@ -997,6 +997,7 @@ export function easeProgress(t: number, easing: Easing | null | undefined): numb
 }
 
 export interface Keyframe {
+  morph?: { start: Shape[]; end: Shape[]; source_start: Shape[]; source_end: Shape[]; source: unknown } | null;
   sound?: SoundCue | null;
   frame: number;
   shapes: Shape[];

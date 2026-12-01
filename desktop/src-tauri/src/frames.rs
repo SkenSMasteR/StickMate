@@ -24,7 +24,7 @@ fn check_frame(layer: &Layer, frame: u32) -> Result<(), String> {
 }
 
 fn empty_key(frame: u32) -> Keyframe {
-    Keyframe { sound: None,
+    Keyframe { morph: None, sound: None,
         frame,
         shapes: Vec::new(),
         transform: Transform::default(),
@@ -52,7 +52,7 @@ fn clip_of(layer: &Layer, frame: u32, count: u32) -> FrameClip {
     if layer.key_index(frame).is_none() {
         if let Some(index) = layer.held_index(frame) {
             let held = &layer.keys[index];
-            keys.push(Keyframe { sound: None,
+            keys.push(Keyframe { morph: None, sound: None,
                 frame: 0,
                 shapes: held.shapes.clone(),
                 transform: held.transform,
@@ -419,7 +419,7 @@ mod tests {
     }
 
     fn key(frame: u32, x: f64) -> Keyframe {
-        Keyframe { sound: None,
+        Keyframe { morph: None, sound: None,
             frame,
             shapes: vec![Shape::Stroke {
                 points: vec![Point { x, y: 0.0 }, Point { x, y: 10.0 }],
