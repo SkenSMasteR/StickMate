@@ -731,7 +731,10 @@ mod tests {
             import.doc.symbols[0].kind,
             crate::document::SymbolKind::MovieClip
         );
-        match &import.doc.scenes[0].layers[0].keys[0].shapes[0] {
+        let Shape::Group { children } = &import.doc.scenes[0].layers[0].keys[0].shapes[0] else {
+            panic!("expected the placement group");
+        };
+        match &children[0] {
             Shape::Instance {
                 symbol,
                 name,

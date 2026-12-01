@@ -198,12 +198,11 @@ fn loop_mode(value: Option<&str>) -> LoopMode {
     }
 }
 
-fn instance(el: &Element, media: &Media, notes: &mut Notes) -> Option<Shape> {
+fn instance(el: &Element, mut place: Affine, media: &Media, notes: &mut Notes) -> Option<Shape> {
     if let Some(filters) = child(el, "filters") {
         notes.filters += filters.children.len();
     }
     let id = media.library.get(el.attr("libraryItemName")?)?;
-    let mut place = matrix(el);
     if el.flag("FlipX", false) {
         place.a = -place.a;
         place.c = -place.c;
@@ -394,7 +393,7 @@ fn prune_layers(layers: &mut [Layer], ids: &HashSet<String>, notes: &mut Notes) 
 }
 
 fn prune_shapes(shapes: &mut Vec<Shape>, ids: &HashSet<String>, notes: &mut Notes) {
-    shapes.retain(|shape| match shape {
+    shapes.retain_mut(|shape| match shape {
         Shape::Instance { symbol, .. } => {
             let landed = ids.contains(symbol);
             if !landed {
@@ -402,13 +401,12 @@ fn prune_shapes(shapes: &mut Vec<Shape>, ids: &HashSet<String>, notes: &mut Note
             }
             landed
         }
+        Shape::Group { children } => {
+            prune_shapes(children, ids, notes);
+            !children.is_empty()
+        }
         _ => true,
     });
-    for shape in shapes {
-        if let Shape::Group { children } = shape {
-            prune_shapes(children, ids, notes);
-        }
-    }
 }
 
 fn build(xml: &str) -> Result<Element, String> {
@@ -881,7 +879,7 @@ fn frames(holder: &Element, media: &Media, notes: &mut Notes) -> (Vec<Keyframe>,
         }
         let mut shapes = Vec::new();
         for items in named(frame, "elements") {
-            shapes.extend(elements(items, media, notes));
+            shapes.extend(elements(items, &Affine::default(), media, notes));
         }
         let mode = frame.attr("keyMode").unwrap_or("");
         let kind = frame.attr("tweenType").unwrap_or("none");
@@ -954,31 +952,43 @@ fn preset(method: &str) -> Option<Easing> {
     }
 }
 
-fn elements(holder: &Element, media: &Media, notes: &mut Notes) -> Vec<Shape> {
+fn elements(holder: &Element, parent: &Affine, media: &Media, notes: &mut Notes) -> Vec<Shape> {
     let mut out = Vec::new();
     for item in &holder.children {
+        let local = matrix(item);
+        let place = local.unwrap_or(*parent);
         match item.name.as_str() {
-            "DOMShape" => out.extend(shape(item, notes)),
-            "DOMStaticText" | "DOMDynamicText" | "DOMInputText" => out.extend(text(item)),
-            "DOMBitmapInstance" => match bitmap(item, media) {
+            "DOMShape" => out.extend(shape(item, place, notes)),
+            "DOMStaticText" | "DOMDynamicText" | "DOMInputText" => {
+                out.extend(text(item, place));
+            }
+            "DOMBitmapInstance" => match bitmap(item, place, media) {
                 Some(shape) => out.push(shape),
                 None => notes.unread += 1,
             },
-            "DOMSymbolInstance" | "DOMInstance" => match instance(item, media, notes) {
+            "DOMSymbolInstance" | "DOMInstance" => match instance(item, place, media, notes) {
                 Some(shape) => out.push(shape),
                 None => notes.symbols += 1,
             },
-            "DOMElement" => out.extend(elements(item, media, notes)),
+            "DOMGroup" => {
+                if let Some(members) = child(item, "members") {
+                    let place = local.map_or(*parent, |m| xfl::compose(parent, &m));
+                    let children = elements(members, &place, media, notes);
+                    if !children.is_empty() {
+                        out.push(Shape::Group { children });
+                    }
+                }
+            }
+            "DOMElement" => out.extend(elements(item, parent, media, notes)),
             _ => {}
         }
     }
     out
 }
 
-fn bitmap(el: &Element, media: &Media) -> Option<Shape> {
+fn bitmap(el: &Element, place: Affine, media: &Media) -> Option<Shape> {
     let bytes = media.read(el.attr("libraryItemName")?)?;
     let info = crate::media::inspect(&bytes).ok()?;
-    let place = matrix(el);
     let width = info.width as f64;
     let height = info.height as f64;
     let stretched = (width * place.a, height * place.d);
@@ -1006,32 +1016,22 @@ fn is_box(w: f64, h: f64) -> bool {
     w > 0.0 && h > 0.0 && w <= 16384.0 && h <= 16384.0
 }
 
-fn matrix(el: &Element) -> Affine {
-    match child(el, "matrix").and_then(|holder| child(holder, "Matrix")) {
-        Some(value) => Affine {
-            a: value.number("a", 1.0),
-            b: value.number("b", 0.0),
-            c: value.number("c", 0.0),
-            d: value.number("d", 1.0),
-            e: value.number("tx", 0.0),
-            f: value.number("ty", 0.0),
-        },
-        None => Affine {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 1.0,
-            e: 0.0,
-            f: 0.0,
-        },
-    }
+fn matrix(el: &Element) -> Option<Affine> {
+    let value = child(child(el, "matrix")?, "Matrix")?;
+    Some(Affine {
+        a: value.number("a", 1.0),
+        b: value.number("b", 0.0),
+        c: value.number("c", 0.0),
+        d: value.number("d", 1.0),
+        e: value.number("tx", 0.0),
+        f: value.number("ty", 0.0),
+    })
 }
 
-fn shape(el: &Element, notes: &mut Notes) -> Vec<Shape> {
+fn shape(el: &Element, place: Affine, notes: &mut Notes) -> Vec<Shape> {
     if child(el, "filters").is_some() {
         notes.filters += 1;
     }
-    let place = matrix(el);
     let fills = fills(el, notes);
     let strokes = strokes(el, notes);
     let mut painted: Vec<FaceRun> = Vec::new();
@@ -1675,7 +1675,7 @@ fn same(a: &Point, b: &Point) -> bool {
     (a.x - b.x).abs() < 0.0001 && (a.y - b.y).abs() < 0.0001
 }
 
-fn text(el: &Element) -> Vec<Shape> {
+fn text(el: &Element, place: Affine) -> Vec<Shape> {
     let mut value = String::new();
     let mut first: Option<&Element> = None;
     for run in runs_of_text(el) {
@@ -1696,7 +1696,6 @@ fn text(el: &Element) -> Vec<Shape> {
     let attrs = child(run, "textAttrs")
         .and_then(|holder| child(holder, "DOMTextAttrs"))
         .unwrap_or(run);
-    let place = matrix(el);
     let size = attrs.number("size", 12.0).max(1.0);
     let line = attrs.number("lineHeight", size * crate::document::TEXT_LEADING);
     let spacing = attrs.number("letterSpacing", 0.0);
@@ -1837,6 +1836,24 @@ mod tests {
 
     fn parsed(xml: &str) -> Document {
         parse(xml, "Imported", &[]).expect("parse").doc
+    }
+
+    #[test]
+    fn grouped_art_uses_its_explicit_matrix_or_inherits_nested_group_matrices() {
+        let bitmap = |matrix: &str| format!("<DOMBitmapInstance libraryItemName=\"Bitmap 1\">{matrix}</DOMBitmapInstance>");
+        let shift = "<matrix><Matrix tx=\"4\" ty=\"5\"/></matrix>";
+        let path = square(0.0).replace("<DOMShape>", &format!("<DOMShape>{shift}"));
+        let nested = format!(
+            "<DOMGroup><matrix><Matrix a=\"2\" d=\"3\" tx=\"8\" ty=\"9\"/></matrix><members>{}{}</members></DOMGroup>",
+            bitmap(""), bitmap("<matrix><Matrix/></matrix>"),
+        );
+        let shapes = placed(&format!("<DOMGroup>{shift}<members>{path}{nested}</members></DOMGroup>"));
+        let [Shape::Group { children }] = shapes.as_slice() else { panic!("outer group") };
+        let [Shape::Path { nodes, .. }, Shape::Group { children }] = children.as_slice() else { panic!("path and nested group") };
+        assert_eq!(nodes[0].point, Point { x: 4.0, y: 5.0 });
+        let [Shape::Bitmap { x, y, w, h, .. }, Shape::Bitmap { x: ix, y: iy, w: iw, h: ih, .. }] = children.as_slice() else { panic!("bitmap members") };
+        assert_eq!((*x, *y, *w, *h), (12.0, 14.0, 80.0, 60.0));
+        assert_eq!((*ix, *iy, *iw, *ih), (0.0, 0.0, 40.0, 20.0));
     }
 
     fn path_of(key: &Keyframe) -> (Vec<PathNode>, bool, String) {
@@ -2443,8 +2460,9 @@ mod tests {
     }
 
     #[test]
-    fn a_placement_on_a_symbol_that_later_fails_to_land_is_pruned() {
-        let inside = placement("libraryItemName=\"Guy\"", "");
+    fn a_group_emptied_by_a_missing_symbol_is_pruned() {
+        let missing = placement("libraryItemName=\"Guy\"", "");
+        let inside = format!("<DOMGroup><members><DOMGroup><members>{missing}</members></DOMGroup></members></DOMGroup>");
         let members = vec![symbol_member("Dot", "id-2", &art(&plain(0, 1, &inside)))];
         let xml = library_stage(
             &format!("{}{}", include("Dot.xml", "id-2"), include("Guy.xml", "id-1")),

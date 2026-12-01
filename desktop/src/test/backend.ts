@@ -16,6 +16,7 @@ import {
   linearEasing,
   looksLikeImage,
   polygonVertices,
+  sceneLength,
   shapeBounds,
   shapeGradient,
   TEXT_LEADING,
@@ -1466,10 +1467,6 @@ function mixShape(a: Shape, b: Shape, t: number): Shape {
   return structuredClone(a);
 }
 
-function symbolLength(symbol: SymbolDef): number {
-  return Math.max(1, ...symbol.layers.map((layer) => layer.length));
-}
-
 function heldFrame(layer: Layer, frame: number): number {
   const index = heldIndex(layer, frame);
   return index < 0 ? frame : layer.keys[index].frame;
@@ -1635,7 +1632,7 @@ function expandShape(
     return [structuredClone(shape)];
   }
   const local = localFrame(
-    symbolLength(symbols[index]),
+    sceneLength(symbols[index]),
     shape.looping,
     shape.firstFrame,
     elapsed
@@ -1682,7 +1679,9 @@ function symbolLayers(
   const out: Shape[] = [];
   for (const layer of layers) {
     if (layer.folder) {
-      out.push(...symbolLayers(layer.children, frame, opacity * layer.opacity, symbols, book));
+      if (layer.visible) {
+        out.push(...symbolLayers(layer.children, frame, opacity * layer.opacity, symbols, book));
+      }
       continue;
     }
     const item = evaluateLayer(layer, frame);

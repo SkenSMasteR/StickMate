@@ -18,9 +18,9 @@
     return length;
   }
 
-  function sceneLength(scene) {
+  function timelineLength(timeline) {
     let length = 1;
-    for (const layer of scene.layers) {
+    for (const layer of timeline.layers) {
       length = Math.max(length, layerLength(layer));
     }
     return length;
@@ -837,14 +837,6 @@
     return out;
   }
 
-  function symbolLength(symbol) {
-    let length = 1;
-    for (const layer of symbol.layers) {
-      length = Math.max(length, layer.length);
-    }
-    return length;
-  }
-
   function heldFrame(layer, frame) {
     const key = heldKey(layer, frame);
     return key ? key.frame : frame;
@@ -894,7 +886,7 @@
       return [JSON.parse(JSON.stringify(shape))];
     }
     const local = localFrame(
-      symbolLength(symbols[index]),
+      timelineLength(symbols[index]),
       shape.looping,
       shape.firstFrame,
       elapsed
@@ -930,7 +922,9 @@
     const out = [];
     for (const layer of layers) {
       if (layer.folder) {
-        out.push(...symbolLayers(layer.children, frame, opacity * layer.opacity, symbols, book));
+        if (layer.visible) {
+          out.push(...symbolLayers(layer.children, frame, opacity * layer.opacity, symbols, book));
+        }
         continue;
       }
       const item = evaluateLayer(layer, frame);
@@ -1337,7 +1331,7 @@
     let frameCount = 0;
     if (endFrame === null) {
       for (const scene of scenes) {
-        frameCount += sceneLength(scene);
+        frameCount += timelineLength(scene);
       }
     } else {
       frameCount = endFrame - startFrame + 1;
@@ -1367,8 +1361,8 @@
         local = startFrame + at;
       } else {
         let index = 0;
-        while (index < scenes.length - 1 && local >= sceneLength(scenes[index])) {
-          local -= sceneLength(scenes[index]);
+        while (index < scenes.length - 1 && local >= timelineLength(scenes[index])) {
+          local -= timelineLength(scenes[index]);
           index += 1;
         }
         scene = scenes[index];

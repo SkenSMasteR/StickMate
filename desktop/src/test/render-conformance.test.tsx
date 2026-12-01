@@ -768,7 +768,13 @@ function symbolFixture(): SymbolDef[] {
               placed("y-walk", { looping: "singleFrame", firstFrame: 2 })
             ]),
             leafLayer("y-dot-5", "Gone", [bar], { visible: false }),
-            leafLayer("y-dot-6", "Self", [placed("y-dot")])
+            leafLayer("y-dot-6", "Self", [placed("y-dot")]),
+            folderLayer(
+              "y-dot-7",
+              "Hidden folder",
+              [leafLayer("y-dot-8", "Visible child", [bar, placed("y-walk")])],
+              { visible: false }
+            )
           ],
           { opacity: 0.75 }
         )
@@ -779,10 +785,14 @@ function symbolFixture(): SymbolDef[] {
       name: "Walk",
       kind: "graphic",
       layers: [
-        leafLayer("y-walk-1", "Steps", walk({ x: 0, y: 0 }), {
-          length: 3,
-          keys: [key(0, walk({ x: 0, y: 0 })), key(1, walk({ x: 5, y: 0 })), key(2, walk({ x: 0, y: 6 }))]
-        })
+        folderLayer("y-walk-2", "Walk cycle", [
+          folderLayer("y-walk-3", "Artwork", [
+            leafLayer("y-walk-1", "Steps", walk({ x: 0, y: 0 }), {
+              length: 3,
+              keys: [key(0, walk({ x: 0, y: 0 })), key(1, walk({ x: 5, y: 0 })), key(2, walk({ x: 0, y: 6 }))]
+            })
+          ])
+        ])
       ]
     }
   ];

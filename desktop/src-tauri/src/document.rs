@@ -2773,7 +2773,7 @@ impl Symbol {
     pub(crate) fn length(&self) -> u32 {
         self.layers
             .iter()
-            .map(|layer| layer.length)
+            .map(Layer::content_length)
             .max()
             .unwrap_or(1)
             .max(1)
@@ -2999,6 +2999,9 @@ fn symbol_layers(
     let mut out = Vec::new();
     for layer in layers {
         if layer.folder {
+            if !layer.visible {
+                continue;
+            }
             out.extend(symbol_layers(
                 &layer.children,
                 frame,
@@ -11821,6 +11824,58 @@ mod tests {
         doc.scenes[0].layers[0].keys[0].shapes = vec![placed("y1", LoopMode::Loop, 0, false)];
         let scene = doc.scenes[0].id.clone();
         assert!(drawn(&doc.evaluate(&scene, 0).expect("evaluate").layers).is_empty());
+    }
+
+    #[test]
+    fn a_symbol_folder_controls_visibility_of_its_descendants() {
+        let mut doc = Fixture::new("expand-hidden-folder").doc.clone();
+        let mut inner = Layer::new_folder("Inner".into());
+        inner.visible = false;
+        inner.children.push(ink_layer("inside", 1.0, 1, vec![held(0, vec![plate(20.0)])]));
+        let mut outer = Layer::new_folder("Outer".into());
+        outer.children = vec![
+            ink_layer("sibling", 1.0, 1, vec![held(0, vec![plate(5.0)])]),
+            inner,
+        ];
+        doc.symbols = vec![symbol("y1", vec![outer])];
+        doc.scenes[0].layers[0].keys[0].shapes = vec![placed("y1", LoopMode::Loop, 0, true)];
+        let scene = &doc.scenes[0].id;
+        let frame = doc.evaluate(scene, 0).expect("evaluate");
+        assert_eq!(boxes(&drawn(&frame.layers)), vec![(5.0, 0.0, 10.0, 10.0)]);
+
+        doc.symbols[0].layers[0].children[1].visible = true;
+        let frame = doc.evaluate(scene, 0).expect("evaluate");
+        assert_eq!(
+            boxes(&drawn(&frame.layers)),
+            vec![(5.0, 0.0, 10.0, 10.0), (20.0, 0.0, 10.0, 10.0)]
+        );
+    }
+
+    #[test]
+    fn a_symbol_loop_spans_nested_layers_after_its_first_frame() {
+        let mut doc = Fixture::new("expand-folder-loop").doc.clone();
+        let mut outer = Layer::new_folder("Outer".into());
+        assert_eq!(symbol("empty", vec![outer.clone()]).length(), 1);
+        let mut inner = Layer::new_folder("Inner".into());
+        inner.children.push(ink_layer("ink", 1.0, 3, vec![
+            held(0, vec![plate(0.0)]),
+            held(1, vec![plate(10.0)]),
+            held(2, vec![plate(20.0)]),
+        ]));
+        let mut hidden = Layer::new_folder("Hidden".into());
+        hidden.visible = false;
+        hidden.children.push(ink_layer("long", 1.0, 4, vec![held(0, vec![plate(30.0)])]));
+        outer.children = vec![inner, hidden];
+        doc.symbols = vec![symbol("y1", vec![outer])];
+        let layer = &mut doc.scenes[0].layers[0];
+        layer.length = 4;
+        layer.keys[0].shapes = vec![placed("y1", LoopMode::Loop, 1, true)];
+        let scene = &doc.scenes[0].id;
+        let seen: Vec<_> = (0..4).map(|frame| {
+            let frame = doc.evaluate(scene, frame).expect("evaluate");
+            boxes(&drawn(&frame.layers)).first().map(|rect| rect.0)
+        }).collect();
+        assert_eq!(seen, vec![Some(10.0), Some(20.0), None, Some(10.0)]);
     }
 
     #[test]

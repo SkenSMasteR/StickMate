@@ -208,6 +208,7 @@ pub enum Element {
     Text(XflText),
     Bitmap(XflBitmapInstance),
     Instance(XflInstance),
+    Group(Vec<Element>),
 }
 
 pub struct XflFrame {
@@ -394,7 +395,7 @@ fn apply(matrix: &Affine, point: &Point) -> Point {
     }
 }
 
-fn compose(outer: &Affine, inner: &Affine) -> Affine {
+pub(crate) fn compose(outer: &Affine, inner: &Affine) -> Affine {
     Affine {
         a: outer.a * inner.a + outer.c * inner.b,
         b: outer.b * inner.a + outer.d * inner.b,
@@ -689,7 +690,13 @@ fn push_elements(
 ) {
     for shape in shapes {
         match shape {
-            Shape::Group { children } => push_elements(children, matrix, transform, out, library),
+            Shape::Group { children } => {
+                let mut members = Vec::with_capacity(children.len());
+                push_elements(children, matrix, transform, &mut members, library);
+                if !members.is_empty() {
+                    out.push(Element::Group(members));
+                }
+            }
             Shape::Text {
                 x,
                 y,
@@ -1089,30 +1096,32 @@ fn layer_xml(layer: &XflLayer, indent: &str, current: bool) -> String {
     )
 }
 
-fn frame_xml(frame: &XflFrame, indent: &str) -> String {
-    let elements = if frame.elements.is_empty() {
-        format!("{indent}     <elements/>\n")
-    } else {
-        let mut inner = format!("{indent}     <elements>\n");
-        for element in &frame.elements {
-            match element {
-                Element::Shape(shape) => {
-                    inner.push_str(&shape_xml(shape, &format!("{indent}          ")))
-                }
-                Element::Text(text) => {
-                    inner.push_str(&text_xml(text, &format!("{indent}          ")))
-                }
-                Element::Bitmap(instance) => {
-                    inner.push_str(&bitmap_xml(instance, &format!("{indent}          ")))
-                }
-                Element::Instance(instance) => {
-                    inner.push_str(&instance_xml(instance, &format!("{indent}          ")))
-                }
+fn write_elements(out: &mut String, container: &str, elements: &[Element], indent: &str) {
+    if elements.is_empty() {
+        out.push_str(&format!("{indent}<{container}/>\n"));
+        return;
+    }
+    out.push_str(&format!("{indent}<{container}>\n"));
+    let child_indent = format!("{indent}     ");
+    for element in elements {
+        match element {
+            Element::Shape(shape) => out.push_str(&shape_xml(shape, &child_indent)),
+            Element::Text(text) => out.push_str(&text_xml(text, &child_indent)),
+            Element::Bitmap(instance) => out.push_str(&bitmap_xml(instance, &child_indent)),
+            Element::Instance(instance) => out.push_str(&instance_xml(instance, &child_indent)),
+            Element::Group(members) => {
+                out.push_str(&format!("{child_indent}<DOMGroup>\n"));
+                write_elements(out, "members", members, &format!("{child_indent}     "));
+                out.push_str(&format!("{child_indent}</DOMGroup>\n"));
             }
         }
-        inner.push_str(&format!("{indent}     </elements>\n"));
-        inner
-    };
+    }
+    out.push_str(&format!("{indent}</{container}>\n"));
+}
+
+fn frame_xml(frame: &XflFrame, indent: &str) -> String {
+    let mut elements = String::new();
+    write_elements(&mut elements, "elements", &frame.elements, &format!("{indent}     "));
     let label = match &frame.label {
         Some(name) => format!("{indent}     <FrameLabel name=\"{}\"/>\n", escape(name)),
         None => String::new(),
@@ -1770,18 +1779,46 @@ mod tests {
     }
 
     #[test]
-    fn groups_export_their_children_as_plain_elements() {
+    fn nested_groups_keep_member_order_placement_and_tween_on_round_trip() {
+        let source = crate::media::data_url("png", &png(20, 10));
         let group = Shape::Group {
-            children: vec![rect(0.0, 0.0, 2.0, 2.0), rect(3.0, 3.0, 1.0, 1.0)],
+            children: vec![
+                rect(0.0, 0.0, 2.0, 2.0),
+                Shape::Group {
+                    children: vec![
+                        image(4.0, 6.0, 20.0, 10.0, &source),
+                        rect(3.0, 3.0, 1.0, 1.0),
+                    ],
+                },
+            ],
         };
-        let xml = layer_xml(
-            &export_layer(&layer(vec![key(0, vec![group])], 1), 0, &mut bits()),
-            "",
-            false,
-        );
-        assert_eq!(xml.matches("<DOMShape").count(), 2);
-        assert!(xml.contains("!0 0"));
-        assert!(xml.contains("!60 60"));
+        let mut first = key(0, vec![group.clone()]);
+        first.tween = true;
+        first.transform.x = 10.0;
+        let mut doc = book(Vec::new());
+        doc.scenes[0].layers = vec![layer(vec![first, key(5, vec![group])], 6)];
+
+        let (xml, members) = export_package(&doc);
+        assert_eq!(xml.matches("<DOMGroup>").count(), 4);
+        assert_eq!(xml.matches("<DOMBitmapItem ").count(), 1);
+        assert!(xml.contains("tweenType=\"motion\""));
+        let imported = crate::xfl_read::parse(&xml, "Book", &members).expect("parse");
+        let keys = &imported.doc.scenes[0].layers[0].keys;
+        assert!(keys[0].tween);
+        assert_eq!(keys[1].frame, 5);
+        let [Shape::Group { children }] = keys[0].shapes.as_slice() else {
+            panic!("expected one group on the keyframe");
+        };
+        let [Shape::Path { nodes, .. }, Shape::Group { children }] = children.as_slice() else {
+            panic!("expected a path followed by a nested group");
+        };
+        assert_eq!(nodes[0].point.x, 10.0);
+        let [Shape::Bitmap { x, y, source: bitmap, .. }, Shape::Path { nodes, .. }] = children.as_slice() else {
+            panic!("expected a bitmap followed by a path");
+        };
+        assert_eq!((*x, *y), (14.0, 6.0));
+        assert_eq!(bitmap, &source);
+        assert_eq!(nodes[0].point.x, 13.0);
     }
 
     #[test]
