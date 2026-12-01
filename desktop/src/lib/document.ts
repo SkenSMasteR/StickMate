@@ -14,8 +14,14 @@ export interface GradientStop {
 }
 
 export type Gradient =
-  | { kind: "linear"; angle: number; stops: GradientStop[] }
-  | { kind: "radial"; stops: GradientStop[] };
+  | { kind: "linear"; angle: number; stops: GradientStop[]; space?: GradientSpace | null }
+  | { kind: "radial"; stops: GradientStop[]; space?: GradientSpace | null };
+
+export interface GradientSpace {
+  matrix: Affine;
+  spread: "pad" | "reflect" | "repeat";
+  focal: number;
+}
 
 export interface ColorTransform {
   mult: [number, number, number, number];
@@ -507,6 +513,9 @@ export function gradientGeometry(
   box: Bounds,
   gradient: Gradient
 ): [number, number, number, number, number] {
+  if (gradient.space) {
+    return gradient.kind === "linear" ? [-1, 0, 1, 0, 0] : [0, 0, 0, 0, 1];
+  }
   const cx = box.x + box.w / 2;
   const cy = box.y + box.h / 2;
   if (gradient.kind === "radial") {
@@ -517,6 +526,14 @@ export function gradientGeometry(
   const dy = Math.sin(rad);
   const half = (Math.abs(dx) * box.w + Math.abs(dy) * box.h) / 2;
   return [cx - dx * half, cy - dy * half, cx + dx * half, cy + dy * half, 0];
+}
+
+export function gradientPlacement(box: Bounds, gradient: Gradient): GradientSpace {
+  if (gradient.space) return gradient.space;
+  const [x1, y1, x2, y2, radius] = gradientGeometry(box, gradient);
+  const a = gradient.kind === "radial" ? Math.max(radius, 0.001) : (x2 - x1) / 2;
+  const b = gradient.kind === "radial" ? 0 : (y2 - y1) / 2;
+  return { matrix: { a, b, c: -b, d: a, e: (x1 + x2) / 2, f: (y1 + y2) / 2 }, spread: "pad", focal: 0 };
 }
 
 export function unionBounds(shapes: Shape[], indices: number[]): Bounds | null {

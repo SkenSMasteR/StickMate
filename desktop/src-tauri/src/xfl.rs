@@ -839,7 +839,11 @@ fn push_elements(
                 let gradient = if matches!(other, Shape::Path { closed: false, .. }) {
                     None
                 } else {
-                    shape_gradient(other).map(|gradient| tinted(gradient, transform.opacity))
+                    shape_gradient(other).map(|gradient| {
+                        let mapped = mapped_gradient(gradient, other);
+                        let placed = crate::document::transformed_gradient(&Some(mapped), matrix, 0.0).unwrap();
+                        tinted(&placed, transform.opacity)
+                    })
                 };
                 if fill.is_none() && gradient.is_none() && stroke.is_none() {
                     continue;
@@ -1301,7 +1305,44 @@ fn shape_xml(shape: &XflShape, indent: &str) -> String {
     out
 }
 
+fn mapped_gradient(gradient: &Gradient, shape: &Shape) -> Gradient {
+    if gradient.space().is_some() { return gradient.clone(); }
+    let mut bounds = crate::document::shape_bounds(shape);
+    if let Shape::Path { nodes, .. } = shape {
+        let points: Vec<_> = nodes.iter().flat_map(|node| std::iter::once(node.point).chain(node.handle_in).chain(node.handle_out)).collect();
+        bounds.x = points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        bounds.y = points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        bounds.w = points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max) - bounds.x;
+        bounds.h = points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max) - bounds.y;
+    }
+    let (a, b) = match gradient {
+        Gradient::Linear { angle, .. } => {
+            let angle = angle.to_radians();
+            let half = ((angle.cos().abs() * bounds.w + angle.sin().abs() * bounds.h) / 2.0).max(0.001);
+            (angle.cos() * half, angle.sin() * half)
+        }
+        Gradient::Radial { .. } => ((bounds.w / 2.0).hypot(bounds.h / 2.0).max(0.001), 0.0),
+    };
+    let space = Some(crate::document::GradientSpace { matrix: Affine { a, b, c: -b, d: a, e: bounds.x + bounds.w / 2.0, f: bounds.y + bounds.h / 2.0 }, spread: crate::document::GradientSpread::Pad, focal: 0.0 });
+    match gradient {
+        Gradient::Linear { angle, stops, .. } => Gradient::Linear { angle: *angle, stops: stops.clone(), space },
+        Gradient::Radial { stops, .. } => Gradient::Radial { stops: stops.clone(), space },
+    }
+}
+
 fn gradient_fill(gradient: &Gradient) -> String {
+    if let Some(space) = gradient.space() {
+        let m = space.matrix;
+        let kind = if matches!(gradient, Gradient::Linear { .. }) { "LinearGradient" } else { "RadialGradient" };
+        let spread = match space.spread { crate::document::GradientSpread::Pad => "pad", crate::document::GradientSpread::Repeat => "repeat", crate::document::GradientSpread::Reflect => "reflect" };
+        let mut xml = format!("<{kind} spreadMethod=\"{spread}\" focalPointRatio=\"{}\"><matrix><Matrix a=\"{}\" b=\"{}\" c=\"{}\" d=\"{}\" tx=\"{}\" ty=\"{}\"/></matrix>", space.focal, m.a / 819.2, m.b / 819.2, m.c / 819.2, m.d / 819.2, m.e, m.f);
+        for stop in gradient.stops() {
+            let (color, alpha) = color_alpha(&stop.color);
+            xml.push_str(&format!("<GradientEntry color=\"{}\" alpha=\"{alpha}\" ratio=\"{}\"/>", escape(&color), stop.offset));
+        }
+        xml.push_str(&format!("</{kind}>"));
+        return xml;
+    }
     let stops = gradient
         .stops()
         .iter()
@@ -1335,7 +1376,7 @@ fn tinted(gradient: &Gradient, opacity: f64) -> Gradient {
     }
     let mut tinted = gradient.clone();
     let stops = match &mut tinted {
-        Gradient::Linear { stops, .. } | Gradient::Radial { stops } => stops,
+        Gradient::Linear { stops, .. } | Gradient::Radial { stops, .. } => stops,
     };
     for stop in stops.iter_mut() {
         let (hex, channel) = color_alpha(&stop.color);

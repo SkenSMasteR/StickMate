@@ -676,11 +676,21 @@ function rotatedGradient(gradient: Gradient | null | undefined, rotation: number
     return null;
   }
   return gradient.kind === "linear"
-    ? { kind: "linear", angle: gradient.angle + rotation, stops: gradient.stops }
+    ? { ...gradient, angle: gradient.angle + rotation }
     : gradient;
 }
 
+function transformedGradient(gradient: Gradient | null | undefined, matrix: Affine, rotation: number): Gradient | null {
+  if (!gradient?.space) return rotatedGradient(gradient, rotation);
+  const placed = composeAffine(matrix, gradient.space.matrix);
+  return { ...gradient, ...(gradient.kind === "linear" ? { angle: Math.atan2(placed.b, placed.a) * 180 / Math.PI } : {}), space: { ...gradient.space, matrix: placed } };
+}
+
 function validateGradient(gradient: Gradient): void {
+  if (gradient.space) {
+    const m = gradient.space.matrix;
+    if (![m.a, m.b, m.c, m.d, m.e, m.f, gradient.space.focal].every(Number.isFinite) || Math.abs(gradient.space.focal) > 1 || Math.abs(m.a * m.d - m.b * m.c) < 1e-12) throw new Error("gradient placement is invalid");
+  }
   if (gradient.stops.length < 2) {
     throw new Error("gradient needs at least 2 stops");
   }
@@ -756,6 +766,7 @@ export function transformShape(
   if (shape.kind === "Path") {
     return {
       ...shape,
+      gradient: transformedGradient(shape.gradient, matrix, 0),
       nodes: shape.nodes.map((node) => ({
         point: applyAffine(matrix, node.point),
         handle_in: node.handle_in ? applyAffine(matrix, node.handle_in) : null,
@@ -802,7 +813,7 @@ export function transformShape(
     const odd = Math.abs(Math.trunc(rotation / 90)) % 2 === 1;
     const nw = odd ? shape.h * sy : shape.w * sx;
     const nh = odd ? shape.w * sx : shape.h * sy;
-    return { ...shape, x: center.x - nw / 2, y: center.y - nh / 2, w: nw, h: nh };
+    return { ...shape, x: center.x - nw / 2, y: center.y - nh / 2, w: nw, h: nh, gradient: transformedGradient(shape.gradient, matrix, 0) };
   }
   if (shape.kind === "Rect" && rotation !== 0) {
     return cornersPath(
@@ -816,7 +827,7 @@ export function transformShape(
       shape.fill,
       shape.stroke,
       shape.width,
-      rotatedGradient(shape.gradient, rotation)
+      transformedGradient(shape.gradient, matrix, rotation)
     );
   }
   if (shape.kind === "Polygon" && rotation !== 0) {
@@ -826,11 +837,11 @@ export function transformShape(
       shape.fill,
       shape.stroke,
       shape.width,
-      rotatedGradient(shape.gradient, rotation)
+      transformedGradient(shape.gradient, matrix, rotation)
     );
   }
   const q = applyAffine(matrix, { x: shape.x, y: shape.y });
-  return { ...shape, x: q.x, y: q.y, w: shape.w * sx, h: shape.h * sy };
+  return { ...shape, x: q.x, y: q.y, w: shape.w * sx, h: shape.h * sy, gradient: transformedGradient(shape.gradient, matrix, 0) };
 }
 
 const alignModes: AlignMode[] = [
@@ -1270,7 +1281,7 @@ function gradientsMixable(a: Gradient | null, b: Gradient | null): boolean {
   if (!a && !b) {
     return true;
   }
-  return !!a && !!b && a.kind === b.kind && a.stops.length === b.stops.length;
+  return !!a && !!b && a.kind === b.kind && a.stops.length === b.stops.length && Boolean(a.space) === Boolean(b.space);
 }
 
 function placementParts(matrix: Affine): number[] {
@@ -1312,10 +1323,11 @@ function mixStops(a: GradientStop[], b: GradientStop[], t: number): GradientStop
 function mixGradient(a: Gradient | null, b: Gradient | null, t: number): Gradient | null {
   if (a && b && a.kind === b.kind && a.stops.length === b.stops.length) {
     const stops = mixStops(a.stops, b.stops, t);
+    const space = a.space && b.space ? { matrix: mixAffine(a.space.matrix, b.space.matrix, t), spread: a.space.spread, focal: mix(a.space.focal, b.space.focal, t) } : a.space;
     if (a.kind === "linear" && b.kind === "linear") {
-      return { kind: "linear", angle: mix(a.angle, b.angle, t), stops };
+      return { kind: "linear", angle: mix(a.angle, b.angle, t), stops, ...(space ? { space } : {}) };
     }
-    return { kind: "radial", stops };
+    return { kind: "radial", stops, ...(space ? { space } : {}) };
   }
   return a ? structuredClone(a) : null;
 }

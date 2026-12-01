@@ -178,10 +178,17 @@ function recorder(index: number, canvas: HTMLCanvasElement): CanvasRenderingCont
   const target: Record<string, unknown> = {};
   target.canvas = canvas;
   target.getTransform = () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 });
+  target.createPattern = () => ({ setTransform: (matrix: Affine) => log.push([index, "patternTransform", matrix]) });
   target.measureText = (text: string) => ({
     width: text.length * 20, actualBoundingBoxLeft: 1, actualBoundingBoxRight: text.length * 20,
     actualBoundingBoxAscent: 2, actualBoundingBoxDescent: 20
   });
+  for (const name of ["createLinearGradient", "createRadialGradient"]) {
+    target[name] = (...coords: number[]) => {
+      log.push([index, name, ...coords]);
+      return { addColorStop: (offset: number, color: string) => log.push([index, "addColorStop", offset, color]) };
+    };
+  }
   target.getImageData = (_x: number, _y: number, width: number, height: number) => filterPixelSource
     ? { data: filterPixelSource(width, height), width, height }
     : { data: new Uint8ClampedArray([100, 50, 25, 128]), width: 1, height: 1 };
@@ -271,6 +278,15 @@ afterEach(() => {
 });
 
 describe("export runtime", () => {
+  test("mapped fills transform independently of the shape outline", () => {
+    const gradient = { kind: "radial" as const, stops: [{ offset: 0, color: "#ffffff80" }, { offset: 1, color: "#0000ff" }], space: { matrix: { a: 20, b: 3, c: -4, d: 30, e: 25, f: 40 }, spread: "pad" as const, focal: 0.635 } };
+    const { player } = mountPlayer(project({ scenes: [scene("s", [layer("art", { keys: [key(0, [{ ...rect, gradient }, rect])] })])] }));
+    log = [];
+    player.seek(0);
+    expect(log.filter(call => call[1] === "createRadialGradient").map(call => call.slice(2))).toEqual([[0.635, 0, 0, 0, 0, 1]]);
+    expect(log.filter(call => call[1] === "rect").map(call => call.slice(2))).toEqual([[10, 20, 30, 40], [10, 20, 30, 40]]);
+    expect(log.some(call => call[1] === "transform" && JSON.stringify(call.slice(2)) === JSON.stringify([20, 3, -4, 30, 25, 40]))).toBe(true);
+  });
   test("mapped shape tweens drive playback while keyframes keep their artwork", () => {
     const path = (points: number[][]): Extract<Shape, { kind: "Path" }> => ({ kind: "Path", nodes: points.map(([x, y]) => ({ point: { x, y }, handle_in: null, handle_out: null })), closed: false, fill: "none", stroke: "#000000", width: 4 });
     const start = { ...path([[0, 0], [20, 0]]), stroke: "#00000000" };

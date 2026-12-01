@@ -649,7 +649,7 @@ mod tests {
                 fill: "#ff000080".to_string(),
                 stroke: "none".to_string(),
                 width: 2.0,
-                gradient: Some(crate::document::Gradient::Radial { stops: Vec::new() }),
+                gradient: Some(crate::document::Gradient::Radial { space: None, stops: Vec::new() }),
             }],
             transform: Transform::default(),
             tween: true,

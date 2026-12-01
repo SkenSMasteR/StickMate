@@ -305,6 +305,8 @@ function GradientDefs({
   box: Bounds;
 }) {
   const [x1, y1, x2, y2, r] = gradientGeometry(box, gradient);
+  const matrix = gradient.space?.matrix;
+  const placement = matrix ? `matrix(${matrix.a} ${matrix.b} ${matrix.c} ${matrix.d} ${matrix.e} ${matrix.f})` : undefined;
   const stops = gradient.stops.map((stop, index) => (
     <stop key={index} offset={stop.offset} stopColor={stop.color} />
   ));
@@ -314,6 +316,8 @@ function GradientDefs({
         <linearGradient
           id={id}
           gradientUnits="userSpaceOnUse"
+          gradientTransform={placement}
+          spreadMethod={gradient.space?.spread}
           x1={x1}
           y1={y1}
           x2={x2}
@@ -322,7 +326,7 @@ function GradientDefs({
           {stops}
         </linearGradient>
       ) : (
-        <radialGradient id={id} gradientUnits="userSpaceOnUse" cx={x1} cy={y1} r={r}>
+        <radialGradient id={id} gradientUnits="userSpaceOnUse" cx={x1} cy={y1} r={r} fx={gradient.space ? gradient.space.focal : x1} fy={y1} gradientTransform={placement} spreadMethod={gradient.space?.spread}>
           {stops}
         </radialGradient>
       )}

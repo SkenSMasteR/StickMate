@@ -311,9 +311,10 @@
   function mixGradient(a, b, t) {
     if (a && b && a.kind === b.kind && a.stops.length === b.stops.length) {
       const stops = mixStops(a.stops, b.stops, t);
+      const space = a.space && b.space ? { matrix: mixAffine(a.space.matrix, b.space.matrix, t), spread: a.space.spread, focal: mix(a.space.focal, b.space.focal, t) } : a.space;
       return a.kind === "linear"
-        ? { kind: "linear", angle: mix(a.angle, b.angle, t), stops: stops }
-        : { kind: "radial", stops: stops };
+        ? { kind: "linear", angle: mix(a.angle, b.angle, t), stops: stops, ...(space ? { space } : {}) }
+        : { kind: "radial", stops: stops, ...(space ? { space } : {}) };
     }
     return a || null;
   }
@@ -322,7 +323,7 @@
     if (!a && !b) {
       return true;
     }
-    return !!a && !!b && a.kind === b.kind && a.stops.length === b.stops.length;
+    return !!a && !!b && a.kind === b.kind && a.stops.length === b.stops.length && !!a.space === !!b.space;
   }
 
   function gradientBox(shape) {
@@ -371,10 +372,105 @@
     return value === "none" || value === "" ? "transparent" : value;
   }
 
+  const gradientSurfaces = new WeakMap();
+
+  function rasterGradient(ctx, shape, gradient, paint) {
+    const bounds = gradientBox(shape);
+    const frame = ctx.getTransform();
+    const inverse = m => {
+      const det = m.a * m.d - m.b * m.c;
+      return { a: m.d / det, b: -m.b / det, c: -m.c / det, d: m.a / det, e: (m.c * m.f - m.d * m.e) / det, f: (m.b * m.e - m.a * m.f) / det };
+    };
+    const corners = [[bounds.x, bounds.y], [bounds.x + bounds.w, bounds.y], [bounds.x, bounds.y + bounds.h], [bounds.x + bounds.w, bounds.y + bounds.h]].map(([x, y]) => applyAffine(frame, { x, y }));
+    const left = Math.max(0, Math.floor(Math.min(...corners.map(p => p.x))));
+    const top = Math.max(0, Math.floor(Math.min(...corners.map(p => p.y))));
+    const right = Math.min(ctx.canvas.width, Math.ceil(Math.max(...corners.map(p => p.x))));
+    const bottom = Math.min(ctx.canvas.height, Math.ceil(Math.max(...corners.map(p => p.y))));
+    if (right <= left || bottom <= top) return "transparent";
+    let canvas = gradientSurfaces.get(ctx.canvas);
+    if (!canvas) { canvas = document.createElement("canvas"); gradientSurfaces.set(ctx.canvas, canvas); }
+    if (canvas.width !== right - left) canvas.width = right - left;
+    if (canvas.height !== bottom - top) canvas.height = bottom - top;
+    const target = canvas.getContext("2d");
+    const local = composeAffine(inverse(gradient.space.matrix), inverse(frame));
+    target.setTransform(1, 0, 0, 1, 0, 0);
+    target.clearRect(0, 0, canvas.width, canvas.height);
+    if (paint) {
+      const points = [[left, top], [right, top], [left, bottom], [right, bottom]].map(([x, y]) => applyAffine(local, { x, y }));
+      const xs = points.map(p => p.x), ys = points.map(p => p.y);
+      const m = gradient.space.matrix;
+      target.setTransform(frame.a, frame.b, frame.c, frame.d, frame.e - left, frame.f - top);
+      target.transform(m.a, m.b, m.c, m.d, m.e, m.f);
+      target.fillStyle = paint;
+      target.fillRect(Math.min(...xs) - 1, Math.min(...ys) - 1, Math.max(...xs) - Math.min(...xs) + 2, Math.max(...ys) - Math.min(...ys) + 2);
+    } else {
+      const pixels = target.createImageData(canvas.width, canvas.height);
+      const stops = gradient.stops.map(stop => ({ offset: stop.offset, color: mixBytes(stop.color) || [0, 0, 0, 0] }));
+      const focus = clamp(gradient.space.focal, -0.999999, 0.999999);
+      for (let y = 0; y < canvas.height; y += 1) {
+        for (let x = 0; x < canvas.width; x += 1) {
+          const p = applyAffine(local, { x: left + x + 0.5, y: top + y + 0.5 });
+          const dx = p.x - focus;
+          const value = gradient.kind === "linear" ? (p.x + 1) / 2 : (focus * dx + Math.sqrt(dx * dx + (1 - focus * focus) * p.y * p.y)) / (1 - focus * focus);
+          const cycle = Math.floor(value);
+          const fraction = value - cycle;
+          const unit = gradient.space.spread === "reflect" && Math.abs(cycle % 2) === 1 ? 1 - fraction : fraction;
+          let index = 0;
+          while (index + 1 < stops.length && stops[index + 1].offset <= unit) index += 1;
+          const a = stops[index];
+          const b = stops[Math.min(index + 1, stops.length - 1)];
+          const t = b.offset > a.offset ? clamp((unit - a.offset) / (b.offset - a.offset), 0, 1) : 0;
+          const alpha = mix(a.color[3], b.color[3], t);
+          const at = (y * canvas.width + x) * 4;
+          for (let channel = 0; channel < 3; channel += 1) pixels.data[at + channel] = mix(a.color[channel], b.color[channel], t);
+          pixels.data[at + 3] = alpha;
+        }
+      }
+      target.putImageData(pixels, 0, 0);
+    }
+    const pattern = ctx.createPattern(canvas, "no-repeat");
+    pattern.setTransform(composeAffine(inverse(frame), { a: 1, b: 0, c: 0, d: 1, e: left, f: top }));
+    return pattern;
+  }
+
   function fillStyle(ctx, shape) {
     var gradient = gradientOf(shape);
     if (!gradient) {
       return ink(shape.fill);
+    }
+    if (gradient.space) {
+      const { matrix: m, spread, focal } = gradient.space;
+      const radial = gradient.kind === "radial";
+      const focus = clamp(focal, -0.999999, 0.999999);
+      let first = 0;
+      let last = 1;
+      if (spread !== "pad") {
+        const box = gradientBox(shape);
+        const determinant = m.a * m.d - m.b * m.c;
+        const values = [[box.x, box.y], [box.x + box.w, box.y], [box.x, box.y + box.h], [box.x + box.w, box.y + box.h]].map(([x, y]) => {
+          const u = (m.d * (x - m.e) - m.c * (y - m.f)) / determinant;
+          const v = (-m.b * (x - m.e) + m.a * (y - m.f)) / determinant;
+          if (!radial) return (u + 1) / 2;
+          const dx = u - focus;
+          return (focus * dx + Math.sqrt(dx * dx + (1 - focus * focus) * v * v)) / (1 - focus * focus);
+        });
+        first = radial ? 0 : Math.min(0, Math.floor(Math.min(...values)));
+        last = Math.max(1, Math.ceil(Math.max(...values)));
+      }
+      if (last - first > 256) return rasterGradient(ctx, shape, gradient);
+      const determinant = m.a * m.d - m.b * m.c;
+      const nx = m.d / determinant, ny = -m.c / determinant;
+      const length = nx * nx + ny * ny;
+      const paint = radial ? ctx.createRadialGradient(focus, 0, 0, focus * (1 - last), 0, last)
+        : ctx.createLinearGradient(m.e + nx / length * (2 * first - 1), m.f + ny / length * (2 * first - 1), m.e + nx / length * (2 * last - 1), m.f + ny / length * (2 * last - 1));
+      const stops = [{ offset: 0, color: gradient.stops[0].color }, ...gradient.stops, { offset: 1, color: gradient.stops[gradient.stops.length - 1].color }];
+      for (let cycle = first; cycle < last; cycle += 1) {
+        const reverse = spread === "reflect" && Math.abs(cycle % 2) === 1;
+        for (const stop of reverse ? stops.slice().reverse() : stops) {
+          paint.addColorStop((cycle + (reverse ? 1 - stop.offset : stop.offset) - first) / (last - first), stop.color);
+        }
+      }
+      return radial ? rasterGradient(ctx, shape, gradient, paint) : paint;
     }
     var parts = gradientGeometry(gradientBox(shape), gradient);
     var paint =
@@ -628,8 +724,14 @@
       return null;
     }
     return gradient.kind === "linear"
-      ? { kind: "linear", angle: gradient.angle + rotation, stops: gradient.stops }
+      ? { ...gradient, angle: gradient.angle + rotation }
       : gradient;
+  }
+
+  function transformedGradient(gradient, matrix, rotation) {
+    if (!gradient?.space) return rotatedGradient(gradient, rotation);
+    const placed = composeAffine(matrix, gradient.space.matrix);
+    return { ...gradient, ...(gradient.kind === "linear" ? { angle: Math.atan2(placed.b, placed.a) * 180 / Math.PI } : {}), space: { ...gradient.space, matrix: placed } };
   }
 
   function cornersPath(corners, matrix, fill, stroke, width, gradient) {
@@ -704,6 +806,7 @@
     if (shape.kind === "Path") {
       return {
         ...shape,
+        gradient: transformedGradient(shape.gradient, matrix, 0),
         nodes: shape.nodes.map(function (node) {
           return {
             point: applyAffine(matrix, node.point),
@@ -758,7 +861,7 @@
       const odd = Math.abs(Math.trunc(rotation / 90)) % 2 === 1;
       const nw = odd ? shape.h * sy : shape.w * sx;
       const nh = odd ? shape.w * sx : shape.h * sy;
-      return { ...shape, x: center.x - nw / 2, y: center.y - nh / 2, w: nw, h: nh };
+      return { ...shape, x: center.x - nw / 2, y: center.y - nh / 2, w: nw, h: nh, gradient: transformedGradient(shape.gradient, matrix, 0) };
     }
     if (shape.kind === "Rect" && rotation !== 0) {
       return cornersPath(
@@ -772,7 +875,7 @@
         shape.fill,
         shape.stroke,
         shape.width,
-        rotatedGradient(shape.gradient, rotation)
+        transformedGradient(shape.gradient, matrix, rotation)
       );
     }
     if (shape.kind === "Polygon" && rotation !== 0) {
@@ -782,11 +885,11 @@
         shape.fill,
         shape.stroke,
         shape.width,
-        rotatedGradient(shape.gradient, rotation)
+        transformedGradient(shape.gradient, matrix, rotation)
       );
     }
     const corner = applyAffine(matrix, { x: shape.x, y: shape.y });
-    return { ...shape, x: corner.x, y: corner.y, w: shape.w * sx, h: shape.h * sy };
+    return { ...shape, x: corner.x, y: corner.y, w: shape.w * sx, h: shape.h * sy, gradient: transformedGradient(shape.gradient, matrix, 0) };
   }
 
   function ellipseNodes(x, y, w, h) {

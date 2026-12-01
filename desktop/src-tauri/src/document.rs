@@ -54,8 +54,33 @@ pub struct GradientStop {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 pub enum Gradient {
-    Linear { angle: f64, stops: Vec<GradientStop> },
-    Radial { stops: Vec<GradientStop> },
+    Linear {
+        angle: f64,
+        stops: Vec<GradientStop>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<GradientSpace>,
+    },
+    Radial {
+        stops: Vec<GradientStop>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<GradientSpace>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct GradientSpace {
+    pub matrix: Affine,
+    pub spread: GradientSpread,
+    pub focal: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GradientSpread {
+    #[default]
+    Pad,
+    Reflect,
+    Repeat,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -119,6 +144,14 @@ pub struct EvalMask {
 }
 
 impl Gradient {
+    pub fn space(&self) -> Option<&GradientSpace> {
+        match self { Gradient::Linear { space, .. } | Gradient::Radial { space, .. } => space.as_ref() }
+    }
+
+    fn space_mut(&mut self) -> &mut Option<GradientSpace> {
+        match self { Gradient::Linear { space, .. } | Gradient::Radial { space, .. } => space }
+    }
+
     pub fn stops(&self) -> &[GradientStop] {
         match self {
             Gradient::Linear { stops, .. } | Gradient::Radial { stops, .. } => stops,
@@ -127,6 +160,12 @@ impl Gradient {
 }
 
 pub(crate) fn validate_gradient(gradient: &Gradient) -> Result<(), String> {
+    if let Some(space) = gradient.space() {
+        let m = space.matrix;
+        if ![m.a, m.b, m.c, m.d, m.e, m.f, space.focal].iter().all(|value| value.is_finite()) || space.focal.abs() > 1.0 || (m.a * m.d - m.b * m.c).abs() < 1e-12 {
+            return Err("gradient placement is invalid".to_string());
+        }
+    }
     let stops = gradient.stops();
     if stops.len() < 2 {
         return Err("gradient needs at least 2 stops".to_string());
@@ -159,6 +198,7 @@ fn gradients_mixable(a: Option<&Gradient>, b: Option<&Gradient>) -> bool {
         (Some(left), Some(right)) => {
             std::mem::discriminant(left) == std::mem::discriminant(right)
                 && left.stops().len() == right.stops().len()
+                && left.space().is_some() == right.space().is_some()
         }
         _ => false,
     }
@@ -180,21 +220,32 @@ fn mix_gradient(a: &Option<Gradient>, b: &Option<Gradient>, t: f64) -> Option<Gr
             Some(Gradient::Linear {
                 angle,
                 stops: left,
+                space: left_space,
             }),
             Some(Gradient::Linear {
                 angle: other_angle,
                 stops: right,
+                space: right_space,
             }),
         ) if left.len() == right.len() => Some(Gradient::Linear {
             angle: mix(*angle, *other_angle, t),
             stops: mix_stops(left, right, t),
+            space: mix_gradient_space(left_space, right_space, t),
         }),
         (
-            Some(Gradient::Radial { stops: left }),
-            Some(Gradient::Radial { stops: right }),
+            Some(Gradient::Radial { stops: left, space: left_space }),
+            Some(Gradient::Radial { stops: right, space: right_space }),
         ) if left.len() == right.len() => Some(Gradient::Radial {
             stops: mix_stops(left, right, t),
+            space: mix_gradient_space(left_space, right_space, t),
         }),
+        _ => a.clone(),
+    }
+}
+
+fn mix_gradient_space(a: &Option<GradientSpace>, b: &Option<GradientSpace>, t: f64) -> Option<GradientSpace> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(GradientSpace { matrix: mix_affine(&a.matrix, &b.matrix, t), spread: a.spread, focal: mix(a.focal, b.focal, t) }),
         _ => a.clone(),
     }
 }
@@ -211,12 +262,21 @@ pub(crate) fn shape_gradient(shape: &Shape) -> Option<&Gradient> {
 
 pub(crate) fn rotated_gradient(gradient: &Option<Gradient>, rotation: f64) -> Option<Gradient> {
     match gradient {
-        Some(Gradient::Linear { angle, stops }) => Some(Gradient::Linear {
+        Some(Gradient::Linear { angle, stops, space }) => Some(Gradient::Linear {
             angle: angle + rotation,
             stops: stops.clone(),
+            space: space.clone(),
         }),
         other => other.clone(),
     }
+}
+
+pub(crate) fn transformed_gradient(gradient: &Option<Gradient>, matrix: &Affine, rotation: f64) -> Option<Gradient> {
+    if gradient.as_ref().and_then(Gradient::space).is_none() { return rotated_gradient(gradient, rotation); }
+    let mut out = gradient.clone()?;
+    let placed = out.space_mut().as_mut().map(|space| { space.matrix = compose_affine(matrix, &space.matrix); space.matrix }).unwrap();
+    if let Gradient::Linear { angle, .. } = &mut out { *angle = placed.b.atan2(placed.a).to_degrees(); }
+    Some(out)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -805,7 +865,7 @@ pub(crate) fn transform_shape(
             fill: fill.clone(),
             stroke: stroke.clone(),
             width: *width,
-            gradient: gradient.clone(),
+            gradient: transformed_gradient(gradient, matrix, 0.0),
         }),
         Shape::Text {
             x,
@@ -906,7 +966,7 @@ pub(crate) fn transform_shape(
                 fill: fill.clone(),
                 stroke: stroke.clone(),
                 width: *width,
-                gradient: gradient.clone(),
+                gradient: transformed_gradient(gradient, matrix, 0.0),
             })
         }
         Shape::Rect {
@@ -931,7 +991,7 @@ pub(crate) fn transform_shape(
                 fill,
                 stroke,
                 *width,
-                rotated_gradient(gradient, rotation),
+                transformed_gradient(gradient, matrix, rotation),
             ))
         }
         Shape::Polygon {
@@ -952,7 +1012,7 @@ pub(crate) fn transform_shape(
                 fill,
                 stroke,
                 *width,
-                rotated_gradient(gradient, rotation),
+                transformed_gradient(gradient, matrix, rotation),
             ))
         }
         Shape::Rect {
@@ -974,7 +1034,7 @@ pub(crate) fn transform_shape(
                 fill: fill.clone(),
                 stroke: stroke.clone(),
                 width: *width,
-                gradient: gradient.clone(),
+                gradient: transformed_gradient(gradient, matrix, 0.0),
             })
         }
         Shape::Ellipse {
@@ -996,7 +1056,7 @@ pub(crate) fn transform_shape(
                 fill: fill.clone(),
                 stroke: stroke.clone(),
                 width: *width,
-                gradient: gradient.clone(),
+                gradient: transformed_gradient(gradient, matrix, 0.0),
             })
         }
         Shape::Polygon {
@@ -1020,7 +1080,7 @@ pub(crate) fn transform_shape(
                 fill: fill.clone(),
                 stroke: stroke.clone(),
                 width: *width,
-                gradient: gradient.clone(),
+                gradient: transformed_gradient(gradient, matrix, 0.0),
             })
         }
         Shape::Instance {
@@ -3121,7 +3181,7 @@ fn tint(shape: &mut Shape, opacity: f64) {
             *stroke = shade(stroke, opacity);
             if let Some(value) = gradient {
                 let stops = match value {
-                    Gradient::Linear { stops, .. } | Gradient::Radial { stops } => stops,
+                    Gradient::Linear { stops, .. } | Gradient::Radial { stops, .. } => stops,
                 };
                 for stop in stops {
                     stop.color = shade(&stop.color, opacity);
@@ -10370,7 +10430,7 @@ mod tests {
     }
 
     fn linear(angle: f64, pairs: &[(f64, &str)]) -> Option<Gradient> {
-        Some(Gradient::Linear {
+        Some(Gradient::Linear { space: None,
             angle,
             stops: stops(pairs),
         })
@@ -10438,7 +10498,7 @@ mod tests {
         .is_ok());
         assert!(validate(&filled_rect(
             0.0,
-            Some(Gradient::Radial {
+            Some(Gradient::Radial { space: None,
                 stops: stops(&[(0.0, "#ff0000"), (1.0, "#0000ff")])
             })
         ))
@@ -10523,7 +10583,7 @@ mod tests {
             &gradient,
             &filled_rect(
                 0.0,
-                Some(Gradient::Radial {
+                Some(Gradient::Radial { space: None,
                     stops: stops(&[(0.0, "#ff0000"), (1.0, "#0000ff")])
                 })
             )
@@ -10552,7 +10612,7 @@ mod tests {
     fn gradient_shapes_round_trip_and_default_to_solid() {
         let shape = filled_rect(
             0.0,
-            Some(Gradient::Radial {
+            Some(Gradient::Radial { space: None,
                 stops: stops(&[(0.0, "#ff0000"), (1.0, "#0000ff")]),
             }),
         );
@@ -10565,6 +10625,24 @@ mod tests {
         )
         .expect("legacy shape");
         assert_eq!(plain, filled_rect(0.0, None));
+    }
+
+    #[test]
+    fn mapped_gradients_follow_affine_transforms_and_tween_placements() {
+        let gradient = Gradient::Radial { stops: stops(&[(0.0, "#ffffff80"), (1.0, "#0000ff")]), space: Some(GradientSpace { matrix: Affine { a: 20.0, b: 0.0, c: 0.0, d: 30.0, e: 10.0, f: 15.0 }, spread: GradientSpread::Reflect, focal: 0.635 }) };
+        let shape = filled_rect(0.0, Some(gradient.clone()));
+        let matrix = Affine { a: 0.0, b: 2.0, c: -3.0, d: 0.0, e: 50.0, f: 60.0 };
+        let moved = transform_shape(&shape, &matrix, 2.0, 3.0, 90.0).unwrap();
+        let space = shape_gradient(&moved).unwrap().space().unwrap();
+        assert_eq!(space.matrix, compose_affine(&matrix, &gradient.space().unwrap().matrix));
+        assert_eq!(space.focal, 0.635);
+        let mixed = mix_gradient(&Some(gradient.clone()), &Some(shape_gradient(&moved).unwrap().clone()), 0.5).unwrap();
+        assert_eq!(mixed.space().unwrap().matrix, mix_affine(&gradient.space().unwrap().matrix, &space.matrix, 0.5));
+        assert_eq!(mixed.stops()[0].color, "#ffffff80");
+        let mut invalid = gradient.clone();
+        invalid.space_mut().as_mut().unwrap().matrix.a = f64::NAN;
+        assert_eq!(validate_gradient(&invalid), Err("gradient placement is invalid".into()));
+        assert_eq!(gradient.space().unwrap().matrix.a, 20.0);
     }
 
     #[test]

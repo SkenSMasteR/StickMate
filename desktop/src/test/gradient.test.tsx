@@ -256,6 +256,34 @@ describe("gradient engine", () => {
 });
 
 describe("gradient UI", () => {
+  test("mapped fill controls change placement, spread and focus and undo", async () => {
+    const start: Gradient = { kind: "radial", stops: [{ offset: 0, color: "#ffffff80" }, { offset: 1, color: "#0000ff" }], space: { matrix: { a: 20, b: 0, c: 0, d: 15, e: 120, f: 135 }, spread: "pad", focal: 0.2 } };
+    const doc = await openWith(rect(start));
+    const current = () => gradient(state(doc.id).doc.scenes[0].layers[0].keys[0].shapes[0]);
+    await write(inputs(en["editor.gradientX"])[0], "140");
+    await write(inputs(en["editor.gradientWidth"])[0], "80");
+    await act(async () => fireEvent.change(within(shapePanel()).getByRole("combobox", { name: en["editor.gradientSpread"] }), { target: { value: "reflect" } }));
+    await flush();
+    await write(inputs(en["editor.gradientFocal"])[0], "63.5");
+    expect(current().space).toMatchObject({ matrix: { a: 40, e: 140 }, spread: "reflect", focal: 0.635 });
+    const definition = getCanvas().querySelector("radialGradient");
+    expect(definition?.getAttribute("fx")).toBe("0.635");
+    expect(definition?.getAttribute("spreadMethod")).toBe("reflect");
+    expect(definition?.getAttribute("gradientTransform")).toBe("matrix(40 0 0 15 140 135)");
+    await press("z", { ctrlKey: true });
+    expect(current().space?.focal).toBe(0.2);
+  }, 20000);
+
+  test("changing a mapped linear fill angle rotates its matrix", async () => {
+    const start: Gradient = { kind: "linear", angle: 0, stops: [{ offset: 0, color: "#ff0000" }, { offset: 1, color: "#0000ff" }], space: { matrix: { a: 20, b: 0, c: 0, d: 15, e: 120, f: 135 }, spread: "pad", focal: 0 } };
+    const doc = await openWith(rect(start));
+    await write(inputs(en["editor.gradientAngle"])[0], "90");
+    const mapped = gradient(state(doc.id).doc.scenes[0].layers[0].keys[0].shapes[0]).space!.matrix;
+    expect(mapped.a).toBeCloseTo(0);
+    expect(mapped.b).toBeCloseTo(20);
+    expect(mapped.c).toBeCloseTo(-15);
+    expect(mapped.e).toBe(120);
+  }, 20000);
   test("switching to linear seeds the stops and paints through an svg gradient", async () => {
     const doc = await openWith(rect());
     await tap(button(en["editor.linear"]));

@@ -1317,7 +1317,7 @@ fn shape(el: &Element, place: Affine, notes: &mut Notes) -> Vec<Shape> {
     if child(el, "filters").is_some() {
         notes.filters += 1;
     }
-    let fills = fills(el, notes);
+    let fills = fills(el, &place, notes);
     let strokes = strokes(el, notes);
     let mut painted: Vec<FaceRun> = Vec::new();
     let mut halves: Vec<HalfEdge> = Vec::new();
@@ -1659,7 +1659,7 @@ struct Paint {
     gradient: Option<Gradient>,
 }
 
-fn fills(el: &Element, notes: &mut Notes) -> Vec<(usize, Option<Paint>)> {
+fn fills(el: &Element, place: &Affine, notes: &mut Notes) -> Vec<(usize, Option<Paint>)> {
     let mut out = Vec::new();
     for holder in named(el, "fills") {
         for style in named(holder, "FillStyle") {
@@ -1673,6 +1673,9 @@ fn fills(el: &Element, notes: &mut Notes) -> Vec<(usize, Option<Paint>)> {
                 Some(value) if value.name == "LinearGradientFill" || value.name == "RadialGradientFill" => {
                     gradient_paint(value)
                 }
+                Some(value) if value.name == "LinearGradient" || value.name == "RadialGradient" => {
+                    mapped_gradient_paint(value, place)
+                }
                 Some(value) if value.name == "DOMBitmapFill" => {
                     notes.bitmaps += 1;
                     None
@@ -1683,6 +1686,29 @@ fn fills(el: &Element, notes: &mut Notes) -> Vec<(usize, Option<Paint>)> {
         }
     }
     out
+}
+
+fn mapped_gradient_paint(el: &Element, place: &Affine) -> Option<Paint> {
+    let stops: Vec<_> = named(el, "GradientEntry").iter().map(|entry| GradientStop {
+        offset: entry.number("ratio", 0.0),
+        color: ink_of(entry),
+    }).collect();
+    let mut matrix = matrix(el).unwrap_or_default();
+    matrix.a *= 819.2;
+    matrix.b *= 819.2;
+    matrix.c *= 819.2;
+    matrix.d *= 819.2;
+    let space = Some(crate::document::GradientSpace {
+        matrix: xfl::compose(place, &matrix),
+        spread: match el.attr("spreadMethod") { Some("reflect") => crate::document::GradientSpread::Reflect, Some("repeat") => crate::document::GradientSpread::Repeat, _ => crate::document::GradientSpread::Pad },
+        focal: el.number("focalPointRatio", 0.0).clamp(-1.0, 1.0),
+    });
+    let gradient = if el.name == "LinearGradient" {
+        let placed = space.as_ref().unwrap().matrix;
+        Gradient::Linear { angle: placed.b.atan2(placed.a).to_degrees(), stops, space }
+    } else { Gradient::Radial { stops, space } };
+    crate::document::validate_gradient(&gradient).ok()?;
+    Some(Paint { ink: gradient.stops()[0].color.clone(), gradient: Some(gradient) })
 }
 
 fn gradient_paint(el: &Element) -> Option<Paint> {
@@ -1700,11 +1726,11 @@ fn gradient_paint(el: &Element) -> Option<Paint> {
     }
     let ink = stops[0].color.clone();
     let gradient = match el.name.as_str() {
-        "LinearGradientFill" => Gradient::Linear {
+        "LinearGradientFill" => Gradient::Linear { space: None,
             angle: -(el.number("angle", 0.0) / 65536.0).to_degrees(),
             stops,
         },
-        _ => Gradient::Radial { stops },
+        _ => Gradient::Radial { space: None, stops },
     };
     Some(Paint {
         ink,
@@ -2962,7 +2988,7 @@ mod tests {
             panic!("expected a path");
         };
         assert_eq!(fill, "#ff0000");
-        let Some(Gradient::Linear { angle, stops }) = gradient else {
+        let Some(Gradient::Linear { angle, stops, .. }) = gradient else {
             panic!("expected a linear gradient");
         };
         assert!((angle - 90.0).abs() < 0.001, "{angle}");
@@ -2973,6 +2999,39 @@ mod tests {
                 GradientStop { offset: 1.0, color: "#00ff00".to_string() }
             ]
         );
+    }
+
+    #[test]
+    fn animate_gradients_keep_placement_focal_spread_and_alpha() {
+        let body = "<DOMShape><matrix><Matrix a=\"2\" d=\"3\" tx=\"5\" ty=\"7\"/></matrix><fills><FillStyle index=\"1\"><RadialGradient focalPointRatio=\"0.635\" spreadMethod=\"reflect\"><matrix><Matrix a=\"0.125\" b=\"0.25\" c=\"-0.5\" d=\"0.125\" tx=\"10\" ty=\"20\"/></matrix><GradientEntry color=\"#4ED0FD\" alpha=\"0.713725490196078\" ratio=\"0\"/><GradientEntry color=\"#0099FF\" alpha=\"0\" ratio=\"0.768627450980392\"/></RadialGradient></FillStyle></fills><edges><Edge fillStyle1=\"1\" edges=\"!0 0|400 0|400 400|0 400|0 0\"/></edges></DOMShape>";
+        let import = parse(&stage_xml(&art(&plain(0, 1, body))), "Mapped", &[]).unwrap();
+        assert!(import.notes.is_empty());
+        let gradient = crate::document::shape_gradient(&import.doc.scenes[0].layers[0].keys[0].shapes[0]).unwrap();
+        let space = gradient.space().unwrap();
+        assert_eq!(space.matrix, Affine { a: 204.8, b: 614.4000000000001, c: -819.2, d: 307.20000000000005, e: 25.0, f: 67.0 });
+        assert_eq!(space.spread, crate::document::GradientSpread::Reflect);
+        assert_eq!(space.focal, 0.635);
+        assert_eq!(gradient.stops()[0].color, "#4ed0fdb6");
+        assert_eq!(gradient.stops()[1].color, "#0099ff00");
+        let (xml, members) = xfl::export_package(&import.doc);
+        assert!(xml.contains("<RadialGradient "));
+        assert!(!xml.contains("RadialGradientFill"));
+        let back = parse(&xml, "Mapped", &members).unwrap();
+        let roundtrip = crate::document::shape_gradient(&back.doc.scenes[0].layers[0].keys[0].shapes[0]).unwrap();
+        assert_eq!(roundtrip, gradient);
+    }
+
+    #[test]
+    fn authored_gradients_export_with_animate_gradient_entries() {
+        let body = "<DOMShape><fills><FillStyle index=\"1\"><LinearGradientFill angle=\"0\"><Gradient><GradientStop position=\"#ff000080\" ratio=\"0\"/><GradientStop position=\"#0000ff\" ratio=\"255\"/></Gradient></LinearGradientFill></FillStyle></fills><edges><Edge fillStyle1=\"1\" edges=\"!0 0|400 0|400 200|0 200|0 0\"/></edges></DOMShape>";
+        let doc = parsed(&stage_xml(&art(&plain(0, 1, body))));
+        let (xml, members) = xfl::export_package(&doc);
+        assert!(xml.contains("<LinearGradient "));
+        assert!(!xml.contains("LinearGradientFill"));
+        let back = parse(&xml, "Authored", &members).unwrap();
+        let gradient = crate::document::shape_gradient(&back.doc.scenes[0].layers[0].keys[0].shapes[0]).unwrap();
+        assert_eq!(gradient.space().unwrap().matrix, Affine { a: 10.0, b: 0.0, c: 0.0, d: 10.0, e: 10.0, f: 5.0 });
+        assert_eq!(gradient.stops()[0].color, "#ff000080");
     }
 
     #[test]

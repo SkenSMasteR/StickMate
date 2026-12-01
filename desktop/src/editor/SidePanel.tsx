@@ -29,6 +29,8 @@ import {
   blends,
   clampEasing,
   effectKinds,
+  gradientBox,
+  gradientPlacement,
   defaultSymbolFilter,
   easingPresets,
   heldKey,
@@ -311,8 +313,8 @@ function FillField({
       ];
     commit(
       kind === "linear"
-        ? { kind, angle: gradient?.kind === "linear" ? gradient.angle : 0, stops }
-        : { kind, stops }
+        ? { kind, angle: gradient?.kind === "linear" ? gradient.angle : 0, stops, ...(gradient?.space ? { space: gradient.space } : {}) }
+        : { kind, stops, ...(gradient?.space ? { space: gradient.space } : {}) }
     );
   };
 
@@ -387,9 +389,32 @@ function FillField({
               min={-360}
               max={360}
               step={15}
-              onCommit={(angle) => commit({ ...gradient, angle })}
+              onCommit={(angle) => {
+                if (!gradient.space) { commit({ ...gradient, angle }); return; }
+                const m = gradient.space.matrix;
+                const delta = (angle - Math.atan2(m.b, m.a) * 180 / Math.PI) * Math.PI / 180;
+                const cos = Math.cos(delta), sin = Math.sin(delta);
+                commit({ ...gradient, angle, space: { ...gradient.space, matrix: { ...m, a: cos * m.a - sin * m.b, b: sin * m.a + cos * m.b, c: cos * m.c - sin * m.d, d: sin * m.c + cos * m.d } } });
+              }}
             />
           )}
+          {(() => {
+            const space = gradientPlacement(gradientBox(shape), gradient);
+            const m = space.matrix;
+            const setMatrix = (matrix: typeof m) => commit({ ...gradient, ...(gradient.kind === "linear" ? { angle: Math.atan2(matrix.b, matrix.a) * 180 / Math.PI } : {}), space: { ...space, matrix } });
+            return <>
+              <NumberField label={t("editor.gradientX")} value={m.e} onCommit={e => setMatrix({ ...m, e })} />
+              <NumberField label={t("editor.gradientY")} value={m.f} onCommit={f => setMatrix({ ...m, f })} />
+              <NumberField label={t("editor.gradientWidth")} value={2 * Math.hypot(m.a, m.b)} min={0.01} onCommit={width => { const scale = width / (2 * Math.hypot(m.a, m.b)); setMatrix({ ...m, a: m.a * scale, b: m.b * scale }); }} />
+              <NumberField label={t("editor.gradientHeight")} value={2 * Math.hypot(m.c, m.d)} min={0.01} onCommit={height => { const scale = height / (2 * Math.hypot(m.c, m.d)); setMatrix({ ...m, c: m.c * scale, d: m.d * scale }); }} />
+              <label className="flex items-center gap-2 text-xs"><span className="w-20 shrink-0 text-muted-foreground">{t("editor.gradientSpread")}</span>
+                <select aria-label={t("editor.gradientSpread")} className="h-7 min-w-0 flex-1 border border-border bg-background" value={space.spread} onChange={event => commit({ ...gradient, space: { ...space, spread: event.target.value as "pad" | "reflect" | "repeat" } })}>
+                  {(["pad", "reflect", "repeat"] as const).map(value => <option key={value} value={value}>{t(`editor.gradient${value}`)}</option>)}
+                </select>
+              </label>
+              {gradient.kind === "radial" && <NumberField label={t("editor.gradientFocal")} value={space.focal * 100} min={-100} max={100} onCommit={focal => commit({ ...gradient, space: { ...space, focal: focal / 100 } })} />}
+            </>;
+          })()}
           <div className="flex items-center gap-2 text-xs">
             <span className="w-20 shrink-0 text-muted-foreground">{t("editor.gradientStops")}</span>
             <div
