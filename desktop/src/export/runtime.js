@@ -245,6 +245,27 @@
     };
   }
 
+  function mixSymbolFilters(a = [], b = [], t) {
+    const matched = b.map(() => false);
+    const neutral = (filter) => ({ ...filter, blurX: 0, blurY: 0, strength: 0, distance: 0 });
+    const blend = (left, right) => ({
+      ...left,
+      blurX: mix(left.blurX, right.blurX, t), blurY: mix(left.blurY, right.blurY, t),
+      quality: Math.max(1, Math.min(15, Math.round(mix(left.quality, right.quality, t)))),
+      color: mixColor(left.color, right.color, t), alpha: mix(left.alpha, right.alpha, t),
+      strength: mix(left.strength, right.strength, t), angle: mix(left.angle, right.angle, t),
+      distance: mix(left.distance, right.distance, t)
+    });
+    const out = a.map((filter) => {
+      const index = b.findIndex((other, i) => !matched[i] && other.kind === filter.kind);
+      if (index < 0) return blend(filter, neutral(filter));
+      matched[index] = true;
+      return blend(filter, b[index]);
+    });
+    b.forEach((filter, i) => { if (!matched[i]) out.push(blend(neutral(filter), filter)); });
+    return out.length ? out : undefined;
+  }
+
   function gradientOf(shape) {
     return shape.gradient || null;
   }
@@ -427,7 +448,7 @@
     }
     if (a.kind === "Instance" && a.symbol === b.symbol) {
       const identity = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
-      return { ...a, matrix: mixPlacement(a.matrix || identity, b.matrix || identity, t), color: mixColorTransform(a.color, b.color, t) };
+      return { ...a, matrix: mixPlacement(a.matrix || identity, b.matrix || identity, t), color: mixColorTransform(a.color, b.color, t), filters: mixSymbolFilters(a.filters, b.filters, t) };
     }
     if (a.kind === "Group") {
       if (!mixable(a, b)) {
@@ -436,6 +457,7 @@
       return {
         kind: "Group",
         color: mixColorTransform(a.color, b.color, t),
+        filters: mixSymbolFilters(a.filters, b.filters, t),
         children: a.children.map((child, index) => mixShape(child, b.children[index], t))
       };
     }
@@ -626,6 +648,7 @@
       return {
         kind: "Group",
         color: shape.color,
+        filters: shape.filters,
         children: shape.children.map(function (child) {
           return transformShape(child, matrix, sx, sy, rotation);
         })
@@ -788,6 +811,7 @@
       return {
         kind: "Group",
         color: shape.color,
+        filters: shape.filters,
         children: shape.children.map(function (child) {
           return curvedEllipse(child, rotation);
         })
@@ -916,7 +940,7 @@
   function expandShape(shape, elapsed, symbols, book) {
     if (shape.kind === "Group") {
       return [
-        { kind: "Group", color: shape.color, children: expandShapes(shape.children, elapsed, symbols, book) }
+        { kind: "Group", color: shape.color, filters: shape.filters, children: expandShapes(shape.children, elapsed, symbols, book) }
       ];
     }
     if (shape.kind !== "Instance") {
@@ -946,6 +970,7 @@
       {
         kind: "Group",
         color: shape.color,
+        filters: shape.filters,
         children: symbolShapes(index, local, symbols, book).map(function (item) {
           const baked = bakeShape(item, matrix);
           return baked ? baked : item;
@@ -1263,20 +1288,8 @@
   }
 
   function paintBounds(shape, ctx) {
-    if (shape.kind === "Group") return unionPaintBounds(shape.children.map((child) => paintBounds(child, ctx)));
     if (shape.kind === "Instance") return null;
     if (shape.kind === "Stroke") return boundsOfPoints(shape.points, shape.width / 2);
-    if (shape.kind === "Figure") {
-      const places = figurePlaces(shape.figure);
-      return unionPaintBounds(shape.figure.bones.flatMap((bone, i) => {
-        const place = places[i];
-        const sin = Math.sin(place.angle);
-        const cos = Math.cos(place.angle);
-        const matrix = { a: cos, b: sin, c: -sin, d: cos, e: place.base.x, f: place.base.y };
-        return [boundsOfPoints([place.base, place.tip], bone.width / 2),
-          ...bone.art.map((child) => transformBounds(paintBounds(child, ctx), matrix))];
-      }));
-    }
     if (shape.kind === "Text") {
       ctx.save();
       ctx.font = shape.size + "px " + shape.family;
@@ -1301,13 +1314,169 @@
 
   const colorSurfaces = new WeakMap();
 
-  function drawColoredGroup(ctx, shape, images) {
-    const bounds = transformBounds(paintBounds(shape, ctx), ctx.getTransform());
+  function scaledBlur(value, scale) {
+    return Math.min(255, Math.max(0, (value - 1) * scale + 1));
+  }
+
+  function filterPadding(filters, scale) {
+    let x = 0;
+    let y = 0;
+    for (const filter of filters) {
+      x += Math.ceil(Math.max(0, (scaledBlur(filter.blurX, scale) - 1) / 2)) * filter.quality;
+      y += Math.ceil(Math.max(0, (scaledBlur(filter.blurY, scale) - 1) / 2)) * filter.quality;
+      if (filter.kind === "drop-shadow") {
+        const angle = filter.angle * Math.PI / 180;
+        x += Math.ceil(Math.abs(Math.cos(angle) * filter.distance * scale));
+        y += Math.ceil(Math.abs(Math.sin(angle) * filter.distance * scale));
+      }
+    }
+    return { x, y };
+  }
+
+  function blurAxis(input, output, width, height, size, horizontal, channels) {
+    const radius = (size - 1) / 2;
+    const whole = Math.ceil(radius) - 1;
+    const edge = whole + 1;
+    const weight = Math.floor((radius - whole) * 255) / 255;
+    const length = horizontal ? width : height;
+    const lines = horizontal ? height : width;
+    const step = horizontal ? channels : width * channels;
+    for (let line = 0; line < lines; line += 1) {
+      const base = horizontal ? line * width * channels : line * channels;
+      for (let channel = 0; channel < channels; channel += 1) {
+        let sum = 0;
+        for (let at = 0; at <= whole && at < length; at += 1) sum += input[base + at * step + channel];
+        for (let at = 0; at < length; at += 1) {
+          const left = at - edge;
+          const right = at + edge;
+          const edges = (left >= 0 ? input[base + left * step + channel] : 0) +
+            (right < length ? input[base + right * step + channel] : 0);
+          output[base + at * step + channel] = Math.floor((sum + weight * edges) / size);
+          const remove = at - whole;
+          const add = at + whole + 1;
+          if (remove >= 0) sum -= input[base + remove * step + channel];
+          if (add < length) sum += input[base + add * step + channel];
+        }
+      }
+    }
+  }
+
+  function blurPixels(input, width, height, filter, scale, channels) {
+    const x = scaledBlur(filter.blurX, scale);
+    const y = scaledBlur(filter.blurY, scale);
+    if (x <= 1 && y <= 1) return input;
+    const first = new Uint8ClampedArray(input.length);
+    const second = new Uint8ClampedArray(input.length);
+    let current = input;
+    let target = first;
+    for (let pass = 0; pass < filter.quality; pass += 1) {
+      for (const horizontal of [true, false]) {
+        const size = horizontal ? x : y;
+        if (size <= 1) continue;
+        blurAxis(current, target, width, height, size, horizontal, channels);
+        current = target;
+        target = target === first ? second : first;
+      }
+    }
+    return current;
+  }
+
+  function alphaSample(data, width, height, x, y) {
+    const left = Math.floor(x);
+    const top = Math.floor(y);
+    const fx = x - left;
+    const fy = y - top;
+    let value = 0;
+    for (let dy = 0; dy < 2; dy += 1) {
+      for (let dx = 0; dx < 2; dx += 1) {
+        const sx = left + dx;
+        const sy = top + dy;
+        if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
+          value += data[sy * width + sx] * (dx ? fx : 1 - fx) * (dy ? fy : 1 - fy);
+        }
+      }
+    }
+    return value / 255;
+  }
+
+  function applySymbolFilters(pixels, width, height, filters, scale) {
+    let current = new Uint8ClampedArray(pixels.data.length);
+    for (let at = 0; at < current.length; at += 4) {
+      const alpha = pixels.data[at + 3];
+      for (let channel = 0; channel < 3; channel += 1) current[at + channel] = Math.round(pixels.data[at + channel] * alpha / 255);
+      current[at + 3] = alpha;
+    }
+    for (const filter of filters) {
+      if (filter.kind === "blur") {
+        current = blurPixels(current, width, height, filter, scale, 4);
+        continue;
+      }
+      const alpha = new Uint8ClampedArray(width * height);
+      for (let i = 0; i < alpha.length; i += 1) alpha[i] = current[i * 4 + 3];
+      const blurred = blurPixels(alpha, width, height, filter, scale, 1);
+      const [hex, filterColorAlpha] = colorAlpha(filter.color);
+      const rgb = [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16));
+      const angle = filter.angle * Math.PI / 180;
+      const dx = filter.kind === "drop-shadow" ? Math.cos(angle) * filter.distance * scale : 0;
+      const dy = filter.kind === "drop-shadow" ? Math.sin(angle) * filter.distance * scale : 0;
+      const output = new Uint8ClampedArray(current.length);
+      for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+          const at = (y * width + x) * 4;
+          const sourceAlpha = current[at + 3] / 255;
+          const sample = alphaSample(blurred, width, height, x - dx, y - dy);
+          const glowAlpha = filter.alpha * filterColorAlpha * clamp((filter.inner ? 1 - sample : sample) * filter.strength, 0, 1);
+          const mask = filter.inner ? sourceAlpha : filter.knockout ? 1 - sourceAlpha : 1;
+          const effectAlpha = glowAlpha * mask;
+          const keepSource = filter.knockout || filter.hideObject ? 0 : filter.inner ? 1 - glowAlpha : 1;
+          const keepEffect = !filter.inner && !filter.knockout && !filter.hideObject ? 1 - sourceAlpha : 1;
+          for (let channel = 0; channel < 3; channel += 1) {
+            output[at + channel] = Math.round(rgb[channel] * effectAlpha * keepEffect + current[at + channel] * keepSource);
+          }
+          output[at + 3] = Math.round((effectAlpha * keepEffect + sourceAlpha * keepSource) * 255);
+        }
+      }
+      current = output;
+    }
+    for (let at = 0; at < current.length; at += 4) {
+      const alpha = current[at + 3];
+      for (let channel = 0; channel < 3; channel += 1) pixels.data[at + channel] = alpha ? Math.round(current[at + channel] * 255 / alpha) : 0;
+      pixels.data[at + 3] = alpha;
+    }
+  }
+
+  function devicePaintBounds(shape, matrix, ctx, stageScale, includeFilters = true) {
+    if (shape.kind === "Group") {
+      const bounds = unionPaintBounds(shape.children.map((child) => devicePaintBounds(child, matrix, ctx, stageScale)));
+      if (!bounds || !includeFilters) return bounds;
+      const padding = filterPadding((shape.filters || []).filter((filter) => filter.enabled !== false), stageScale);
+      return { x: bounds.x - padding.x, y: bounds.y - padding.y, w: bounds.w + padding.x * 2, h: bounds.h + padding.y * 2 };
+    }
+    if (shape.kind === "Figure") {
+      const places = figurePlaces(shape.figure);
+      return unionPaintBounds(shape.figure.bones.flatMap((bone, i) => {
+        const place = places[i];
+        const sin = Math.sin(place.angle);
+        const cos = Math.cos(place.angle);
+        const frame = composeAffine(matrix, { a: cos, b: sin, c: -sin, d: cos, e: place.base.x, f: place.base.y });
+        return [
+          bone.length > 0 ? transformBounds(boundsOfPoints([place.base, place.tip], bone.width / 2), matrix) : null,
+          ...bone.art.map((child) => devicePaintBounds(child, frame, ctx, stageScale))
+        ];
+      }));
+    }
+    return transformBounds(paintBounds(shape, ctx), matrix);
+  }
+
+  function drawStyledGroup(ctx, shape, images, stageScale) {
+    const bounds = devicePaintBounds(shape, ctx.getTransform(), ctx, stageScale, false);
     if (!bounds) return;
-    const left = Math.max(0, Math.floor(bounds.x));
-    const top = Math.max(0, Math.floor(bounds.y));
-    const width = Math.min(ctx.canvas.width, Math.ceil(bounds.x + bounds.w)) - left;
-    const height = Math.min(ctx.canvas.height, Math.ceil(bounds.y + bounds.h)) - top;
+    const filters = (shape.filters || []).filter((filter) => filter.enabled !== false);
+    const padding = filterPadding(filters, stageScale);
+    const left = Math.max(-padding.x, Math.floor(bounds.x - padding.x));
+    const top = Math.max(-padding.y, Math.floor(bounds.y - padding.y));
+    const width = Math.min(ctx.canvas.width + padding.x, Math.ceil(bounds.x + bounds.w + padding.x)) - left;
+    const height = Math.min(ctx.canvas.height + padding.y, Math.ceil(bounds.y + bounds.h + padding.y)) - top;
     if (width <= 0 || height <= 0) return;
     let surface = colorSurfaces.get(ctx.canvas);
     if (!surface) {
@@ -1323,11 +1492,11 @@
     target.clearRect(0, 0, width, height);
     const matrix = ctx.getTransform();
     target.setTransform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e - left, matrix.f - top);
-    for (const child of shape.children) drawShape(target, child, images);
+    for (const child of shape.children) drawShape(target, child, images, stageScale);
     const color = shape.color;
-    const alphaOnly = color.mult.slice(0, 3).every((value) => value === 1) &&
+    const alphaOnly = color && color.mult.slice(0, 3).every((value) => value === 1) &&
       color.offset.every((value) => value === 0) && color.mult[3] >= 0 && color.mult[3] <= 1;
-    const solidColor = color.mult.slice(0, 3).every((value) => value === 0) &&
+    const solidColor = color && color.mult.slice(0, 3).every((value) => value === 0) &&
       color.offset[3] === 0 && color.mult[3] >= 0 && color.mult[3] <= 1;
     if (solidColor) {
       target.save();
@@ -1337,30 +1506,39 @@
       target.fillStyle = "rgb(" + color.offset.slice(0, 3).map((value) => Math.round(clamp(value, 0, 255))).join(",") + ")";
       target.fillRect(0, 0, width, height);
       target.restore();
-    } else if (!alphaOnly) {
+    }
+    if (filters.length || (color && !solidColor && !alphaOnly)) {
       const pixels = target.getImageData(0, 0, width, height);
-      for (let at = 0; at < pixels.data.length; at += 4) {
-        for (let channel = 0; channel < 4; channel += 1) {
-          pixels.data[at + channel] = Math.round(clamp(pixels.data[at + channel] * color.mult[channel] + color.offset[channel], 0, 255));
+      if (color && !solidColor) {
+        for (let y = 0; y < height; y += 1) {
+          for (let x = 0; x < width; x += 1) {
+            if (x + left < Math.floor(bounds.x) || x + left >= Math.ceil(bounds.x + bounds.w) ||
+              y + top < Math.floor(bounds.y) || y + top >= Math.ceil(bounds.y + bounds.h)) continue;
+            const at = (y * width + x) * 4;
+            for (let channel = 0; channel < 4; channel += 1) {
+              pixels.data[at + channel] = Math.round(clamp(pixels.data[at + channel] * color.mult[channel] + color.offset[channel], 0, 255));
+            }
+          }
         }
       }
+      if (filters.length) applySymbolFilters(pixels, width, height, filters, stageScale);
       target.putImageData(pixels, 0, 0);
     }
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    if (alphaOnly) ctx.globalAlpha *= color.mult[3];
+    if (alphaOnly && !filters.length) ctx.globalAlpha *= color.mult[3];
     ctx.drawImage(surface, left, top);
     ctx.restore();
   }
 
-  function drawShape(ctx, shape, images) {
+  function drawShape(ctx, shape, images, stageScale = 1) {
     if (shape.kind === "Group") {
-      if (shape.color) {
-        drawColoredGroup(ctx, shape, images);
+      if (shape.color || shape.filters?.some((filter) => filter.enabled !== false)) {
+        drawStyledGroup(ctx, shape, images, stageScale);
         return;
       }
       for (const child of shape.children) {
-        drawShape(ctx, child, images);
+        drawShape(ctx, child, images, stageScale);
       }
       return;
     }
@@ -1385,7 +1563,7 @@
           ctx.stroke();
         }
         for (const child of bone.art) {
-          drawShape(ctx, child, images);
+          drawShape(ctx, child, images, stageScale);
         }
         ctx.restore();
       }
@@ -1579,7 +1757,7 @@
         bctx.rotate((layer.transform.rotation * Math.PI) / 180);
         bctx.scale(layer.transform.scale, layer.transform.scale);
         for (const shape of layer.shapes) {
-          drawShape(bctx, shape, images);
+          drawShape(bctx, shape, images, scale);
         }
         let source = buffer;
         if (layer.mask) {
@@ -1590,7 +1768,7 @@
           sctx.rotate((layer.mask.transform.rotation * Math.PI) / 180);
           sctx.scale(layer.mask.transform.scale, layer.mask.transform.scale);
           for (const shape of layer.mask.shapes) {
-            drawShape(sctx, shape, images);
+            drawShape(sctx, shape, images, scale);
           }
           sctx.setTransform(1, 0, 0, 1, 0, 0);
           sctx.globalCompositeOperation = "source-in";

@@ -7,7 +7,7 @@ use quick_xml::XmlVersion;
 
 use crate::document::{
     apply_affine, new_id, Affine, Blend, ColorTransform, Document, Easing, Gradient, GradientStop, Keyframe, Layer,
-    LoopMode, Point, Scene, Shape, Symbol, SymbolKind, TextAlign, Transform,
+    LoopMode, Point, Scene, Shape, Symbol, SymbolFilter, SymbolFilterKind, SymbolKind, TextAlign, Transform,
 };
 use crate::path::PathNode;
 use crate::xfl;
@@ -231,10 +231,39 @@ fn instance_color(el: &Element) -> Option<ColorTransform> {
     (color != ColorTransform::default() && color.validate().is_ok()).then_some(color)
 }
 
-fn instance(el: &Element, mut place: Affine, media: &Media, notes: &mut Notes) -> Option<Shape> {
-    if let Some(filters) = child(el, "filters") {
-        notes.filters += filters.children.len();
+fn instance_filters(el: &Element, notes: &mut Notes) -> Vec<SymbolFilter> {
+    let Some(holder) = child(el, "filters") else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in &holder.children {
+        let kind = match item.name.as_str() {
+            "BlurFilter" => SymbolFilterKind::Blur,
+            "GlowFilter" => SymbolFilterKind::Glow,
+            "DropShadowFilter" => SymbolFilterKind::DropShadow,
+            _ => { notes.filters += 1; continue; }
+        };
+        let (color, color_alpha) = xfl::color_alpha(item.attr("color").unwrap_or("#000000"));
+        let filter = SymbolFilter {
+            kind,
+            enabled: item.flag("isEnabled", true),
+            blur_x: item.number("blurX", 5.0),
+            blur_y: item.number("blurY", 5.0),
+            quality: item.number("quality", 1.0).clamp(0.0, 255.0) as u8,
+            color,
+            alpha: item.number("alpha", 1.0) * color_alpha,
+            strength: item.number("strength", 1.0),
+            inner: item.flag("inner", false),
+            knockout: item.flag("knockout", false),
+            hide_object: item.flag("hideObject", false),
+            angle: item.number("angle", 45.0),
+            distance: item.number("distance", 5.0),
+        };
+        if filter.validate().is_ok() { out.push(filter); } else { notes.filters += 1; }
     }
+    out
+}
+
+fn instance(el: &Element, mut place: Affine, media: &Media, notes: &mut Notes) -> Option<Shape> {
+    let filters = instance_filters(el, notes);
     let id = media.library.get(el.attr("libraryItemName")?)?;
     if el.flag("FlipX", false) {
         place.a = -place.a;
@@ -245,6 +274,7 @@ fn instance(el: &Element, mut place: Affine, media: &Media, notes: &mut Notes) -
         place.d = -place.d;
     }
     Some(Shape::Instance {
+        filters,
         color: instance_color(el),
         symbol: id.clone(),
         name: el.attr("name").unwrap_or_default().to_string(),
@@ -1012,7 +1042,7 @@ fn elements(holder: &Element, parent: &Affine, media: &Media, notes: &mut Notes)
                     let place = local.map_or(*parent, |m| xfl::compose(parent, &m));
                     let children = elements(members, &place, media, notes);
                     if !children.is_empty() {
-                        out.push(Shape::Group { children, color: None });
+                        out.push(Shape::Group { children, color: None, filters: Vec::new() });
                     }
                 }
             }
@@ -1940,8 +1970,8 @@ mod tests {
             bitmap(""), bitmap("<matrix><Matrix/></matrix>"),
         );
         let shapes = placed(&format!("<DOMGroup>{shift}<members>{path}{nested}</members></DOMGroup>"));
-        let [Shape::Group { color: _, children }] = shapes.as_slice() else { panic!("outer group") };
-        let [Shape::Path { nodes, .. }, Shape::Group { color: _, children }] = children.as_slice() else { panic!("path and nested group") };
+        let [Shape::Group { filters: _, color: _, children }] = shapes.as_slice() else { panic!("outer group") };
+        let [Shape::Path { nodes, .. }, Shape::Group { filters: _, color: _, children }] = children.as_slice() else { panic!("path and nested group") };
         assert_eq!(nodes[0].point, Point { x: 4.0, y: 5.0 });
         let [Shape::Bitmap { x, y, w, h, .. }, Shape::Bitmap { x: ix, y: iy, w: iw, h: ih, .. }] = children.as_slice() else { panic!("bitmap members") };
         assert_eq!((*x, *y, *w, *h), (12.0, 14.0, 80.0, 60.0));
@@ -2426,7 +2456,7 @@ mod tests {
     }
 
     #[test]
-    fn instance_filters_are_reported_without_losing_the_placement() {
+    fn instance_filters_are_preserved_with_the_placement() {
         let members = vec![symbol_member("Guy", "id-1", &art(&plain(0, 1, &square(0.0))))];
         let body = placement(
             "libraryItemName=\"Guy\"",
@@ -2434,9 +2464,50 @@ mod tests {
         );
         let xml = library_stage(&include("Guy.xml", "id-1"), &art(&plain(0, 1, &body)));
         let import = parse(&xml, "Imported", &members).expect("parse");
-        assert_eq!(import.notes, vec!["2 filters were skipped"]);
-        assert!(matches!(&import.doc.scenes[0].layers[0].keys[0].shapes[0], Shape::Instance { symbol, .. } if symbol == "id-1"));
+        assert!(import.notes.is_empty());
+        let Shape::Instance { symbol, filters, .. } = &import.doc.scenes[0].layers[0].keys[0].shapes[0] else { panic!("instance") };
+        assert_eq!(symbol, "id-1");
+        assert_eq!(filters.len(), 2);
+        assert_eq!(filters[0].kind, SymbolFilterKind::Glow);
+        assert_eq!((filters[0].blur_x, filters[0].blur_y), (44.0, 56.0));
+        assert_eq!(filters[1].kind, SymbolFilterKind::Blur);
+        assert_eq!((filters[1].blur_x, filters[1].blur_y), (0.0, 4.0));
         assert_eq!(import.doc.symbols.len(), 1);
+    }
+
+    #[test]
+    fn symbol_filters_round_trip_order_flags_and_precise_parameters() {
+        let members = vec![symbol_member("Guy", "id-1", &art(&plain(0, 1, &square(0.0))))];
+        let body = placement("libraryItemName=\"Guy\"", r##"<filters>
+          <GlowFilter color="#FFCC66" blurX="10.4761905670166" blurY="22" quality="3" strength="0.46"/>
+          <BlurFilter blurX="0" blurY="4" quality="3" isEnabled="false"/>
+          <DropShadowFilter color="#123456" alpha="0.2109375" angle="-30.5" distance="9.125" strength="1.91" inner="true" knockout="true" hideObject="true"/>
+        </filters>"##);
+        let xml = library_stage(&include("Guy.xml", "id-1"), &art(&plain(0, 1, &body)));
+        let import = parse(&xml, "Filters", &members).expect("parse");
+        assert!(import.notes.is_empty());
+        let Shape::Instance { filters, .. } = &import.doc.scenes[0].layers[0].keys[0].shapes[0] else { panic!("instance") };
+        assert!(!filters[1].enabled);
+        assert_eq!(filters[2].alpha, 0.2109375);
+        assert!(filters[2].inner && filters[2].knockout && filters[2].hide_object);
+        let frame = import.doc.evaluate(&import.doc.scenes[0].id, 0).expect("evaluate");
+        let Shape::Group { filters: evaluated, .. } = &frame.layers[0].shapes[0] else { panic!("artwork") };
+        assert_eq!(filters, evaluated);
+        let (xml, members) = xfl::export_package(&import.doc);
+        let restored = parse(&xml, "Filters", &members).expect("restore");
+        let Shape::Instance { filters: actual, .. } = &restored.doc.scenes[0].layers[0].keys[0].shapes[0] else { panic!("instance") };
+        assert_eq!(filters, actual);
+    }
+
+    #[test]
+    fn unsupported_and_invalid_symbol_filters_are_reported() {
+        let members = vec![symbol_member("Guy", "id-1", &art(&plain(0, 1, &square(0.0))))];
+        let body = placement("libraryItemName=\"Guy\"", "<filters><BevelFilter/><BlurFilter blurX=\"-1\"/><BlurFilter/></filters>");
+        let xml = library_stage(&include("Guy.xml", "id-1"), &art(&plain(0, 1, &body)));
+        let import = parse(&xml, "Filters", &members).expect("parse");
+        assert_eq!(import.notes, vec!["2 filters were skipped"]);
+        let Shape::Instance { filters, .. } = &import.doc.scenes[0].layers[0].keys[0].shapes[0] else { panic!("instance") };
+        assert_eq!(filters.len(), 1);
     }
 
     #[test]
@@ -2447,6 +2518,7 @@ mod tests {
         ));
         match shape {
             Shape::Instance {
+                filters: _,
                 color: _,
                 symbol,
                 name,
@@ -2515,9 +2587,9 @@ mod tests {
         let scene = &import.doc.scenes[0].id;
         let first = import.doc.evaluate(scene, 0).expect("first");
         let next = import.doc.evaluate(scene, 1).expect("next");
-        let [Shape::Group { color: _, children }] = first.layers[0].shapes.as_slice() else { panic!("instance") };
+        let [Shape::Group { filters: _, color: _, children }] = first.layers[0].shapes.as_slice() else { panic!("instance") };
         assert!(children.is_empty());
-        let [Shape::Group { color: _, children }] = next.layers[0].shapes.as_slice() else { panic!("instance") };
+        let [Shape::Group { filters: _, color: _, children }] = next.layers[0].shapes.as_slice() else { panic!("instance") };
         assert!(!children.is_empty());
     }
 
@@ -2529,6 +2601,7 @@ mod tests {
         ));
         match shape {
             Shape::Instance {
+                filters: _,
                 color: _,
                 symbol,
                 name,

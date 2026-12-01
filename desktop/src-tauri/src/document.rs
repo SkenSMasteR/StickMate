@@ -252,6 +252,63 @@ pub struct ColorTransform {
     pub offset: [f64; 4],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SymbolFilterKind {
+    Blur,
+    Glow,
+    DropShadow,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SymbolFilter {
+    pub kind: SymbolFilterKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub blur_x: f64,
+    pub blur_y: f64,
+    pub quality: u8,
+    pub color: String,
+    pub alpha: f64,
+    pub strength: f64,
+    pub inner: bool,
+    pub knockout: bool,
+    pub hide_object: bool,
+    pub angle: f64,
+    pub distance: f64,
+}
+
+impl SymbolFilter {
+    pub fn validate(&self) -> Result<(), String> {
+        if [self.blur_x, self.blur_y, self.alpha, self.strength, self.angle, self.distance].iter().any(|value| !value.is_finite())
+            || self.blur_x < 0.0 || self.blur_y < 0.0 || self.strength < 0.0
+            || !(0.0..=1.0).contains(&self.alpha)
+            || self.quality == 0 || self.quality > 15 || self.color.len() > 1024 {
+            return Err("symbol filter parameters are invalid".to_string());
+        }
+        Ok(())
+    }
+
+    fn neutral(&self) -> Self {
+        Self { blur_x: 0.0, blur_y: 0.0, strength: 0.0, distance: 0.0, ..self.clone() }
+    }
+
+    fn lerp(&self, other: &Self, t: f64) -> Self {
+        Self {
+            blur_x: mix(self.blur_x, other.blur_x, t),
+            blur_y: mix(self.blur_y, other.blur_y, t),
+            quality: mix(f64::from(self.quality), f64::from(other.quality), t).round().clamp(1.0, 15.0) as u8,
+            color: mix_color(&self.color, &other.color, t),
+            alpha: mix(self.alpha, other.alpha, t),
+            strength: mix(self.strength, other.strength, t),
+            angle: mix(self.angle, other.angle, t),
+            distance: mix(self.distance, other.distance, t),
+            ..self.clone()
+        }
+    }
+}
+
 impl Default for ColorTransform {
     fn default() -> Self {
         Self { mult: [1.0; 4], offset: [0.0; 4] }
@@ -354,6 +411,8 @@ pub enum Shape {
         children: Vec<Shape>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<ColorTransform>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        filters: Vec<SymbolFilter>,
     },
     Figure {
         figure: Figure,
@@ -372,6 +431,8 @@ pub enum Shape {
         looping: LoopMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<ColorTransform>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        filters: Vec<SymbolFilter>,
     },
 }
 
@@ -661,8 +722,9 @@ pub(crate) fn transform_shape(
     rotation: f64,
 ) -> Result<Shape, String> {
     match shape {
-        Shape::Group { children, color } => Ok(Shape::Group {
+        Shape::Group { children, color, filters } => Ok(Shape::Group {
             color: color.clone(),
+            filters: filters.clone(),
             children: children
                 .iter()
                 .map(|child| transform_shape(child, matrix, sx, sy, rotation))
@@ -966,8 +1028,10 @@ pub(crate) fn transform_shape(
             first_frame,
             looping,
             color,
+            filters,
         } => Ok(Shape::Instance {
             color: color.clone(),
+            filters: filters.clone(),
             symbol: symbol.clone(),
             name: name.clone(),
             matrix: Some(compose_affine(matrix, &instance_matrix(place))),
@@ -1333,8 +1397,9 @@ pub(crate) fn validate(shape: &Shape) -> Result<(), String> {
         validate_gradient(gradient)?;
     }
     match shape {
-        Shape::Group { children, color } => {
+        Shape::Group { children, color, filters } => {
             if let Some(color) = color { color.validate()?; }
+            for filter in filters { filter.validate()?; }
             if children.is_empty() {
                 return Err("group is empty".to_string());
             }
@@ -1440,9 +1505,11 @@ pub(crate) fn validate(shape: &Shape) -> Result<(), String> {
             name,
             matrix,
             color,
+            filters,
             ..
         } => {
             if let Some(color) = color { color.validate()?; }
+            for filter in filters { filter.validate()?; }
             if symbol.is_empty() || symbol.len() > 256 {
                 return Err("a symbol instance needs a library symbol".to_string());
             }
@@ -2467,6 +2534,24 @@ fn mix_color_transform(a: &Option<ColorTransform>, b: &Option<ColorTransform>, t
     Some(start.lerp(end, t))
 }
 
+fn mix_symbol_filters(a: &[SymbolFilter], b: &[SymbolFilter], t: f64) -> Vec<SymbolFilter> {
+    let mut matched = vec![false; b.len()];
+    let mut out = Vec::new();
+    for filter in a {
+        match b.iter().enumerate().find(|(i, other)| !matched[*i] && filter.kind == other.kind) {
+            Some((i, other)) => {
+                matched[i] = true;
+                out.push(filter.lerp(other, t));
+            }
+            None => out.push(filter.lerp(&filter.neutral(), t)),
+        }
+    }
+    for (i, filter) in b.iter().enumerate() {
+        if !matched[i] { out.push(filter.neutral().lerp(filter, t)); }
+    }
+    out
+}
+
 fn mixable(a: &Shape, b: &Shape) -> bool {
     let fills_alike = gradients_mixable(shape_gradient(a), shape_gradient(b));
     match (a, b) {
@@ -2522,10 +2607,11 @@ fn mix_shape(a: &Shape, b: &Shape, t: f64) -> Shape {
     }
     match (a, b) {
         (
-            Shape::Instance { symbol, name, matrix, visible, first_frame, looping, color },
-            Shape::Instance { symbol: other, matrix: other_matrix, color: other_color, .. },
+            Shape::Instance { symbol, name, matrix, visible, first_frame, looping, color, filters },
+            Shape::Instance { symbol: other, matrix: other_matrix, color: other_color, filters: other_filters, .. },
         ) if symbol == other => Shape::Instance {
             color: mix_color_transform(color, other_color, t),
+            filters: mix_symbol_filters(filters, other_filters, t),
             symbol: symbol.clone(),
             name: name.clone(),
             matrix: Some(mix_placement(&instance_matrix(matrix), &instance_matrix(other_matrix), t)),
@@ -2533,9 +2619,10 @@ fn mix_shape(a: &Shape, b: &Shape, t: f64) -> Shape {
             first_frame: *first_frame,
             looping: *looping,
         },
-        (Shape::Group { children, color }, Shape::Group { children: other, color: other_color }) if mixable(a, b) => {
+        (Shape::Group { children, color, filters }, Shape::Group { children: other, color: other_color, filters: other_filters }) if mixable(a, b) => {
             Shape::Group {
                 color: mix_color_transform(color, other_color, t),
+                filters: mix_symbol_filters(filters, other_filters, t),
                 children: children
                     .iter()
                     .zip(other)
@@ -2925,8 +3012,9 @@ fn curved_ellipse(shape: &Shape, rotation: f64) -> Shape {
             width: *width,
             gradient: rotated_gradient(gradient, rotation),
         },
-        Shape::Group { children, color } => Shape::Group {
+        Shape::Group { children, color, filters } => Shape::Group {
             color: color.clone(),
+            filters: filters.clone(),
             children: children
                 .iter()
                 .map(|child| curved_ellipse(child, rotation))
@@ -3038,6 +3126,7 @@ fn expand_shapes(
             first_frame,
             looping,
             color,
+            filters,
             ..
         } => {
             if !*visible {
@@ -3055,6 +3144,7 @@ fn expand_shapes(
             let place = instance_matrix(matrix);
             *shape = Shape::Group {
                 color: color.clone(),
+                filters: filters.clone(),
                 children: symbol_shapes(index, local, symbols, book)
                     .iter()
                     .map(|item| bake(item, &place).unwrap_or_else(|| item.clone()))
@@ -4190,7 +4280,7 @@ impl DocStore {
                 .iter()
                 .map(|&shape_index| source[shape_index].clone())
                 .collect();
-            let group = Shape::Group { children, color: None };
+            let group = Shape::Group { children, color: None, filters: Vec::new() };
             validate(&group)?;
             let at = sorted[0];
             let index = layer.key_at(frame);
@@ -9648,6 +9738,7 @@ mod tests {
         assert_eq!(
             shapes[0],
             Shape::Group {
+                filters: Vec::new(),
                 color: None,
                 children: vec![first.clone(), last.clone()]
             }
@@ -9667,6 +9758,7 @@ mod tests {
             fixture.target(&undone).keys[0].shapes,
             vec![
                 Shape::Group {
+                    filters: Vec::new(),
                     color: None,
                     children: vec![first.clone(), last.clone()]
                 },
@@ -9755,7 +9847,7 @@ mod tests {
             .expect("outer");
         let outer = &fixture.target(&nested).keys[0].shapes;
         assert_eq!(outer.len(), 2);
-        let Shape::Group { color: _, children } = &outer[0] else {
+        let Shape::Group { filters: _, color: _, children } = &outer[0] else {
             panic!("expected a group");
         };
         assert_eq!(children.len(), 2);
@@ -9818,6 +9910,7 @@ mod tests {
         assert_eq!(
             fixture.target(&moved).keys[0].shapes[0],
             Shape::Group {
+                filters: Vec::new(),
                 color: None,
                 children: vec![box_shape(10.0, 5.0), box_shape(90.0, 45.0)]
                     .into_iter()
@@ -9918,7 +10011,7 @@ mod tests {
                 90.0,
             )
             .expect("rotate");
-        let Shape::Group { color: _, children } = &fixture.target(&rotated).keys[0].shapes[0] else {
+        let Shape::Group { filters: _, color: _, children } = &fixture.target(&rotated).keys[0].shapes[0] else {
             panic!("expected a group");
         };
         assert!(children.iter().all(|child| matches!(child, Shape::Path { .. })));
@@ -9928,10 +10021,12 @@ mod tests {
     fn tween_mixes_matching_groups_and_holds_the_rest() {
         let fixture = Fixture::new("tween-group");
         let start = Shape::Group {
+            filters: Vec::new(),
             color: None,
             children: vec![box_shape(0.0, 0.0), box_shape(40.0, 0.0)],
         };
         let end = Shape::Group {
+            filters: Vec::new(),
             color: None,
             children: vec![box_shape(20.0, 0.0), box_shape(60.0, 0.0)],
         };
@@ -9939,12 +10034,14 @@ mod tests {
         assert_eq!(
             frames[1].layers[0].shapes,
             vec![Shape::Group {
+                filters: Vec::new(),
                 color: None,
                 children: vec![box_shape(10.0, 0.0), box_shape(50.0, 0.0)]
             }]
         );
         let mismatch = Fixture::new("tween-group-count");
         let wider = Shape::Group {
+            filters: Vec::new(),
             color: None,
             children: vec![box_shape(20.0, 0.0), box_shape(60.0, 0.0), box_shape(90.0, 0.0)],
         };
@@ -9953,6 +10050,7 @@ mod tests {
         assert_eq!(frames[2].layers[0].shapes, vec![wider]);
         let kinds = Fixture::new("tween-group-kinds");
         let mixed = Shape::Group {
+            filters: Vec::new(),
             color: None,
             children: vec![box_shape(20.0, 0.0), stroke(60.0)],
         };
@@ -10093,7 +10191,7 @@ mod tests {
         let painted = store
             .paint_shape(id, &fixture.scene, &fixture.layer, 0, 0, "#123456".to_string())
             .expect("paint");
-        let Shape::Group { color: _, children } = &fixture.target(&painted).keys[0].shapes[0] else {
+        let Shape::Group { filters: _, color: _, children } = &fixture.target(&painted).keys[0].shapes[0] else {
             panic!("expected a group");
         };
         let Shape::Rect { fill, .. } = &children[0] else {
@@ -10140,18 +10238,20 @@ mod tests {
     #[test]
     fn group_validation_rejects_empty_and_invalid_children() {
         assert_eq!(
-            validate(&Shape::Group { color: None, children: Vec::new() }).expect_err("empty"),
+            validate(&Shape::Group { filters: Vec::new(), color: None, children: Vec::new() }).expect_err("empty"),
             "group is empty"
         );
         assert_eq!(
             validate(&Shape::Group {
+                filters: Vec::new(),
                 color: None,
-                children: vec![Shape::Group { color: None, children: Vec::new() }]
+                children: vec![Shape::Group { filters: Vec::new(), color: None, children: Vec::new() }]
             })
             .expect_err("nested"),
             "group is empty"
         );
         assert!(validate(&Shape::Group {
+            filters: Vec::new(),
             color: None,
             children: vec![box_shape(0.0, 0.0), box_shape(20.0, 0.0)]
         })
@@ -10161,6 +10261,7 @@ mod tests {
     #[test]
     fn group_serializes_with_kind_and_children() {
         let group = Shape::Group {
+            filters: Vec::new(),
             color: None,
             children: vec![box_shape(0.0, 0.0)],
         };
@@ -10442,7 +10543,7 @@ mod tests {
         )
         .expect("transform");
         match moved {
-            Shape::Group { color: _, children } => {
+            Shape::Group { filters: _, color: _, children } => {
                 assert_eq!(
                     shape_gradient(&children[1]).cloned(),
                     linear(20.0, &[(0.0, "#ffffff"), (1.0, "#000000")])
@@ -11466,6 +11567,7 @@ mod tests {
 
     fn placement(symbol: &str, matrix: Option<Affine>) -> Shape {
         Shape::Instance {
+            filters: Vec::new(),
             color: None,
             symbol: symbol.to_string(),
             name: "hero".to_string(),
@@ -11494,6 +11596,7 @@ mod tests {
             }))
             .expect("read"),
             Shape::Instance {
+                filters: Vec::new(),
                 color: None,
                 symbol: "y1".to_string(),
                 name: String::new(),
@@ -11561,6 +11664,7 @@ mod tests {
         );
         assert_eq!(
             validate(&Shape::Instance {
+                filters: Vec::new(),
                 color: None,
                 symbol: "y1".to_string(),
                 name: "h".repeat(300),
@@ -11718,6 +11822,7 @@ mod tests {
 
     fn placed(symbol: &str, looping: LoopMode, first_frame: u32, visible: bool) -> Shape {
         Shape::Instance {
+            filters: Vec::new(),
             color: None,
             symbol: symbol.to_string(),
             name: "hero".to_string(),
@@ -11742,7 +11847,7 @@ mod tests {
         for shape in shapes {
             match shape {
                 Shape::Rect { x, y, w, h, .. } => out.push((*x, *y, *w, *h)),
-                Shape::Group { color: _, children } => out.extend(boxes(children)),
+                Shape::Group { filters: _, color: _, children } => out.extend(boxes(children)),
                 _ => {}
             }
         }
@@ -11754,7 +11859,7 @@ mod tests {
         for shape in shapes {
             match shape {
                 Shape::Rect { fill, .. } => out.push(fill.clone()),
-                Shape::Group { color: _, children } => out.extend(ink_of(children)),
+                Shape::Group { filters: _, color: _, children } => out.extend(ink_of(children)),
                 _ => {}
             }
         }
@@ -11819,7 +11924,7 @@ mod tests {
         )];
         let frame = doc.evaluate(&doc.scenes[0].id.clone(), 0).expect("evaluate");
         let shapes = drawn(&frame.layers);
-        let Shape::Group { color: _, children } = &shapes[0] else {
+        let Shape::Group { filters: _, color: _, children } = &shapes[0] else {
             panic!("a flipped placement should draw a group");
         };
         assert!(matches!(&children[0], Shape::Path { closed: true, .. }));
@@ -11844,7 +11949,7 @@ mod tests {
         doc.scenes[0].layers[0].keys[0].shapes = vec![placement("y1", Some(matrix.clone()))];
         let frame = doc.evaluate(&doc.scenes[0].id.clone(), 0).expect("evaluate");
         let shapes = drawn(&frame.layers);
-        let Shape::Group { color: _, children } = &shapes[0] else {
+        let Shape::Group { filters: _, color: _, children } = &shapes[0] else {
             panic!("a placement should draw a group");
         };
         let Shape::Path { nodes, closed, .. } = &children[0] else {
@@ -12059,6 +12164,30 @@ mod tests {
     }
 
     #[test]
+    fn symbol_filters_tween_and_keep_cached_placements_independent() {
+        let glow = SymbolFilter {
+            kind: SymbolFilterKind::Glow, enabled: true, blur_x: 4.0, blur_y: 8.0,
+            quality: 1, color: "#ff0000".into(), alpha: 0.5, strength: 1.0,
+            inner: false, knockout: false, hide_object: false, angle: 45.0, distance: 5.0,
+        };
+        let blur = SymbolFilter { kind: SymbolFilterKind::Blur, ..glow.clone() };
+        let target = SymbolFilter { blur_x: 12.0, blur_y: 16.0, quality: 3, strength: 3.0, ..glow.clone() };
+        let mixed = mix_symbol_filters(&[glow.clone(), blur], &[target], 0.5);
+        assert_eq!((mixed[0].blur_x, mixed[0].blur_y, mixed[0].quality, mixed[0].strength), (8.0, 12.0, 2, 2.0));
+        assert_eq!((mixed[1].blur_x, mixed[1].blur_y), (2.0, 4.0));
+        let mut filtered = placed("y1", LoopMode::SingleFrame, 0, true);
+        if let Shape::Instance { filters, .. } = &mut filtered { filters.push(glow.clone()); }
+        let mut doc = Fixture::new("symbol-filters").doc.clone();
+        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(5.0)])])])];
+        doc.scenes[0].layers[0].keys[0].shapes = vec![filtered, placed("y1", LoopMode::SingleFrame, 0, true)];
+        let evaluated = doc.evaluate(&doc.scenes[0].id, 0).expect("evaluate");
+        let [Shape::Group { filters, children, .. }, Shape::Group { filters: plain, .. }] = evaluated.layers[0].shapes.as_slice() else { panic!("placements") };
+        assert_eq!(filters, &[glow]);
+        assert!(plain.is_empty());
+        assert_eq!(ink_of(children), vec!["#ff0000"]);
+    }
+
+    #[test]
     fn symbol_color_tweens_preserve_artwork_and_other_instances() {
         let mut first = placed("y1", LoopMode::SingleFrame, 0, true);
         let mut last = first.clone();
@@ -12073,7 +12202,7 @@ mod tests {
         doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(5.0)])])])];
         doc.scenes[0].layers[0].keys[0].shapes = vec![last, first.clone()];
         let evaluated = doc.evaluate(&doc.scenes[0].id, 0).expect("evaluate");
-        let [Shape::Group { color: Some(_), children }, Shape::Group { color: None, .. }] = evaluated.layers[0].shapes.as_slice() else { panic!("isolated instances") };
+        let [Shape::Group { filters: _, color: Some(_), children }, Shape::Group { color: None, .. }] = evaluated.layers[0].shapes.as_slice() else { panic!("isolated instances") };
         assert_eq!(ink_of(children), vec!["#ff0000"]);
         if let Shape::Instance { color, .. } = &mut first {
             *color = Some(ColorTransform { mult: [f64::NAN; 4], offset: [0.0; 4] });
@@ -12089,11 +12218,11 @@ mod tests {
             *matrix = Some(Affine { a: 0.0, b: 2.0, c: -2.0, d: 0.0, e: 20.0, f: 10.0 });
         }
         let middle = mix_shape(
-            &Shape::Group { color: None, children: vec![first.clone()] },
-            &Shape::Group { color: None, children: vec![last.clone()] },
+            &Shape::Group { filters: Vec::new(), color: None, children: vec![first.clone()] },
+            &Shape::Group { filters: Vec::new(), color: None, children: vec![last.clone()] },
             0.5,
         );
-        let Shape::Group { color: _, children } = middle else { panic!("group") };
+        let Shape::Group { filters: _, color: _, children } = middle else { panic!("group") };
         let Shape::Instance { matrix: Some(matrix), .. } = children[0] else { panic!("instance") };
         assert_eq!((matrix.e, matrix.f), (10.0, 5.0));
         assert!((matrix.a.hypot(matrix.b) - 1.5).abs() < 1e-9);
@@ -12136,7 +12265,7 @@ mod tests {
         assert_eq!(shapes.len(), 2);
         assert!(shapes
             .iter()
-            .all(|shape| matches!(shape, Shape::Group { color: _, children } if children.len() == 1)));
+            .all(|shape| matches!(shape, Shape::Group { filters: _, color: _, children } if children.len() == 1)));
     }
 }
 

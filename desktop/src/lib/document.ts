@@ -22,6 +22,29 @@ export interface ColorTransform {
   offset: [number, number, number, number];
 }
 
+export interface SymbolFilter {
+  kind: "blur" | "glow" | "drop-shadow";
+  enabled: boolean;
+  blurX: number;
+  blurY: number;
+  quality: number;
+  color: string;
+  alpha: number;
+  strength: number;
+  inner: boolean;
+  knockout: boolean;
+  hideObject: boolean;
+  angle: number;
+  distance: number;
+}
+
+export function defaultSymbolFilter(kind: SymbolFilter["kind"]): SymbolFilter {
+  return {
+    kind, enabled: true, blurX: 5, blurY: 5, quality: 1, color: "#000000", alpha: 1,
+    strength: 1, inner: false, knockout: false, hideObject: false, angle: 45, distance: 5
+  };
+}
+
 export type Shape =
   | { kind: "Stroke"; points: Point[]; color: string; width: number }
   | {
@@ -89,7 +112,7 @@ export type Shape =
       width: number;
       gradient?: Gradient | null;
     }
-  | { kind: "Group"; children: Shape[]; color?: ColorTransform | null }
+  | { kind: "Group"; children: Shape[]; color?: ColorTransform | null; filters?: SymbolFilter[] }
   | { kind: "Figure"; figure: Figure }
   | {
       kind: "Instance";
@@ -100,6 +123,7 @@ export type Shape =
       firstFrame: number;
       looping: LoopMode;
       color?: ColorTransform | null;
+      filters?: SymbolFilter[];
     };
 
 export type SymbolKind = "graphic" | "movieClip" | "button";

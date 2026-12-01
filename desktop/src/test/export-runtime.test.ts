@@ -1,6 +1,7 @@
 import { runInThisContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { Affine, ColorTransform, Document, Keyframe, Layer, Scene, Shape, SymbolDef } from "@/lib/document";
+import { defaultSymbolFilter } from "@/lib/document";
 import source from "@/export/runtime.js?raw";
 
 runInThisContext(source);
@@ -171,6 +172,7 @@ function painted(player: Player, frame: number): string[] {
 
 let log: unknown[][] = [];
 let ids = new Map<HTMLCanvasElement, number>();
+let filterPixelSource: ((width: number, height: number) => Uint8ClampedArray) | null = null;
 
 function recorder(index: number, canvas: HTMLCanvasElement): CanvasRenderingContext2D {
   const target: Record<string, unknown> = {};
@@ -180,7 +182,9 @@ function recorder(index: number, canvas: HTMLCanvasElement): CanvasRenderingCont
     width: text.length * 20, actualBoundingBoxLeft: 1, actualBoundingBoxRight: text.length * 20,
     actualBoundingBoxAscent: 2, actualBoundingBoxDescent: 20
   });
-  target.getImageData = () => ({ data: new Uint8ClampedArray([100, 50, 25, 128]), width: 1, height: 1 });
+  target.getImageData = (_x: number, _y: number, width: number, height: number) => filterPixelSource
+    ? { data: filterPixelSource(width, height), width, height }
+    : { data: new Uint8ClampedArray([100, 50, 25, 128]), width: 1, height: 1 };
   target.putImageData = (pixels: ImageData) => log.push([index, "pixels", ...pixels.data]);
   const methods = [
     "setTransform",
@@ -245,6 +249,7 @@ function mountPlayer(payload: Payload): { player: Player; canvas: HTMLCanvasElem
 beforeEach(() => {
   log = [];
   ids = new Map();
+  filterPixelSource = null;
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (
     this: HTMLCanvasElement,
     kind: string
@@ -266,6 +271,94 @@ afterEach(() => {
 });
 
 describe("export runtime", () => {
+  test("directional blur preserves premultiplied colors at transparent edges", () => {
+    filterPixelSource = (width, height) => {
+      expect([width, height]).toEqual([3, 5]);
+      const pixels = new Uint8ClampedArray(width * height * 4);
+      for (let y = 1; y <= 3; y += 1) {
+        for (let x = 0; x < width; x += 1) pixels.set([100, 50, 24, 128], (y * width + x) * 4);
+      }
+      return pixels;
+    };
+    const shape: Shape = {
+      kind: "Group", filters: [{ ...defaultSymbolFilter("blur"), blurX: 0, blurY: 3 }],
+      children: [{ ...dot, x: 10, y: 10, w: 3, h: 3 }]
+    };
+    const { player } = mountPlayer(project({ scenes: [scene("s", [layer("filtered", { keys: [key(0, [shape])] })])] }));
+    const pixels = log.find((call) => call[1] === "pixels")!.slice(2) as number[];
+    expect(pixels.slice(0, 4)).toEqual([97, 49, 24, 42]);
+    expect([0, 1, 2, 3, 4].map((y) => pixels[y * 12 + 3])).toEqual([42, 85, 128, 85, 42]);
+    player.pause();
+  });
+
+  test("glow knockout removes the source while retaining its blurred halo", () => {
+    filterPixelSource = (width, height) => {
+      expect([width, height]).toEqual([3, 3]);
+      const pixels = new Uint8ClampedArray(width * height * 4);
+      pixels.set([255, 255, 255, 255], 16);
+      return pixels;
+    };
+    const shape: Shape = {
+      kind: "Group", filters: [{ ...defaultSymbolFilter("glow"), blurX: 3, blurY: 3, color: "#ff0000", knockout: true }],
+      children: [{ ...dot, x: 10, y: 10, w: 1, h: 1 }]
+    };
+    const { player } = mountPlayer(project({ scenes: [scene("s", [layer("filtered", { keys: [key(0, [shape])] })])] }));
+    const pixels = log.find((call) => call[1] === "pixels")!.slice(2) as number[];
+    expect(pixels.slice(0, 4)).toEqual([255, 0, 0, 28]);
+    expect(pixels.slice(16, 20)).toEqual([0, 0, 0, 0]);
+    player.pause();
+  });
+
+  test("filter quality applies repeated blur passes", () => {
+    filterPixelSource = (width, height) => {
+      expect([width, height]).toEqual([7, 7]);
+      const pixels = new Uint8ClampedArray(width * height * 4);
+      pixels.set([255, 255, 255, 255], (3 * width + 3) * 4);
+      return pixels;
+    };
+    const shape: Shape = {
+      kind: "Group", filters: [{ ...defaultSymbolFilter("blur"), blurX: 3, blurY: 3, quality: 3 }],
+      children: [{ ...dot, x: 10, y: 10, w: 1, h: 1 }]
+    };
+    const { player } = mountPlayer(project({ scenes: [scene("s", [layer("filtered", { keys: [key(0, [shape])] })])] }));
+    const pixels = log.find((call) => call[1] === "pixels")!.slice(2) as number[];
+    expect(pixels[(3 * 7 + 3) * 4 + 3]).toBe(16);
+    player.pause();
+  });
+
+  test("drop shadows can hide the object without hiding the offset shadow", () => {
+    filterPixelSource = (width, height) => {
+      expect([width, height]).toEqual([5, 1]);
+      const pixels = new Uint8ClampedArray(width * height * 4);
+      pixels.set([255, 255, 255, 255], 8);
+      return pixels;
+    };
+    const shape: Shape = {
+      kind: "Group", filters: [{ ...defaultSymbolFilter("drop-shadow"), blurX: 0, blurY: 0, angle: 0, distance: 2, hideObject: true, color: "#ff0000" }],
+      children: [{ ...dot, x: 10, y: 10, w: 1, h: 1 }]
+    };
+    const { player } = mountPlayer(project({ scenes: [scene("s", [layer("filtered", { keys: [key(0, [shape])] })])] }));
+    const pixels = log.find((call) => call[1] === "pixels")!.slice(2) as number[];
+    expect(pixels.slice(8, 12)).toEqual([0, 0, 0, 0]);
+    expect(pixels.slice(16, 20)).toEqual([255, 0, 0, 255]);
+    player.pause();
+  });
+
+  test("symbol color is applied before its filter chain", () => {
+    filterPixelSource = (width, height) => {
+      expect([width, height]).toEqual([1, 1]);
+      return new Uint8ClampedArray([255, 255, 255, 255]);
+    };
+    const shape: Shape = {
+      kind: "Group", color: { mult: [1, 1, 1, 0.5], offset: [0, 0, 0, 0] },
+      filters: [{ ...defaultSymbolFilter("glow"), blurX: 0, blurY: 0, strength: 2, color: "#ff0000" }],
+      children: [{ ...dot, x: 10, y: 10, w: 1, h: 1 }]
+    };
+    const { player } = mountPlayer(project({ scenes: [scene("s", [layer("filtered", { keys: [key(0, [shape])] })])] }));
+    expect(log.find((call) => call[1] === "pixels")!.slice(2)).toEqual([255, 128, 128, 255]);
+    player.pause();
+  });
+
   test("renders solid symbol colors without reading back pixels", () => {
     const shape: Shape = {
       kind: "Group", children: [dot, dash],

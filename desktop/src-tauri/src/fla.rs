@@ -559,8 +559,10 @@ mod tests {
         crate::document::Keyframe {
             frame: 0,
             shapes: vec![Shape::Group {
+                filters: Vec::new(),
                 color: None,
                 children: vec![Shape::Instance {
+                    filters: Vec::new(),
                     color: None,
                     symbol: "y1".to_string(),
                     name: "hero".to_string(),
@@ -733,7 +735,7 @@ mod tests {
             import.doc.symbols[0].kind,
             crate::document::SymbolKind::MovieClip
         );
-        let Shape::Group { color: _, children } = &import.doc.scenes[0].layers[0].keys[0].shapes[0] else {
+        let Shape::Group { filters: _, color: _, children } = &import.doc.scenes[0].layers[0].keys[0].shapes[0] else {
             panic!("expected the placement group");
         };
         match &children[0] {
@@ -760,7 +762,7 @@ mod tests {
         shapes.iter().any(|shape| match shape {
             Shape::Path { fill, closed, .. } => *closed && fill == "#ff0000",
             Shape::Rect { fill, .. } => fill == "#ff0000",
-            Shape::Group { color: _, children } => filled(children),
+            Shape::Group { filters: _, color: _, children } => filled(children),
             _ => false,
         })
     }

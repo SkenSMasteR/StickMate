@@ -25,6 +25,7 @@ import {
   unionBounds
 } from "@/lib/document";
 import type {
+  Affine,
   Blend,
   Bounds,
   Effect,
@@ -37,6 +38,8 @@ import type {
   Shape,
   Transform
 } from "@/lib/document";
+import { symbolFilterPadding } from "@/lib/symbol-filters";
+import SymbolFilterDefs from "./SymbolFilterDefs";
 import { usePrefs } from "@/lib/prefs";
 import { collectTargets, mapBounds, snapDelta, snapPoint } from "@/lib/snapping";
 import type { SnapLines, SnapTargets } from "@/lib/snapping";
@@ -327,14 +330,18 @@ function GradientDefs({
   );
 }
 
-function effectBounds(shape: Shape): Bounds {
+const IDENTITY_FILTER_FRAME: Affine = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+
+function effectBounds(shape: Shape, includeFilters = true): Bounds {
   if (shape.kind === "Group") {
-    const boxes = shape.children.map(effectBounds);
+    const boxes = shape.children.map((child) => effectBounds(child));
     if (!boxes.length) return shapeBounds(shape);
     const x = Math.min(...boxes.map((box) => box.x));
     const y = Math.min(...boxes.map((box) => box.y));
-    return { x, y, w: Math.max(...boxes.map((box) => box.x + box.w)) - x,
-      h: Math.max(...boxes.map((box) => box.y + box.h)) - y };
+    const padding = symbolFilterPadding(includeFilters ? shape.filters ?? [] : []);
+    return { x: x - padding.x, y: y - padding.y,
+      w: Math.max(...boxes.map((box) => box.x + box.w)) - x + padding.x * 2,
+      h: Math.max(...boxes.map((box) => box.y + box.h)) - y + padding.y * 2 };
   }
   const bounds = shapeBounds(shape);
   const padding = shape.kind === "Rect" || shape.kind === "Ellipse" || shape.kind === "Polygon" ? shape.width / 2 : 0;
@@ -357,23 +364,53 @@ function ShapeNode({
   onDown: (event: ReactPointerEvent) => void;
 }) {
   const colorId = useId();
+  const groupContainer = useRef<SVGGElement>(null);
   const colorContent = useRef<SVGGElement>(null);
   const [colorBounds, setColorBounds] = useState<Bounds | null>(null);
+  const [filterFrame, setFilterFrame] = useState<Affine>(IDENTITY_FILTER_FRAME);
+  const [filterScale, setFilterScale] = useState(1);
   useLayoutEffect(() => {
     const content = colorContent.current;
-    if (shape.kind !== "Group" || !shape.color || !content || typeof content.getBBox !== "function") return;
+    if (shape.kind !== "Group" || (!shape.color && !shape.filters?.some((filter) => filter.enabled !== false)) ||
+      !content || typeof content.getBBox !== "function") return;
     let bounds: DOMRect;
     try {
+      const root = content.ownerSVGElement?.getScreenCTM();
+      const parent = groupContainer.current?.getScreenCTM();
+      if (root && parent) {
+        const scale = Math.hypot(root.a, root.b) * (window.devicePixelRatio || 1);
+        if (Number.isFinite(scale) && scale > 0) {
+          setFilterScale((previous) => Math.abs(previous - scale) < 1e-6 ? previous : scale);
+        }
+        const matrix = root.inverse().multiply(parent);
+        const next = { a: matrix.a, b: matrix.b, c: matrix.c, d: matrix.d, e: matrix.e, f: matrix.f };
+        if (Object.values(next).every(Number.isFinite) && Math.abs(next.a * next.d - next.b * next.c) > 1e-12) {
+          setFilterFrame((previous) => (Object.keys(next) as Array<keyof Affine>).every(
+            (key) => Math.abs(previous[key] - next[key]) < 1e-9) ? previous : next);
+        }
+      }
       bounds = content.getBBox();
     } catch {
       return;
     }
-    const padding = Array.from(content.querySelectorAll("[stroke-width]")).reduce(
+    const padding = Array.from(content.querySelectorAll("[stroke-width]")).filter((item) => item.getAttribute("stroke") !== "none").reduce(
       (largest, item) => Math.max(largest, Number(item.getAttribute("stroke-width")) / 2), 0);
-    const next = { x: bounds.x - padding, y: bounds.y - padding, w: bounds.width + padding * 2, h: bounds.height + padding * 2 };
-    setColorBounds((previous) => previous && previous.x === next.x && previous.y === next.y &&
-      previous.w === next.w && previous.h === next.h ? previous : next);
-  }, [shape]);
+    let left = bounds.x - padding;
+    let top = bounds.y - padding;
+    let right = bounds.x + bounds.width + padding;
+    let bottom = bounds.y + bounds.height + padding;
+    for (const filter of Array.from(content.querySelectorAll("filter[data-symbol-filter]"))) {
+      const x = Number(filter.getAttribute("x"));
+      const y = Number(filter.getAttribute("y"));
+      left = Math.min(left, x);
+      top = Math.min(top, y);
+      right = Math.max(right, x + Number(filter.getAttribute("width")));
+      bottom = Math.max(bottom, y + Number(filter.getAttribute("height")));
+    }
+    const next = { x: left, y: top, w: right - left, h: bottom - top };
+    setColorBounds((previous) => previous && (Object.keys(next) as Array<keyof Bounds>).every(
+      (key) => Math.abs(previous[key] - next[key]) < 1e-6) ? previous : next);
+  });
   const box = shapeBounds(shape);
   const gradient = shapeGradient(shape);
   const gradientId = `stickmate-${uid}`;
@@ -538,11 +575,16 @@ function ShapeNode({
 
   if (shape.kind === "Group") {
     const color = shape.color;
-    const filterBox = color ? colorBounds ?? effectBounds(shape) : box;
-    const values = color ? color.mult.flatMap((mult, i) => [
-      ...[0, 1, 2, 3].map((channel) => channel === i ? mult : 0),
-      color.offset[i] / 255
-    ]).join(" ") : "";
+    const filters = shape.filters ?? [];
+    const styled = color || filters.some((filter) => filter.enabled !== false);
+    const filterBox = styled ? colorBounds ?? effectBounds(shape, false) : box;
+    const determinant = filterFrame.a * filterFrame.d - filterFrame.b * filterFrame.c;
+    const inverse: Affine = {
+      a: filterFrame.d / determinant, b: -filterFrame.b / determinant,
+      c: -filterFrame.c / determinant, d: filterFrame.a / determinant,
+      e: (filterFrame.c * filterFrame.f - filterFrame.d * filterFrame.e) / determinant,
+      f: (filterFrame.b * filterFrame.e - filterFrame.a * filterFrame.f) / determinant
+    };
     const children = shape.children.map((child, index) => (
       <ShapeNode key={index} shape={child} uid={`${uid}-${index}`}
         interactive={false} cursor={cursor} selected={false} onDown={() => undefined} />
@@ -550,6 +592,7 @@ function ShapeNode({
     return (
       <g
         data-group
+        ref={groupContainer}
         onPointerDown={down}
         style={{ cursor: interactive ? cursor : undefined }}
       >
@@ -564,11 +607,11 @@ function ShapeNode({
             strokeWidth={12}
           />
         )}
-        {color && <defs><filter id={colorId} filterUnits="userSpaceOnUse"
-          x={filterBox.x} y={filterBox.y} width={filterBox.w} height={filterBox.h} colorInterpolationFilters="sRGB">
-          <feColorMatrix type="matrix" values={values} />
-        </filter></defs>}
-        {color ? <g ref={colorContent} data-color-content filter={`url(#${colorId})`}>{children}</g> : children}
+        {styled && <SymbolFilterDefs id={colorId} color={color} filters={filters} bounds={filterBox} stageScale={filterScale} />}
+        {styled ? <g ref={colorContent} data-color-content filter={`url(#${colorId})`}
+          transform={`matrix(${[inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f].join(" ")})`}>
+          <g data-color-content transform={`matrix(${[filterFrame.a, filterFrame.b, filterFrame.c, filterFrame.d, filterFrame.e, filterFrame.f].join(" ")})`}>{children}</g>
+        </g> : children}
         {outline}
       </g>
     );

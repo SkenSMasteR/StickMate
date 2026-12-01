@@ -49,6 +49,7 @@ import type {
   Scene,
   Shape,
   SymbolDef,
+  SymbolFilter,
   Transform
 } from "@/lib/document";
 
@@ -507,6 +508,16 @@ function densify(path: Point[], spacing: number): Point[] {
 }
 
 function validateShape(shape: Shape): void {
+  if (shape.kind === "Group" || shape.kind === "Instance") {
+    for (const filter of shape.filters ?? []) {
+      if (!["blur", "glow", "drop-shadow"].includes(filter.kind) ||
+        [filter.blurX, filter.blurY, filter.alpha, filter.strength, filter.angle, filter.distance].some((value) => !Number.isFinite(value)) ||
+        filter.blurX < 0 || filter.blurY < 0 || filter.strength < 0 || filter.alpha < 0 || filter.alpha > 1 ||
+        !Number.isInteger(filter.quality) || filter.quality < 1 || filter.quality > 15 || filter.color.length > 1024) {
+        throw new Error("symbol filter parameters are invalid");
+      }
+    }
+  }
   if ((shape.kind === "Group" || shape.kind === "Instance") && shape.color &&
       [...shape.color.mult, ...shape.color.offset].some((value) => !Number.isFinite(value))) {
     throw new Error("color transform must be finite");
@@ -704,6 +715,7 @@ export function transformShape(
     return {
       kind: "Group",
       color: shape.color,
+      filters: shape.filters,
       children: shape.children.map((child) => transformShape(child, matrix, sx, sy, rotation))
     };
   }
@@ -1363,6 +1375,27 @@ function mixColorTransform(a: ColorTransform | null | undefined, b: ColorTransfo
   };
 }
 
+function mixSymbolFilters(a: SymbolFilter[] = [], b: SymbolFilter[] = [], t: number): SymbolFilter[] | undefined {
+  const matched = b.map(() => false);
+  const neutral = (filter: SymbolFilter): SymbolFilter => ({ ...filter, blurX: 0, blurY: 0, strength: 0, distance: 0 });
+  const blend = (left: SymbolFilter, right: SymbolFilter): SymbolFilter => ({
+    ...left,
+    blurX: mix(left.blurX, right.blurX, t), blurY: mix(left.blurY, right.blurY, t),
+    quality: Math.max(1, Math.min(15, Math.round(mix(left.quality, right.quality, t)))),
+    color: mixColor(left.color, right.color, t), alpha: mix(left.alpha, right.alpha, t),
+    strength: mix(left.strength, right.strength, t), angle: mix(left.angle, right.angle, t),
+    distance: mix(left.distance, right.distance, t)
+  });
+  const out = a.map((filter) => {
+    const index = b.findIndex((other, i) => !matched[i] && other.kind === filter.kind);
+    if (index < 0) return blend(filter, neutral(filter));
+    matched[index] = true;
+    return blend(filter, b[index]);
+  });
+  b.forEach((filter, i) => { if (!matched[i]) out.push(blend(neutral(filter), filter)); });
+  return out.length ? out : undefined;
+}
+
 function mixShape(a: Shape, b: Shape, t: number): Shape {
   if (t <= 0) {
     return structuredClone(a);
@@ -1372,12 +1405,13 @@ function mixShape(a: Shape, b: Shape, t: number): Shape {
   }
   if (a.kind === "Instance" && b.kind === "Instance" && a.symbol === b.symbol) {
     const identity = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
-    return { ...a, matrix: mixPlacement(a.matrix ?? identity, b.matrix ?? identity, t), color: mixColorTransform(a.color, b.color, t) };
+    return { ...a, matrix: mixPlacement(a.matrix ?? identity, b.matrix ?? identity, t), color: mixColorTransform(a.color, b.color, t), filters: mixSymbolFilters(a.filters, b.filters, t) };
   }
   if (a.kind === "Group" && b.kind === "Group" && mixable(a, b)) {
     return {
       kind: "Group",
       color: mixColorTransform(a.color, b.color, t),
+      filters: mixSymbolFilters(a.filters, b.filters, t),
       children: a.children.map((child, index) => mixShape(child, b.children[index], t))
     };
   }
@@ -1565,6 +1599,7 @@ function curvedEllipse(shape: Shape, rotation: number): Shape {
     return {
       kind: "Group",
       color: shape.color,
+      filters: shape.filters,
       children: shape.children.map((child) => curvedEllipse(child, rotation))
     };
   }
@@ -1697,6 +1732,7 @@ function expandShape(
     {
       kind: "Group",
       color: shape.color,
+      filters: shape.filters,
       children: symbolShapes(index, local, symbols, book).map(
         (item) => bakeShape(item, matrix) ?? item
       )

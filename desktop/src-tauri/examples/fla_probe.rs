@@ -66,6 +66,9 @@ impl Metrics {
     }
 
     fn shape(&mut self, shape: &Shape) {
+        if let Shape::Group { filters, .. } | Shape::Instance { filters, .. } = shape {
+            self.effects += filters.len();
+        }
         match shape {
             Shape::Path { nodes, .. } => self.edge_nodes += nodes.len(),
             Shape::Group { children, .. } => {

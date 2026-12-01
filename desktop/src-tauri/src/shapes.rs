@@ -33,6 +33,9 @@ fn check_transform(t: &Transform) -> Result<(), String> {
 }
 
 fn check_shape(shape: &Shape) -> Result<(), String> {
+    if let Shape::Group { filters, .. } | Shape::Instance { filters, .. } = shape {
+        for filter in filters { filter.validate()?; }
+    }
     if let Shape::Group { color: Some(color), .. } | Shape::Instance { color: Some(color), .. } = shape {
         color.validate()?;
     }
@@ -544,7 +547,7 @@ mod tests {
             | Shape::Text { x, y, .. } => Point { x: *x, y: *y },
             Shape::Stroke { points, .. } => points[0].clone(),
             Shape::Path { nodes, .. } => nodes[0].point.clone(),
-            Shape::Group { color: _, children } => anchor(&children[0]),
+            Shape::Group { filters: _, color: _, children } => anchor(&children[0]),
             Shape::Figure { figure } => Point {
                 x: figure.x,
                 y: figure.y,
@@ -671,6 +674,7 @@ mod tests {
         stage.draw(
             &stage.source.clone(),
             Shape::Instance {
+                filters: Vec::new(),
                 color: None,
                 symbol: "y1".to_string(),
                 name: "hero".to_string(),
@@ -688,6 +692,7 @@ mod tests {
         assert_eq!(moved.len(), 1);
         match &moved[0] {
             Shape::Instance {
+                filters: _,
                 color: _,
                 symbol,
                 name,

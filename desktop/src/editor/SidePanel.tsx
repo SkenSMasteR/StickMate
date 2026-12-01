@@ -29,6 +29,7 @@ import {
   blends,
   clampEasing,
   effectKinds,
+  defaultSymbolFilter,
   easingPresets,
   heldKey,
   leafCount,
@@ -55,6 +56,7 @@ import type {
   GradientStop,
   Point,
   Shape,
+  SymbolFilter,
   TextAlign
 } from "@/lib/document";
 import { cn } from "@/lib/utils";
@@ -111,6 +113,78 @@ export function Section({ title, action, children }: { title: string; action?: R
       <div className="flex flex-col gap-2 px-2 pb-3">{children}</div>
     </section>
   );
+}
+
+function SymbolFilters({ filters, onChange }: { filters: SymbolFilter[]; onChange: (filters: SymbolFilter[]) => void }) {
+  const { t } = useI18n();
+  const rounded = (value: number) => Math.round(value * 1000) / 1000;
+  const update = (index: number, patch: Partial<SymbolFilter>) =>
+    onChange(filters.map((filter, i) => i === index ? { ...filter, ...patch } : filter));
+  const move = (index: number, delta: number) => {
+    const next = [...filters];
+    [next[index], next[index + delta]] = [next[index + delta], next[index]];
+    onChange(next);
+  };
+  return <details className="col-span-2">
+    <summary className="cursor-pointer text-xs">{t("editor.symbolFilters")}</summary>
+    <div className="mt-2 space-y-3">
+      {filters.map((filter, index) => <fieldset key={index} className="space-y-2 rounded border p-2">
+        <legend className="sr-only">{t("editor.symbolFilter")} {index + 1}</legend>
+        <div className="flex items-center gap-1">
+          <select aria-label={t("editor.filterType")} value={filter.kind} className="min-w-0 flex-1 rounded border bg-background p-1 text-xs"
+            onChange={(event) => update(index, { kind: event.target.value as SymbolFilter["kind"],
+              hideObject: event.target.value === "drop-shadow" && filter.hideObject })}>
+            <option value="blur">{t("editor.filterBlur")}</option>
+            <option value="glow">{t("editor.filterGlow")}</option>
+            <option value="drop-shadow">{t("editor.filterShadow")}</option>
+          </select>
+          <button type="button" aria-label={t("editor.moveFilterUp")} disabled={index === 0} onClick={() => move(index, -1)}><ArrowUp size={14} /></button>
+          <button type="button" aria-label={t("editor.moveFilterDown")} disabled={index === filters.length - 1} onClick={() => move(index, 1)}><ArrowDown size={14} /></button>
+          <button type="button" aria-label={t("editor.removeFilter")} onClick={() => onChange(filters.filter((_, i) => i !== index))}><Trash2 size={14} /></button>
+        </div>
+        <label className="flex items-center gap-2 text-xs">
+          <input type="checkbox" checked={filter.enabled} onChange={(event) => update(index, { enabled: event.target.checked })} />
+          {t("editor.filterEnabled")}
+        </label>
+        <div className="grid grid-cols-2 gap-2">
+          <NumberField label={t("editor.filterBlurX")} value={rounded(filter.blurX)} min={0} max={255}
+            onCommit={(blurX) => update(index, { blurX })} />
+          <NumberField label={t("editor.filterBlurY")} value={rounded(filter.blurY)} min={0} max={255}
+            onCommit={(blurY) => update(index, { blurY })} />
+          <NumberField label={t("editor.filterQuality")} value={filter.quality} min={1} max={15} step={1}
+            onCommit={(quality) => update(index, { quality: Math.round(quality) })} />
+          {filter.kind !== "blur" && <>
+            <ColorField label={t("editor.filterColor")} value={filter.color} onChange={(color) => update(index, { color })} />
+            <NumberField label={t("editor.filterAlpha")} value={rounded(filter.alpha * 100)} min={0} max={100}
+              onCommit={(alpha) => update(index, { alpha: alpha / 100 })} />
+            <NumberField label={t("editor.filterStrength")} value={rounded(filter.strength)} min={0} max={255} step={0.1}
+              onCommit={(strength) => update(index, { strength })} />
+          </>}
+          {filter.kind === "drop-shadow" && <>
+            <NumberField label={t("editor.filterAngle")} value={rounded(filter.angle)} min={-360} max={360}
+              onCommit={(angle) => update(index, { angle })} />
+            <NumberField label={t("editor.filterDistance")} value={rounded(filter.distance)} min={-32768} max={32767}
+              onCommit={(distance) => update(index, { distance })} />
+          </>}
+        </div>
+        {filter.kind !== "blur" && <div className="flex flex-wrap gap-2 text-xs">
+          <label className="flex items-center gap-1"><input type="checkbox" checked={filter.inner}
+            onChange={(event) => update(index, { inner: event.target.checked })} />{t("editor.filterInner")}</label>
+          <label className="flex items-center gap-1"><input type="checkbox" checked={filter.knockout}
+            onChange={(event) => update(index, { knockout: event.target.checked })} />{t("editor.filterKnockout")}</label>
+          {filter.kind === "drop-shadow" && <label className="flex items-center gap-1"><input type="checkbox" checked={filter.hideObject}
+            onChange={(event) => update(index, { hideObject: event.target.checked })} />{t("editor.filterHideObject")}</label>}
+        </div>}
+      </fieldset>)}
+      <select aria-label={t("editor.addSymbolFilter")} value="" className="w-full rounded border bg-background p-1 text-xs"
+        onChange={(event) => onChange([...filters, defaultSymbolFilter(event.target.value as SymbolFilter["kind"])])}>
+        <option value="" disabled>{t("editor.addSymbolFilter")}</option>
+        <option value="blur">{t("editor.filterBlur")}</option>
+        <option value="glow">{t("editor.filterGlow")}</option>
+        <option value="drop-shadow">{t("editor.filterShadow")}</option>
+      </select>
+    </div>
+  </details>;
 }
 
 function ColorField({
@@ -944,6 +1018,7 @@ function ShapeFields({
           <button type="button" className="mt-2 text-xs underline"
             onClick={() => onReplace(index, { ...shape, color: null })}>{t("editor.resetColor")}</button>
         </details>
+        <SymbolFilters filters={shape.filters ?? []} onChange={(filters) => onReplace(index, { ...shape, filters })} />
       </>
     );
   }
