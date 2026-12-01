@@ -1492,9 +1492,21 @@ function recorder(index: number): CanvasRenderingContext2D {
   return target as unknown as CanvasRenderingContext2D;
 }
 
-type Fixture = "shapes" | "folders" | "figure" | "placements";
+type Fixture = "shapes" | "folders" | "figure" | "placements" | "placementTween";
 
 function scenesFor(fixture: Fixture): Scene[] {
+  if (fixture === "placementTween") {
+    const scenes = placementFixture();
+    const layer = scenes[0].layers[0];
+    const start: Shape = { kind: "Group", children: [placed("y-walk", { looping: "singleFrame" })] };
+    const end: Shape = { kind: "Group", children: [placed("y-walk", {
+      looping: "singleFrame",
+      matrix: { a: 0, b: 2, c: -2, d: 0, e: 20, f: 10 }
+    })] };
+    layer.length = 11;
+    layer.keys = [{ ...key(0, [start]), tween: true }, key(10, [end])];
+    return scenes;
+  }
   if (fixture === "folders") {
     return folderFixture();
   }
@@ -1508,7 +1520,7 @@ function scenesFor(fixture: Fixture): Scene[] {
 }
 
 function libraryFor(fixture: Fixture): SymbolDef[] {
-  return fixture === "placements" ? symbolFixture() : [];
+  return fixture === "placements" || fixture === "placementTween" ? symbolFixture() : [];
 }
 
 function payload(scale = 1, fixture: Fixture = "shapes") {
@@ -1587,6 +1599,16 @@ beforeEach(() => {
 });
 
 describe("editor and export renderer conformance", () => {
+  test("nested facial placements tween identically in the editor and player", async () => {
+    const { id, svg } = await mountEditor("placementTween");
+    const frames = await docEvaluate(id, "s0", 0, 10);
+    expect(fromSvg(svg)).toEqual(fromEvaluation(frames[0].layers));
+    for (const frame of frames) {
+      expect(traceAt(frame.frame, 1, "placementTween")).toEqual(fromEvaluation(frame.layers));
+    }
+    expect(fromEvaluation(frames[5].layers)[0].shapes).not.toEqual(fromEvaluation(frames[0].layers)[0].shapes);
+  });
+
   test("the svg canvas and the export player paint identical geometry", async () => {
     const { svg } = await mountEditor();
     expect(fromSvg(svg)).toEqual(traceAt(0));

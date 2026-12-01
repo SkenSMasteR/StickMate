@@ -2383,6 +2383,42 @@ fn mix_affine(a: &Affine, b: &Affine, t: f64) -> Affine {
     }
 }
 
+fn placement_parts(matrix: &Affine) -> (f64, f64, f64, f64) {
+    let scale = matrix.a.hypot(matrix.b);
+    if scale < 1e-12 {
+        return (0.0, 0.0, matrix.c, matrix.d);
+    }
+    (
+        matrix.b.atan2(matrix.a),
+        scale,
+        (matrix.a * matrix.c + matrix.b * matrix.d) / scale,
+        (matrix.a * matrix.d - matrix.b * matrix.c) / scale,
+    )
+}
+
+fn mix_placement(a: &Affine, b: &Affine, t: f64) -> Affine {
+    let (angle, sx, skew, sy) = placement_parts(a);
+    let (other_angle, other_sx, other_skew, other_sy) = placement_parts(b);
+    if sx == 0.0 || other_sx == 0.0 {
+        return mix_affine(a, b, t);
+    }
+    let turn = (other_angle - angle + std::f64::consts::PI)
+        .rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+    let rotation = angle + turn * t;
+    let scale_x = mix(sx, other_sx, t);
+    let scale_y = mix(sy, other_sy, t);
+    let shear = mix(skew, other_skew, t);
+    let (sin, cos) = rotation.sin_cos();
+    Affine {
+        a: cos * scale_x,
+        b: sin * scale_x,
+        c: cos * shear - sin * scale_y,
+        d: sin * shear + cos * scale_y,
+        e: mix(a.e, b.e, t),
+        f: mix(a.f, b.f, t),
+    }
+}
+
 fn mixable(a: &Shape, b: &Shape) -> bool {
     let fills_alike = gradients_mixable(shape_gradient(a), shape_gradient(b));
     match (a, b) {
@@ -2424,6 +2460,7 @@ fn mixable(a: &Shape, b: &Shape) -> bool {
                     })
         }
         (Shape::Bitmap { .. }, Shape::Bitmap { .. }) => true,
+        (Shape::Instance { symbol, .. }, Shape::Instance { symbol: other, .. }) => symbol == other,
         _ => false,
     }
 }
@@ -2436,6 +2473,17 @@ fn mix_shape(a: &Shape, b: &Shape, t: f64) -> Shape {
         return b.clone();
     }
     match (a, b) {
+        (
+            Shape::Instance { symbol, name, matrix, visible, first_frame, looping },
+            Shape::Instance { symbol: other, matrix: other_matrix, .. },
+        ) if symbol == other => Shape::Instance {
+            symbol: symbol.clone(),
+            name: name.clone(),
+            matrix: Some(mix_placement(&instance_matrix(matrix), &instance_matrix(other_matrix), t)),
+            visible: *visible,
+            first_frame: *first_frame,
+            looping: *looping,
+        },
         (Shape::Group { children }, Shape::Group { children: other }) if mixable(a, b) => {
             Shape::Group {
                 children: children
@@ -11940,6 +11988,31 @@ mod tests {
             ink_of(&drawn(&doc.evaluate(&scene, 0).expect("evaluate").layers)),
             vec!["#ff000080".to_string()]
         );
+    }
+
+    #[test]
+    fn tweened_placements_rotate_without_shrinking_and_move_inside_groups() {
+        let first = placed("y1", LoopMode::SingleFrame, 0, true);
+        let mut last = first.clone();
+        if let Shape::Instance { matrix, .. } = &mut last {
+            *matrix = Some(Affine { a: 0.0, b: 2.0, c: -2.0, d: 0.0, e: 20.0, f: 10.0 });
+        }
+        let middle = mix_shape(
+            &Shape::Group { children: vec![first.clone()] },
+            &Shape::Group { children: vec![last.clone()] },
+            0.5,
+        );
+        let Shape::Group { children } = middle else { panic!("group") };
+        let Shape::Instance { matrix: Some(matrix), .. } = children[0] else { panic!("instance") };
+        assert_eq!((matrix.e, matrix.f), (10.0, 5.0));
+        assert!((matrix.a.hypot(matrix.b) - 1.5).abs() < 1e-9);
+        assert!((matrix.b.atan2(matrix.a) - std::f64::consts::FRAC_PI_4).abs() < 1e-9);
+        assert!((matrix.a * matrix.d - matrix.b * matrix.c - 2.25).abs() < 1e-9);
+        let other = placed("y2", LoopMode::SingleFrame, 0, true);
+        assert_eq!(mix_shape(&first, &other, 0.5), first);
+        assert_eq!(mix_shape(&first, &last, 1.0), last);
+        let reflected = Affine { a: 2.0, b: 0.0, c: 1.0, d: -3.0, e: 0.0, f: 0.0 };
+        assert_eq!(mix_placement(&reflected, &reflected, 0.5), reflected);
     }
 
     #[test]

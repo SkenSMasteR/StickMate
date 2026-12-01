@@ -238,6 +238,35 @@
     return shape.gradient || null;
   }
 
+  function placementParts(matrix) {
+    const scale = Math.hypot(matrix.a, matrix.b);
+    return scale < 1e-12 ? [0, 0, matrix.c, matrix.d] : [
+      Math.atan2(matrix.b, matrix.a),
+      scale,
+      (matrix.a * matrix.c + matrix.b * matrix.d) / scale,
+      (matrix.a * matrix.d - matrix.b * matrix.c) / scale
+    ];
+  }
+
+  function mixPlacement(a, b, t) {
+    const [angle, sx, skew, sy] = placementParts(a);
+    const [otherAngle, otherSx, otherSkew, otherSy] = placementParts(b);
+    if (sx === 0 || otherSx === 0) return mixAffine(a, b, t);
+    const tau = Math.PI * 2;
+    const delta = otherAngle - angle + Math.PI;
+    const rotation = angle + (((delta % tau + tau) % tau) - Math.PI) * t;
+    const scaleX = mix(sx, otherSx, t);
+    const scaleY = mix(sy, otherSy, t);
+    const shear = mix(skew, otherSkew, t);
+    const sin = Math.sin(rotation);
+    const cos = Math.cos(rotation);
+    return {
+      a: cos * scaleX, b: sin * scaleX,
+      c: cos * shear - sin * scaleY, d: sin * shear + cos * scaleY,
+      e: mix(a.e, b.e, t), f: mix(a.f, b.f, t)
+    };
+  }
+
   function mixStops(a, b, t) {
     return a.map((stop, index) => ({
       offset: mix(stop.offset, b[index].offset, t),
@@ -335,6 +364,9 @@
     if (a.kind === "Text" || a.kind === "Bitmap") {
       return true;
     }
+    if (a.kind === "Instance") {
+      return a.symbol === b.symbol;
+    }
     if (a.kind === "Polygon") {
       return a.sides === b.sides && gradientsMixable(gradientOf(a), gradientOf(b));
     }
@@ -381,6 +413,10 @@
     }
     if (a.kind !== b.kind) {
       return a;
+    }
+    if (a.kind === "Instance" && a.symbol === b.symbol) {
+      const identity = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+      return { ...a, matrix: mixPlacement(a.matrix || identity, b.matrix || identity, t) };
     }
     if (a.kind === "Group") {
       if (!mixable(a, b)) {
