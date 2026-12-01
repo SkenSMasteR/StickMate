@@ -81,6 +81,7 @@ pub struct XflInstance {
 
 #[derive(Default)]
 pub struct Library {
+    sound_names: HashMap<String, String>,
     seen: HashMap<String, usize>,
     items: Vec<XflBitmap>,
     files: Vec<Vec<u8>>,
@@ -214,6 +215,7 @@ pub enum Element {
 }
 
 pub struct XflFrame {
+    pub sound: Option<crate::sound::SoundCue>,
     pub index: u32,
     pub duration: u32,
     pub tween: bool,
@@ -238,6 +240,7 @@ pub struct XflScene {
 }
 
 pub struct XflDocument {
+    pub sounds: Vec<crate::sound::SoundAsset>,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -919,6 +922,7 @@ pub fn export_frames(layer: &Layer, library: &mut Library) -> Vec<XflFrame> {
     for (position, key) in layer.keys.iter().enumerate() {
         if position == 0 && key.frame > 0 {
             frames.push(XflFrame {
+                sound: None,
                 index: 0,
                 duration: key.frame,
                 tween: false,
@@ -933,6 +937,10 @@ pub fn export_frames(layer: &Layer, library: &mut Library) -> Vec<XflFrame> {
             .map(|next| next.frame)
             .unwrap_or_else(|| layer.length.max(key.frame + 1));
         frames.push(XflFrame {
+            sound: key.sound.clone().and_then(|mut cue| {
+                cue.sound = library.sound_names.get(&cue.sound)?.clone();
+                Some(cue)
+            }),
             index: key.frame,
             duration: end.saturating_sub(key.frame).max(1),
             tween: key.tween && position + 1 < layer.keys.len(),
@@ -946,6 +954,7 @@ pub fn export_frames(layer: &Layer, library: &mut Library) -> Vec<XflFrame> {
 
 pub fn export_package(doc: &Document) -> (String, Vec<(String, Vec<u8>)>) {
     let mut library = Library::default();
+    library.sound_names = doc.sounds.iter().map(|sound| (sound.id.clone(), sound.name.clone())).collect();
     library.plan(&doc.symbols);
     let mut symbols = Vec::new();
     for symbol in &doc.symbols {
@@ -958,6 +967,7 @@ pub fn export_package(doc: &Document) -> (String, Vec<(String, Vec<u8>)>) {
         .map(|scene| export_scene(scene, &mut library))
         .collect();
     let model = XflDocument {
+        sounds: doc.sounds.clone(),
         width: doc.width,
         height: doc.height,
         fps: doc.fps,
@@ -968,6 +978,15 @@ pub fn export_package(doc: &Document) -> (String, Vec<(String, Vec<u8>)>) {
     };
     let mut members = symbols;
     members.extend(library.members());
+    for (index, sound) in doc.sounds.iter().enumerate() {
+        if let Some(bytes) = crate::sound::payload(&sound.source) {
+            if let Some((_, _, _, pcm)) = crate::sound::wave_data(&bytes) {
+                members.push((format!("bin/Sound {}.dat", index + 1), pcm.to_vec()));
+            } else {
+                members.push((format!("{LIBRARY_FOLDER}Sound {}.{}", index + 1, sound_extension(sound)), bytes));
+            }
+        }
+    }
     (render(&model), members)
 }
 
@@ -1013,7 +1032,7 @@ pub fn render(model: &XflDocument) -> String {
         model.fps as f64,
         model.scenes.len() + 1
     ));
-    out.push_str(&media_xml(&model.media));
+    out.push_str(&media_xml(&model.media, &model.sounds));
     if model.symbols.is_empty() {
         out.push_str("     <symbols/>\n");
     } else {
@@ -1042,11 +1061,28 @@ pub fn render(model: &XflDocument) -> String {
     out
 }
 
-fn media_xml(items: &[XflBitmap]) -> String {
-    if items.is_empty() {
+fn sound_extension(sound: &crate::sound::SoundAsset) -> &'static str {
+    if sound.source.starts_with("data:audio/mpeg;") { "mp3" }
+    else if sound.source.starts_with("data:audio/flac;") { "flac" }
+    else if sound.source.starts_with("data:audio/ogg;") { "ogg" } else { "wav" }
+}
+
+fn media_xml(items: &[XflBitmap], sounds: &[crate::sound::SoundAsset]) -> String {
+    if items.is_empty() && sounds.is_empty() {
         return String::new();
     }
     let mut out = String::from("     <media>\n");
+    for (index, sound) in sounds.iter().enumerate() {
+        let bytes = crate::sound::payload(&sound.source).unwrap_or_default();
+        let wave = crate::sound::wave_data(&bytes);
+        let bits = wave.as_ref().map(|(_, _, bits, _)| *bits).unwrap_or(16);
+        let length = wave.as_ref().map(|(_, _, _, pcm)| pcm.len()).unwrap_or(bytes.len());
+        let channels = if sound.channels == 2 { "Stereo" } else { "Mono" };
+        let data_href = if wave.is_some() { format!(" soundDataHRef=\"Sound {}.dat\"", index + 1) } else { String::new() };
+        let rate = match sound.sample_rate { 5512 => "5".to_string(), 11025 => "11".to_string(), 22050 => "22".to_string(), 44100 => "44".to_string(), rate => (f64::from(rate) / 1000.0).to_string() };
+        out.push_str(&format!("          <DOMSoundItem name=\"{}\" itemID=\"{}\" href=\"Sound {}.{}\"{data_href} format=\"{rate}kHz {bits}bit {channels}\" sampleCount=\"{}\" dataLength=\"{length}\"/>\n",
+            escape(&sound.name), item_id(&sound.id), index + 1, sound_extension(sound), sound.samples));
+    }
     for item in items {
         out.push_str(&format!(
             "          <DOMBitmapItem name=\"{}\" itemID=\"{}\" allowSmoothing=\"true\" originalCompressionType=\"lossless\" quality=\"50\" href=\"{}\" frameRight=\"{}\" frameBottom=\"{}\"/>\n",
@@ -1130,6 +1166,20 @@ fn write_elements(out: &mut String, container: &str, elements: &[Element], inden
 }
 
 fn frame_xml(frame: &XflFrame, indent: &str) -> String {
+    let (sound_flags, envelope) = frame.sound.as_ref().map(|cue| {
+        let sync = match cue.sync { crate::sound::SoundSync::Event => "event", crate::sound::SoundSync::Start => "start", crate::sound::SoundSync::Stop => "stop", crate::sound::SoundSync::Stream => "stream" };
+        let mut flags = format!(" soundName=\"{}\" soundSync=\"{sync}\" soundLoop=\"{}\" soundLoopMode=\"{}\" inPoint44=\"{}\" soundEffect=\"{}\"", escape(&cue.sound), cue.loops, if cue.looping { "loop" } else { "repeat" }, cue.in_point, escape(&cue.effect));
+        if let Some(out) = cue.out_point { flags.push_str(&format!(" outPoint44=\"{out}\"")); }
+        let mut envelope = String::new();
+        if !cue.envelope.is_empty() {
+            envelope.push_str(&format!("{indent}     <SoundEnvelope>\n"));
+            for point in &cue.envelope {
+                envelope.push_str(&format!("{indent}          <SoundEnvelopePoint mark44=\"{}\" level0=\"{}\" level1=\"{}\"/>\n", point.mark, point.left, point.right));
+            }
+            envelope.push_str(&format!("{indent}     </SoundEnvelope>\n"));
+        }
+        (flags, envelope)
+    }).unwrap_or_default();
     let mut elements = String::new();
     write_elements(&mut elements, "elements", &frame.elements, &format!("{indent}     "));
     let label = match &frame.label {
@@ -1164,7 +1214,7 @@ fn frame_xml(frame: &XflFrame, indent: &str) -> String {
         String::new()
     };
     format!(
-        "{indent}<DOMFrame index=\"{}\" duration=\"{}\" keyMode=\"{mode}\"{tween}>\n{easing}{elements}{label}{indent}</DOMFrame>\n",
+        "{indent}<DOMFrame index=\"{}\" duration=\"{}\" keyMode=\"{mode}\"{tween}{sound_flags}>\n{envelope}{easing}{elements}{label}{indent}</DOMFrame>\n",
         frame.index,
         frame.duration.max(1)
     )
@@ -1400,7 +1450,7 @@ mod tests {
     use crate::media::png;
 
     fn key(frame: u32, shapes: Vec<Shape>) -> Keyframe {
-        Keyframe {
+        Keyframe { sound: None,
             frame,
             shapes,
             transform: Transform::default(),
@@ -1453,7 +1503,7 @@ mod tests {
     }
 
     fn book(shapes: Vec<Shape>) -> Document {
-        Document {
+        Document { sounds: Vec::new(),
             id: "d1".to_string(),
             name: "Book".to_string(),
             width: 640,
@@ -1603,7 +1653,7 @@ mod tests {
     #[test]
     fn rect_edges_use_twentieths_of_a_pixel() {
         let held = layer(vec![key(0, vec![rect(0.0, 0.0, 2.0, 2.0)])], 1);
-        let xml = render(&XflDocument {
+        let xml = render(&XflDocument { sounds: Vec::new(),
             width: 640,
             height: 360,
             fps: 24,

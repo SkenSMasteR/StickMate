@@ -1,5 +1,7 @@
 {
   "app.name": "StickMate",
+  "editor.muteAudio": "Mute audio",
+  "editor.soundCue": "Sound cue",
   "editor.symbolFilters": "Symbol filters",
   "editor.symbolFilter": "Symbol filter",
   "editor.filterType": "Filter type",

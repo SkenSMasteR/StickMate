@@ -1868,6 +1868,8 @@ pub struct FrameRun {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Keyframe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<crate::sound::SoundCue>,
     pub frame: u32,
     pub shapes: Vec<Shape>,
     pub transform: Transform,
@@ -1879,7 +1881,7 @@ pub struct Keyframe {
 
 impl Keyframe {
     fn empty(frame: u32) -> Self {
-        Self {
+        Self { sound: None,
             frame,
             shapes: Vec::new(),
             transform: Transform::default(),
@@ -1963,7 +1965,7 @@ impl Layer {
             return index;
         }
         let key = match self.held_index(frame) {
-            Some(index) => Keyframe {
+            Some(index) => Keyframe { sound: None,
                 frame,
                 shapes: self.keys[index].shapes.clone(),
                 transform: self.keys[index].transform,
@@ -2301,6 +2303,8 @@ impl Scene {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sounds: Vec<crate::sound::SoundAsset>,
     pub id: String,
     pub name: String,
     pub width: u32,
@@ -3447,7 +3451,7 @@ impl DocStore {
         if fps == 0 || fps > 120 {
             return Err("frame rate must be between 1 and 120".to_string());
         }
-        let doc = Document {
+        let doc = Document { sounds: Vec::new(),
             id: new_id("d"),
             name: clean_name(&name).unwrap_or_else(|| "Untitled".to_string()),
             width,
@@ -11824,7 +11828,7 @@ mod tests {
     }
 
     fn held(frame: u32, shapes: Vec<Shape>) -> Keyframe {
-        Keyframe {
+        Keyframe { sound: None,
             frame,
             shapes,
             transform: Transform::default(),

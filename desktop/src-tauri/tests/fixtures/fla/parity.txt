@@ -41,6 +41,8 @@ IMPORT labels 0
 IMPORT masks 0
 IMPORT folders 0
 IMPORT effects 0
+IMPORT sound_assets 0
+IMPORT sound_cues 0
 IMPORT edge_nodes 22
 IMPORT shapes Stroke 0
 IMPORT shapes Rect 0
@@ -124,6 +126,8 @@ IMPORT labels 0
 IMPORT masks 0
 IMPORT folders 0
 IMPORT effects 0
+IMPORT sound_assets 0
+IMPORT sound_cues 0
 IMPORT edge_nodes 111
 IMPORT shapes Stroke 0
 IMPORT shapes Rect 0
@@ -207,6 +211,8 @@ IMPORT labels 0
 IMPORT masks 0
 IMPORT folders 0
 IMPORT effects 0
+IMPORT sound_assets 0
+IMPORT sound_cues 0
 IMPORT edge_nodes 43
 IMPORT shapes Stroke 0
 IMPORT shapes Rect 0

@@ -68,6 +68,7 @@ function fixtureTab(): TabState {
     loopEnd: null,
     tool: "pencil",
     playing: false,
+    muted: false,
     loop: true,
     onion: false,
     onionRange: 2,

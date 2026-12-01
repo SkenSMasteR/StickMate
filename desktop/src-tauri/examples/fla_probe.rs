@@ -24,6 +24,8 @@ struct Metrics {
     masks: usize,
     folders: usize,
     effects: usize,
+    sound_assets: usize,
+    sound_cues: usize,
     edge_nodes: usize,
     shapes: BTreeMap<String, usize>,
 }
@@ -33,6 +35,7 @@ impl Metrics {
         let mut out = Metrics::default();
         out.scenes = doc.scenes.len();
         out.symbols = doc.symbols.len();
+        out.sound_assets = doc.sounds.len();
         for scene in &doc.scenes {
             out.layers_of(&scene.layers);
         }
@@ -55,6 +58,7 @@ impl Metrics {
 
     fn keys_of(&mut self, keys: &[Keyframe]) {
         for key in keys {
+            self.sound_cues += usize::from(key.sound.is_some());
             self.keys += 1;
             self.tweens += usize::from(key.tween);
             self.eased += usize::from(key.easing != Easing::linear());
@@ -109,6 +113,8 @@ impl Metrics {
         out.push(format!("{prefix} masks {}", self.masks));
         out.push(format!("{prefix} folders {}", self.folders));
         out.push(format!("{prefix} effects {}", self.effects));
+        out.push(format!("{prefix} sound_assets {}", self.sound_assets));
+        out.push(format!("{prefix} sound_cues {}", self.sound_cues));
         out.push(format!("{prefix} edge_nodes {}", self.edge_nodes));
         for kind in SHAPE_KINDS {
             out.push(format!(
@@ -298,7 +304,7 @@ fn coverage_rows(census: &Census, metrics: &Metrics) -> Vec<(&'static str, usize
         ("folder_layers", census.total(&["DOMLayerFolder"]), metrics.folders, 2),
         ("depth_layers", census.total(&["depth_layers"]), 0, 1),
         ("camera_layers", census.total(&["camera_layers"]), 0, 1),
-        ("sounds", census.total(&["DOMSoundItem", "SoundEnvelope"]), 0, 1),
+        ("sounds", census.total(&["DOMSoundItem", "SoundEnvelope"]), metrics.sound_assets + metrics.sound_cues, 1),
         (
             "filters",
             census.total(&["GlowFilter", "BlurFilter", "DropShadowFilter"]),

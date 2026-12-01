@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
 use std::io::Read;
 
 use quick_xml::events::{BytesStart, Event};
@@ -55,12 +56,65 @@ struct BitmapSource {
 }
 
 struct Media<'a> {
+    sounds: HashMap<String, SoundSource>,
+    sound_data: RefCell<Vec<crate::sound::SoundAsset>>,
     items: HashMap<String, BitmapSource>,
     library: HashMap<String, String>,
     members: &'a [(String, Vec<u8>)],
 }
 
+struct SoundSource {
+    href: String,
+    data_href: String,
+    format: String,
+    samples: u64,
+    length: usize,
+}
+
 impl Media<'_> {
+    fn sound(&self, name: &str) -> bool {
+        if self.sound_data.borrow().iter().any(|item| item.id == name) { return true; }
+        let Some(item) = self.sounds.get(name) else { return false; };
+        let format = item.format.to_ascii_lowercase();
+        let rate_name = format.split("khz").next().unwrap_or_default().trim();
+        let rate = if rate_name == "44" { 44100 } else if rate_name == "22" { 22050 }
+            else if rate_name == "11" { 11025 } else if rate_name == "5" { 5512 }
+            else { rate_name.parse::<f64>().ok().filter(|value| value.is_finite())
+                .map(|value| (value * 1000.0).round().clamp(0.0, u32::MAX as f64) as u32).unwrap_or(0) };
+        let channels = if format.contains("stereo") { 2 } else { 1 };
+        let bits = if format.contains("16bit") { 16 } else { 8 };
+        let cached = crate::fla::member_bytes(self.members, &format!("bin/{}", item.data_href));
+        let mp3 = item.href.to_ascii_lowercase().ends_with(".mp3");
+        let expected = item.samples.saturating_mul(u64::from(channels * (bits / 8)));
+        let from_bin = cached.as_ref().is_some_and(|bytes| if mp3 {
+            item.length > 0 && item.length <= bytes.len() && (bytes.starts_with(b"ID3") || bytes.first() == Some(&255))
+        } else { expected > 0 && bytes.len() as u64 == expected });
+        let bytes = if from_bin { cached } else { self.file(&item.href).or(cached) };
+        let Some(mut bytes) = bytes else { return false; };
+        let kind;
+        if from_bin && !mp3 {
+            let Some(wave) = crate::sound::wave(&bytes, rate, channels, bits) else { return false; };
+            bytes = wave;
+            kind = "wav";
+        }
+        else if bytes.starts_with(b"RIFF") { kind = "wav"; }
+        else if bytes.starts_with(b"fLaC") { kind = "flac"; }
+        else if bytes.starts_with(b"OggS") { kind = "ogg"; }
+        else if mp3 {
+            if from_bin && item.length > 0 && item.length <= bytes.len() { bytes.truncate(item.length); }
+            kind = "mpeg";
+        } else { return false; }
+        let (sample_rate, channels, samples) = crate::sound::wave_data(&bytes)
+            .map(|(rate, channels, bits, pcm)| (rate, channels, pcm.len() as u64 / u64::from(channels * (bits / 8))))
+            .unwrap_or((rate, channels, item.samples));
+        if sample_rate == 0 || samples == 0 { return false; }
+        self.sound_data.borrow_mut().push(crate::sound::SoundAsset {
+            id: name.to_string(), name: name.to_string(), source: crate::sound::source(kind, &bytes),
+            sample_rate, channels, samples,
+        });
+        true
+    }
+
     fn read(&self, name: &str) -> Option<Vec<u8>> {
         let item = self.items.get(name)?;
         if let Some(bytes) = self.file(&item.href).filter(|bytes| crate::media::kind_of(bytes).is_some()) {
@@ -80,7 +134,18 @@ impl Media<'_> {
 
 fn media_of<'a>(root: &Element, members: &'a [(String, Vec<u8>)]) -> Media<'a> {
     let mut items = HashMap::new();
+    let mut sounds = HashMap::new();
     for holder in named(root, "media") {
+        for item in named(holder, "DOMSoundItem") {
+            let Some(name) = item.attr("name").filter(|name| !name.is_empty()) else { continue; };
+            sounds.insert(name.to_string(), SoundSource {
+                href: item.attr("href").unwrap_or(name).to_string(),
+                data_href: item.attr("soundDataHRef").unwrap_or_default().to_string(),
+                format: item.attr("format").unwrap_or("44kHz 16bit Stereo").to_string(),
+                samples: item.number("sampleCount", 0.0).max(0.0) as u64,
+                length: item.number("dataLength", 0.0).max(0.0) as usize,
+            });
+        }
         for item in named(holder, "DOMBitmapItem") {
             let Some(name) = item.attr("name").filter(|name| !name.is_empty()) else {
                 continue;
@@ -95,6 +160,8 @@ fn media_of<'a>(root: &Element, members: &'a [(String, Vec<u8>)]) -> Media<'a> {
         }
     }
     Media {
+        sounds,
+        sound_data: RefCell::new(Vec::new()),
         items,
         library: HashMap::new(),
         members,
@@ -658,6 +725,7 @@ fn document(
         });
     }
     Document {
+        sounds: std::mem::take(&mut *media.sound_data.borrow_mut()),
         id: new_id("d"),
         name: name.to_string(),
         width: stage(root, "width", notes),
@@ -714,7 +782,7 @@ fn scene(timeline: &Element, index: usize, media: &Media, notes: &mut Notes) -> 
 }
 
 fn blank_key(frame: u32) -> Keyframe {
-    Keyframe {
+    Keyframe { sound: None,
         frame,
         shapes: Vec::new(),
         transform: Transform::default(),
@@ -930,9 +998,7 @@ fn frames(holder: &Element, media: &Media, notes: &mut Notes) -> (Vec<Keyframe>,
         let index = index.min(u32::MAX as f64) as u32;
         cursor = index.saturating_add(duration.min(u32::MAX as f64) as u32);
         length = length.max(cursor);
-        if frame.attr("soundName").is_some() || child(frame, "SoundEnvelope").is_some() {
-            notes.sounds += 1;
-        }
+        let sound = frame_sound(frame, media, notes);
         if child(frame, "filters").is_some() {
             notes.filters += 1;
         }
@@ -945,7 +1011,7 @@ fn frames(holder: &Element, media: &Media, notes: &mut Notes) -> (Vec<Keyframe>,
         let motion = kind == "motion" || mode == KEY_MOTION;
         let morph = kind == "shape" || mode == KEY_SHAPE;
         let classic = !kind.is_empty() && kind != "none";
-        if mode != KEY_PLAIN && !motion && !morph && shapes.is_empty() {
+        if mode != KEY_PLAIN && !motion && !morph && shapes.is_empty() && sound.is_none() {
             continue;
         }
         if keys.iter().any(|key| key.frame == index) {
@@ -955,6 +1021,7 @@ fn frames(holder: &Element, media: &Media, notes: &mut Notes) -> (Vec<Keyframe>,
             notes.morphs += 1;
         }
         keys.push(Keyframe {
+            sound,
             frame: index,
             shapes,
             transform: Transform::default(),
@@ -967,6 +1034,31 @@ fn frames(holder: &Element, media: &Media, notes: &mut Notes) -> (Vec<Keyframe>,
     }
     keys.sort_by_key(|key| key.frame);
     (keys, length)
+}
+
+fn frame_sound(frame: &Element, media: &Media, notes: &mut Notes) -> Option<crate::sound::SoundCue> {
+    let name = frame.attr("soundName")?;
+    let sync = match frame.attr("soundSync").unwrap_or("event") {
+        "event" => crate::sound::SoundSync::Event,
+        "start" => crate::sound::SoundSync::Start,
+        "stop" => crate::sound::SoundSync::Stop,
+        "stream" => crate::sound::SoundSync::Stream,
+        _ => { notes.sounds += 1; return None; }
+    };
+    if !media.sound(name) { notes.sounds += 1; return None; }
+    let envelope = child(frame, "SoundEnvelope").map(|holder| named(holder, "SoundEnvelopePoint").iter().map(|point| crate::sound::SoundEnvelopePoint {
+        mark: point.number("mark44", 0.0).clamp(0.0, u32::MAX as f64) as u64,
+        left: point.number("level0", 0.0).clamp(0.0, 65535.0) as u16,
+        right: point.number("level1", 0.0).clamp(0.0, 65535.0) as u16,
+    }).collect()).unwrap_or_default();
+    Some(crate::sound::SoundCue {
+        sound: name.to_string(), sync,
+        loops: frame.number("soundLoop", 1.0).clamp(1.0, 32767.0) as u32,
+        looping: frame.attr("soundLoopMode") == Some("loop"),
+        in_point: frame.number("inPoint44", 0.0).clamp(0.0, u32::MAX as f64) as u64,
+        out_point: frame.attr("outPoint44").and_then(|value| value.parse::<u64>().ok()),
+        effect: frame.attr("soundEffect").unwrap_or("none").to_string(), envelope,
+    })
 }
 
 fn easing(frame: &Element, notes: &mut Notes) -> Easing {
@@ -1885,7 +1977,7 @@ mod tests {
     }
 
     fn image_book(x: f64, y: f64, w: f64, h: f64) -> Document {
-        Document {
+        Document { sounds: Vec::new(),
             id: "d1".to_string(),
             name: "Round trip".to_string(),
             width: 640,
@@ -1906,7 +1998,7 @@ mod tests {
                     masked: false,
                     mask_provider: false,
                     length: 1,
-                    keys: vec![Keyframe {
+                    keys: vec![Keyframe { sound: None,
                         frame: 0,
                         shapes: vec![Shape::Bitmap {
                             x,
@@ -2466,6 +2558,37 @@ mod tests {
         assert_eq!(filters[1].kind, SymbolFilterKind::Blur);
         assert_eq!((filters[1].blur_x, filters[1].blur_y), (0.0, 4.0));
         assert_eq!(import.doc.symbols.len(), 1);
+    }
+
+    #[test]
+    fn pcm_stream_sound_and_envelopes_survive_fla_exchange() {
+        let pcm: Vec<u8> = (0..441).flat_map(|value: i16| [value.to_le_bytes(), (-value).to_le_bytes()].concat()).collect();
+        let media_xml = "<media><DOMSoundItem name=\"Music.wav\" href=\"Music.wav\" soundDataHRef=\"music.dat\" format=\"44kHz 16bit Stereo\" sampleCount=\"441\" dataLength=\"1764\"/></media>";
+        let frame = "<DOMFrame index=\"3\" duration=\"12\" keyMode=\"9728\" soundName=\"Music.wav\" soundSync=\"stream\" soundLoop=\"2\" inPoint44=\"22\" outPoint44=\"400\" soundEffect=\"custom\"><SoundEnvelope><SoundEnvelopePoint mark44=\"0\" level0=\"0\" level1=\"32768\"/><SoundEnvelopePoint mark44=\"400\" level0=\"32768\" level1=\"0\"/></SoundEnvelope><elements/></DOMFrame>";
+        let xml = stage_xml(&format!("<DOMLayer><frames>{frame}</frames></DOMLayer>")).replace("<timelines>", &format!("{media_xml}<timelines>"));
+        let original = crate::sound::wave(&vec![1; pcm.len()], 48000, 2, 16).unwrap();
+        let members = vec![("bin/music.dat".into(), pcm.clone()), ("LIBRARY/Music.wav".into(), original)];
+        let imported = parse(&xml, "Sound", &members).expect("import");
+        assert!(imported.notes.is_empty());
+        assert_eq!(imported.doc.sounds.len(), 1);
+        let sound = &imported.doc.sounds[0];
+        assert_eq!((sound.sample_rate, sound.channels, sound.samples), (44100, 2, 441));
+        let wave = crate::sound::payload(&sound.source).unwrap();
+        assert_eq!(crate::sound::wave_data(&wave).unwrap().3, pcm);
+        let cue = imported.doc.scenes[0].layers[0].keys[1].sound.as_ref().expect("cue");
+        assert_eq!(cue.sync, crate::sound::SoundSync::Stream);
+        assert_eq!((cue.in_point, cue.out_point, cue.loops), (22, Some(400), 2));
+        assert_eq!(cue.envelope[1].right, 0);
+        let (xml, members) = xfl::export_package(&imported.doc);
+        let restored = parse(&xml, "Restored", &members).expect("restore");
+        assert!(restored.notes.is_empty());
+        assert_eq!(restored.doc.sounds, imported.doc.sounds);
+        assert_eq!(restored.doc.scenes[0].layers[0].keys[1].sound.as_ref(), Some(cue));
+        let high = parse(&xml.replace("44kHz", "88.2kHz"), "High rate", &members).expect("high rate");
+        assert_eq!(high.doc.sounds[0].sample_rate, 88200);
+        let (xml, members) = xfl::export_package(&high.doc);
+        let restored = parse(&xml, "Restored high rate", &members).expect("high rate round trip");
+        assert_eq!(restored.doc.sounds[0].sample_rate, 88200);
     }
 
     #[test]
@@ -3218,7 +3341,7 @@ mod tests {
     }
 
     fn fixture() -> Document {
-        Document {
+        Document { sounds: Vec::new(),
             id: "d1".to_string(),
             name: "Round trip".to_string(),
             width: 320,
@@ -3240,7 +3363,7 @@ mod tests {
                     mask_provider: false,
                     length: 6,
                     keys: vec![
-                        Keyframe {
+                        Keyframe { sound: None,
                             frame: 0,
                             shapes: vec![Shape::Rect {
                                 x: 100.0,
@@ -3257,7 +3380,7 @@ mod tests {
                             easing: Easing::linear(),
                             label: None,
                         },
-                        Keyframe {
+                        Keyframe { sound: None,
                             frame: 3,
                             shapes: Vec::new(),
                             transform: Transform::default(),

@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   CanvasSource,
+  AudioBufferSource,
+  getFirstEncodableAudioCodec,
   getFirstEncodableVideoCodec,
   Mp4OutputFormat,
   Output,
@@ -10,6 +12,7 @@ import {
 import "../export/runtime.js";
 import type { Document as Project } from "./document";
 import type { ExportOptions, ExportResult } from "./export";
+import type { TimelineAudio } from "./timeline-audio";
 
 interface VideoProject extends Project {
   scale: number;
@@ -18,6 +21,7 @@ interface VideoProject extends Project {
 }
 
 interface VideoPlayer {
+  audio: TimelineAudio;
   frameCount: number;
   ready(): Promise<void>;
   mount(canvas: HTMLCanvasElement): void;
@@ -52,8 +56,20 @@ export async function exportVideo(id: string, options: ExportOptions): Promise<E
     output = new Output({ format: new Mp4OutputFormat({ fastStart: "fragmented" }), target });
     const source = new CanvasSource(canvas, { codec, quality: QUALITY_HIGH });
     output.addVideoTrack(source, { frameRate: fps });
+    let audioSource: AudioBufferSource | undefined;
+    if (player.audio.hasSounds) {
+      const audioCodec = await getFirstEncodableAudioCodec(["aac", "opus"], { sampleRate: 48000, numberOfChannels: 2 });
+      if (!audioCodec) throw new Error("No MP4 audio encoder is available in the system webview.");
+      audioSource = new AudioBufferSource({ codec: audioCodec, bitrate: 192000 });
+      output.addAudioTrack(audioSource);
+    }
     await output.start();
+    const audioFrames = Math.max(1, fps * 5);
     for (let frame = 0; frame < player.frameCount; frame++) {
+      if (audioSource && frame % audioFrames === 0) {
+        const frames = Math.min(audioFrames, player.frameCount - frame);
+        await audioSource.add(await player.audio.render(frame / fps, frames / fps));
+      }
       player.seek(frame);
       await source.add(frame / fps, 1 / fps);
     }

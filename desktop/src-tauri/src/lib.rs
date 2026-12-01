@@ -10,6 +10,7 @@ mod path;
 mod prefs;
 mod rig;
 mod shapes;
+pub mod sound;
 mod templates;
 mod tokens;
 mod updater;

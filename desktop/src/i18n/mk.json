@@ -1,5 +1,7 @@
 {
   "app.name": "StickMate",
+  "editor.muteAudio": "Исклучи звук",
+  "editor.soundCue": "Звучен запис",
   "editor.symbolFilters": "Филтри на симбол",
   "editor.symbolFilter": "Филтер на симбол",
   "editor.filterType": "Тип на филтер",

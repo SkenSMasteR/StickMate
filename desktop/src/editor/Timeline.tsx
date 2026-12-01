@@ -24,6 +24,8 @@ import {
   Plus,
   Redo2,
   Repeat,
+  Volume2,
+  VolumeX,
   SkipBack,
   SkipForward,
   Square,
@@ -46,6 +48,7 @@ const NAME_WIDTH = 160;
 type CellState = "none" | "held" | "key" | "blank" | "tween" | "past";
 
 interface Cell {
+  sound?: string;
   frame: number;
   state: CellState;
   label: string | null;
@@ -73,6 +76,7 @@ function cellsOf(layer: Layer, from: number, to: number): Cell[] {
     const isKey = key !== null && key.frame === frame;
     const tween = key !== null && key.tween && next !== null && frame < next.frame;
     cells.push({
+      ...(isKey && key.sound ? { sound: key.sound.sound } : {}),
       frame,
       state: isKey
         ? key.shapes.length > 0
@@ -233,6 +237,7 @@ export default function Timeline({ bare }: { bare?: BareChrome | null }) {
         <ToolButton icon={SkipBack} label={t("command.stepBack")} onClick={() => actions.step(-1)} />
         <ToolButton icon={SkipForward} label={t("command.stepForward")} onClick={() => actions.step(1)} />
         <ToolButton icon={Repeat} label={t("command.loop")} active={tab.loop} onClick={actions.toggleLoop} />
+        <ToolButton icon={tab.muted ? VolumeX : Volume2} label={t("editor.muteAudio")} active={tab.muted} onClick={actions.toggleMute} />
         <ToolButton icon={Layers} label={t("command.onion")} active={tab.onion} onClick={actions.toggleOnion} />
         {tab.onion && (
           <input
@@ -486,6 +491,8 @@ export default function Timeline({ bare }: { bare?: BareChrome | null }) {
                         {cell.label}
                       </span>
                     )}
+                    {cell.sound && <Volume2 size={10} className="pointer-events-none absolute bottom-0 right-0 text-primary"
+                      aria-label={`${t("editor.soundCue")}: ${cell.sound}`} />}
                   </div>
                 ))}
               </div>

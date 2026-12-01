@@ -1735,7 +1735,224 @@
     ctx.stroke();
   }
 
+  function audioPlan(project) {
+    if (!project.sounds?.length) return [];
+    const assets = new Map(project.sounds.map((asset) => [asset.id, asset]));
+    const symbols = new Map((project.symbols || []).map((symbol) => [symbol.id, symbol]));
+    const audible = new Set();
+    const referenced = (shapes) => shapes.flatMap((shape) => shape.kind === "Instance" ? [shape.symbol] : shape.kind === "Group" ? referenced(shape.children) : []);
+    const hasSound = (layers) => layers.some((layer) => layer.keys.some((key) => key.sound) || hasSound(layer.children || []));
+    const references = (layers) => layers.flatMap((layer) => [...layer.keys.flatMap((key) => referenced(key.shapes)), ...references(layer.children || [])]);
+    for (const symbol of symbols.values()) if (hasSound(symbol.layers)) audible.add(symbol.id);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const symbol of symbols.values()) {
+        if (!audible.has(symbol.id) && references(symbol.layers).some((id) => audible.has(id))) {
+          audible.add(symbol.id);
+          changed = true;
+        }
+      }
+    }
+    const events = [];
+    const fps = project.fps;
+    const visit = (layers, offset, low, high, scope, chain) => {
+      for (const layer of layers) {
+        if (!layer.visible) continue;
+        if (layer.folder) { visit(layer.children, offset, low, high, scope, chain); continue; }
+        for (let i = 0; i < layer.keys.length; i += 1) {
+          const key = layer.keys[i];
+          const at = offset + key.frame;
+          const end = Math.min(high, offset + (layer.keys[i + 1]?.frame ?? layer.length));
+          if (end <= low || at >= high) continue;
+          const cue = key.sound;
+          const asset = cue && assets.get(cue.sound);
+          if (asset && (at >= low || cue.sync === "stream")) {
+            const from = Math.min(asset.samples / asset.sampleRate, cue.inPoint / 44100);
+            const to = Math.min(asset.samples / asset.sampleRate, cue.outPoint === null ? Infinity : cue.outPoint / 44100);
+            const cycle = Math.max(0, to - from);
+            const limit = cue.sync === "stream" ? end : high;
+            const finish = cue.looping ? limit / fps : Math.min(limit / fps, at / fps + cycle * Math.max(1, cue.loops));
+            if (cue.sync === "stop" || cycle > 0) events.push({ cue, asset, start: at / fps, end: finish, low: low / fps, from, cycle, scope });
+          }
+          const placements = (shapes, path = "") => {
+            for (let index = 0; index < shapes.length; index += 1) {
+              const shape = shapes[index];
+              if (shape.kind === "Group") { placements(shape.children, `${path}/${index}`); continue; }
+              if (shape.kind !== "Instance" || !shape.visible || !audible.has(shape.symbol) || chain.includes(shape.symbol)) continue;
+              const symbol = symbols.get(shape.symbol);
+              const length = timelineLength(symbol);
+              if (shape.firstFrame >= length || shape.looping === "singleFrame") continue;
+              const step = shape.looping === "loop" ? length : Infinity;
+              for (let start = at - shape.firstFrame; start < end; start += step) {
+                if (events.length > 100000) throw new Error("Audio timeline contains too many sound events.");
+                visit(symbol.layers, start, Math.max(low, at), end, `${scope}/${layer.id}/${key.frame}${path}/${index}/${shape.symbol}`, [...chain, shape.symbol]);
+              }
+            }
+          };
+          if (audible.size) placements(key.shapes);
+        }
+      }
+    };
+    let offset = 0;
+    for (const scene of project.scenes) {
+      const length = timelineLength(scene);
+      visit(scene.layers, offset, offset, offset + length, scene.id, []);
+      offset += length;
+    }
+    const start = (project.startFrame || 0) / fps;
+    const finish = project.endFrame === null || project.endFrame === undefined ? offset / fps : (project.endFrame + 1) / fps;
+    const out = [];
+    events.sort((a, b) => a.start - b.start);
+    for (const event of events) {
+      const matching = out.filter((other) => other.scope === event.scope && other.asset.id === event.asset.id && other.end > event.start);
+      if (event.cue.sync === "stop") {
+        for (const other of matching) other.end = event.start;
+        continue;
+      }
+      if (event.cue.sync === "start" && matching.length) continue;
+      out.push(event);
+    }
+    return out.filter((event) => event.end > start && event.start < finish).map((event) => ({
+      ...event, low: Math.max(start, event.low) - start, start: event.start - start, end: Math.min(finish, event.end) - start
+    }));
+  }
+
+  const decodedSounds = new Map();
+
+  function decodeSound(asset) {
+    if (!decodedSounds.has(asset.source)) {
+      if (!asset.source.startsWith("data:audio/")) return Promise.reject(new Error("Sound must be embedded in the project."));
+      const decoder = new OfflineAudioContext(2, 1, 48000);
+      const promise = fetch(asset.source).then((response) => response.arrayBuffer()).then((bytes) => decoder.decodeAudioData(bytes));
+      decodedSounds.set(asset.source, promise);
+      promise.catch(() => decodedSounds.delete(asset.source));
+      if (decodedSounds.size > 8) decodedSounds.delete(decodedSounds.keys().next().value);
+    }
+    return decodedSounds.get(asset.source);
+  }
+
+  function soundLevel(event, position, channel) {
+    const points = event.cue.envelope;
+    let level = 1;
+    if (points.length) {
+      const mark = position * 44100;
+      const index = points.findIndex((point) => point.mark >= mark);
+      const field = channel === 0 ? "left" : "right";
+      if (index < 0) level = points[points.length - 1][field] / 32768;
+      else if (index === 0) level = points[0][field] / 32768;
+      else {
+        const a = points[index - 1];
+        const b = points[index];
+        level = mix(a[field], b[field], (mark - a.mark) / Math.max(1, b.mark - a.mark)) / 32768;
+      }
+    }
+    if (points.length) return level;
+    const progress = clamp((position - event.from) / event.cycle, 0, 1);
+    const effect = event.cue.effect;
+    if (effect === "left channel" && channel === 1 || effect === "right channel" && channel === 0) return 0;
+    if (effect === "fade in") level *= progress;
+    if (effect === "fade out") level *= 1 - progress;
+    if (effect === "fade left to right") level *= channel === 0 ? 1 - progress : progress;
+    if (effect === "fade right to left") level *= channel === 0 ? progress : 1 - progress;
+    return level;
+  }
+
+  function scheduleSounds(context, destination, plan, buffers, from, to, shift, active) {
+    for (const event of plan) {
+      const begin = Math.max(from, event.low, event.start);
+      const end = Math.min(to, event.end);
+      if (end <= begin) continue;
+      const first = Math.floor((begin - event.start) / event.cycle);
+      for (let repeat = first; event.start + repeat * event.cycle < end; repeat += 1) {
+        const origin = event.start + repeat * event.cycle;
+        const left = Math.max(begin, origin);
+        const right = Math.min(end, origin + event.cycle);
+        if (right <= left) continue;
+        const position = event.from + left - origin;
+        const source = context.createBufferSource();
+        source.buffer = buffers.get(event.asset.id);
+        const splitter = context.createChannelSplitter(2);
+        const merger = context.createChannelMerger(2);
+        source.connect(splitter);
+        for (let channel = 0; channel < 2; channel += 1) {
+          const gain = context.createGain();
+          splitter.connect(gain, source.buffer.numberOfChannels > 1 ? channel : 0);
+          gain.connect(merger, 0, channel);
+          const at = left + shift;
+          gain.gain.setValueAtTime(soundLevel(event, position, channel), at);
+          const marks = event.cue.envelope.map((point) => point.mark / 44100).filter((mark) => mark > position && mark < position + right - left);
+          marks.push(position + right - left);
+          for (const mark of marks) gain.gain.linearRampToValueAtTime(soundLevel(event, mark, channel), at + mark - position);
+        }
+        merger.connect(destination);
+        source.start(left + shift, position, right - left);
+        if (active) { active.add(source); source.onended = () => { source.disconnect(); splitter.disconnect(); merger.disconnect(); active.delete(source); }; }
+      }
+    }
+  }
+
+  function createAudio(project) {
+    const plan = audioPlan(project);
+    const buffers = new Map();
+    const active = new Set();
+    let context = null;
+    let output = null;
+    let timer = null;
+    let epoch = 0;
+    let scheduled = 0;
+    let generation = 0;
+    let muted = false;
+    let prepared = null;
+    const stop = () => {
+      generation += 1;
+      if (timer !== null) clearInterval(timer);
+      timer = null;
+      for (const source of active) { try { source.stop(); } catch {} }
+      active.clear();
+    };
+    const ready = () => prepared || (prepared = Promise.all([...new Map(plan.map((event) => [event.asset.id, event.asset])).values()].map(async (asset) => {
+      buffers.set(asset.id, await decodeSound(asset));
+    })).catch((error) => { prepared = null; throw error; }));
+    return {
+      hasSounds: plan.length > 0,
+      ready,
+      stop,
+      setMuted(value) { muted = value; if (output) output.gain.value = value ? 0 : 1; },
+      async start(position) {
+        stop();
+        if (!plan.length) return;
+        const current = generation;
+        if (!context) { context = new AudioContext(); output = context.createGain(); output.connect(context.destination); }
+        await context.resume();
+        await ready();
+        if (current !== generation) return;
+        output.gain.value = muted ? 0 : 1;
+        epoch = context.currentTime - position;
+        scheduled = position;
+        const pump = () => {
+          const now = context.currentTime - epoch;
+          const end = now + 3;
+          scheduleSounds(context, output, plan, buffers, Math.max(now, scheduled), end, epoch, active);
+          scheduled = end;
+        };
+        pump();
+        timer = setInterval(pump, 500);
+      },
+      position() { return timer === null || !context ? null : context.currentTime - epoch; },
+      async render(position, duration, sampleRate = 48000) {
+        await ready();
+        const context = new OfflineAudioContext(2, Math.max(1, Math.round(duration * sampleRate)), sampleRate);
+        scheduleSounds(context, context.destination, plan, buffers, position, position + duration, -position, null);
+        return context.startRendering();
+      },
+      dispose() { stop(); if (context) context.close(); }
+    };
+  }
+
   function load(project) {
+    const audio = createAudio(project);
+    let playGeneration = 0;
     const images = new Map();
     const scenes = project.scenes;
     const scale = project.scale;
@@ -1863,11 +2080,13 @@
     }
 
     function tick() {
-      const next = frame + 1;
+      const position = audio.position();
+      const next = position === null ? frame + 1 : Math.floor(position * project.fps);
       if (next < frameCount) {
         frame = next;
       } else if (loop) {
         frame = 0;
+        if (audio.hasSounds) audio.start(0).catch(() => player.pause());
       } else {
         frame = frameCount - 1;
         player.pause();
@@ -1876,8 +2095,10 @@
     }
 
     const player = {
+      audio,
       async ready() {
         await Promise.all([...new Set(projectSources(project))].map(source => imageFor(images, source).decode()));
+        await audio.ready();
       },
       mount(target) {
         canvas = target;
@@ -1899,10 +2120,18 @@
           return;
         }
         playing = true;
+        const generation = ++playGeneration;
+        if (audio.hasSounds) {
+          return audio.start(frame / project.fps).then(() => {
+            if (playing && playGeneration === generation) timer = setInterval(tick, 1000 / project.fps);
+          }).catch((error) => { if (generation === playGeneration) player.pause(); throw error; });
+        }
         timer = setInterval(tick, 1000 / project.fps);
       },
       pause() {
         playing = false;
+        playGeneration += 1;
+        audio.stop();
         if (timer !== null) {
           clearInterval(timer);
           timer = null;
@@ -1910,6 +2139,7 @@
       },
       seek(value) {
         frame = clamp(Math.floor(value), 0, frameCount - 1);
+        if (playing && audio.hasSounds) audio.start(frame / project.fps).catch(() => player.pause());
         render();
       },
       setLoop(value) {
@@ -1931,7 +2161,7 @@
     return player;
   }
 
-  const api = { load };
+  const api = { load, audioPlan, createAudio };
   root.StickMate = api;
   if (typeof module === "object" && module.exports) {
     module.exports = api;

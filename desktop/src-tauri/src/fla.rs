@@ -373,6 +373,7 @@ fn import_members(
 }
 
 pub fn validate_import(doc: &Document) -> Result<(), String> {
+    for sound in &doc.sounds { sound.validate()?; }
     for scene in &doc.scenes {
         validate_import_layers(&scene.layers)?;
     }
@@ -385,6 +386,7 @@ pub fn validate_import(doc: &Document) -> Result<(), String> {
 fn validate_import_layers(layers: &[Layer]) -> Result<(), String> {
     for layer in layers {
         for key in &layer.keys {
+            if let Some(sound) = &key.sound { sound.validate()?; }
             for shape in &key.shapes {
                 crate::document::validate(shape)?;
             }
@@ -411,7 +413,7 @@ mod tests {
     }
 
     fn document(name: &str) -> Document {
-        Document {
+        Document { sounds: Vec::new(),
             id: "d1".to_string(),
             name: name.to_string(),
             width: 640,
@@ -556,7 +558,7 @@ mod tests {
     }
 
     fn placement_key() -> crate::document::Keyframe {
-        crate::document::Keyframe {
+        crate::document::Keyframe { sound: None,
             frame: 0,
             shapes: vec![Shape::Group { clip: None,
                 filters: Vec::new(),
@@ -595,7 +597,7 @@ mod tests {
                 masked: false,
                 mask_provider: false,
                 length: 10,
-                keys: vec![crate::document::Keyframe {
+                keys: vec![crate::document::Keyframe { sound: None,
                     frame: 0,
                     shapes: vec![Shape::Rect {
                         x: 0.0,
@@ -637,7 +639,7 @@ mod tests {
     }
 
     fn gradient_key() -> crate::document::Keyframe {
-        crate::document::Keyframe {
+        crate::document::Keyframe { sound: None,
             frame: 0,
             shapes: vec![Shape::Rect {
                 x: 0.0,
@@ -657,7 +659,7 @@ mod tests {
     }
 
     fn image_key() -> crate::document::Keyframe {
-        crate::document::Keyframe {
+        crate::document::Keyframe { sound: None,
             frame: 0,
             shapes: vec![Shape::Bitmap {
                 x: 0.0,

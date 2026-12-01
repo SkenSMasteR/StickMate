@@ -8,6 +8,8 @@ import {
 } from "react";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
+import { createTimelineAudio } from "@/lib/timeline-audio";
+import type { TimelineAudio } from "@/lib/timeline-audio";
 import { useI18n } from "@/i18n";
 import { useConfirm } from "@/lib/confirm";
 import { usePrefs } from "@/lib/prefs";
@@ -118,6 +120,7 @@ export interface TabState {
   loopEnd: number | null;
   tool: Tool;
   playing: boolean;
+  muted: boolean;
   loop: boolean;
   onion: boolean;
   onionRange: number;
@@ -161,6 +164,7 @@ function firstTab(doc: Document): TabState {
     loopEnd: null,
     tool: "pencil",
     playing: false,
+    muted: false,
     loop: true,
     onion: false,
     onionRange: 2,
@@ -277,6 +281,7 @@ export interface Actions {
   step: (delta: number) => void;
   stepKeyframe: (direction: number) => void;
   togglePlay: () => void;
+  toggleMute: () => void;
   toggleLoop: () => void;
   toggleOnion: () => void;
   setOnionRange: (range: number) => void;
@@ -514,6 +519,32 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const onionRange = tab?.onionRange ?? 2;
   const futureOnion = tab?.futureOnion ?? true;
   const playing = tab?.playing ?? false;
+  const audioRef = useRef<TimelineAudio | null>(null);
+  const audioRequestRef = useRef(0);
+  const pendingAudioRef = useRef<number | null>(null);
+  const audioFrameRef = useRef(frame);
+  useEffect(() => {
+    if (!doc || !scene) return;
+    const audio = createTimelineAudio(doc, scene.id);
+    audioRef.current = audio;
+    audio.ready().catch((error) => toast.error(String(error)));
+    return () => { audio.dispose(); if (audioRef.current === audio) audioRef.current = null; };
+  }, [doc, scene]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    const previous = audioFrameRef.current;
+    audioFrameRef.current = frame;
+    audio.setMuted(tab?.muted ?? false);
+    if (!playing) { audio.stop(); return; }
+    if (audio.hasSounds) {
+      const position = audio.position();
+      if (position === null || frame < previous) {
+        audio.start(frame / (doc?.fps ?? 24)).catch((error) => { toast.error(String(error)); setTab({ playing: false }); });
+      }
+    }
+  }, [playing, tab?.muted, frame, doc, scene]);
   const start = playing ? Math.floor(frame / 12) * 12 : onion ? Math.max(0, frame - onionRange) : frame;
   const end = playing ? Math.min(total - 1, start + 11) : onion && futureOnion ? Math.min(total - 1, frame + onionRange) : frame;
 
@@ -553,7 +584,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         if (!current) {
           return prev;
         }
-        const next = current.frame + 1;
+        const position = audioRef.current?.position();
+        const next = position === null || position === undefined ? current.frame + 1 : Math.max(current.frame + 1, Math.floor(position * doc.fps));
         const loopStart = current.loopStart;
         const loopEnd = current.loopEnd;
         const ranged = loopStart !== null && loopEnd !== null;
@@ -784,7 +816,25 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     seek: (next) => setTab({ frame: clamp(next, 0, total - 1), playing: false }),
     step: (delta) =>
       setTab({ frame: clamp(frame + delta, 0, total - 1), playing: false }),
-    togglePlay: () => setTab({ playing: !tab?.playing }),
+    togglePlay: () => {
+      if (tab?.playing || pendingAudioRef.current !== null) {
+        audioRequestRef.current += 1;
+        pendingAudioRef.current = null;
+        audioRef.current?.stop();
+        setTab({ playing: false });
+        return;
+      }
+      const audio = audioRef.current;
+      if (!audio?.hasSounds) { setTab({ playing: true }); return; }
+      audio.setMuted(tab?.muted ?? false);
+      const request = ++audioRequestRef.current;
+      pendingAudioRef.current = request;
+      void audio.start(frame / (doc?.fps ?? 24)).then(() => {
+        if (audioRequestRef.current === request && audioRef.current === audio && audio.position() !== null) setTab({ playing: true });
+      }).catch((error) => { if (audioRequestRef.current === request) toast.error(String(error)); })
+        .finally(() => { if (pendingAudioRef.current === request) pendingAudioRef.current = null; });
+    },
+    toggleMute: () => setTab({ muted: !tab?.muted }),
     toggleLoop: () => setTab({ loop: !tab?.loop }),
     toggleOnion: () => setTab({ onion: !tab?.onion }),
     setOnionRange: (range) => setTab({ onionRange: clamp(range, 1, 5) }),

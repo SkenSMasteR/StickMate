@@ -22,6 +22,32 @@ export interface ColorTransform {
   offset: [number, number, number, number];
 }
 
+export interface SoundAsset {
+  id: string;
+  name: string;
+  source: string;
+  sampleRate: number;
+  channels: number;
+  samples: number;
+}
+
+export interface SoundEnvelopePoint {
+  mark: number;
+  left: number;
+  right: number;
+}
+
+export interface SoundCue {
+  sound: string;
+  sync: "event" | "start" | "stop" | "stream";
+  loops: number;
+  looping: boolean;
+  inPoint: number;
+  outPoint: number | null;
+  effect: string;
+  envelope: SoundEnvelopePoint[];
+}
+
 export interface SymbolFilter {
   kind: "blur" | "glow" | "drop-shadow";
   enabled: boolean;
@@ -971,6 +997,7 @@ export function easeProgress(t: number, easing: Easing | null | undefined): numb
 }
 
 export interface Keyframe {
+  sound?: SoundCue | null;
   frame: number;
   shapes: Shape[];
   transform: Transform;
@@ -1055,6 +1082,7 @@ export interface Scene {
 }
 
 export interface Document {
+  sounds?: SoundAsset[];
   id: string;
   name: string;
   width: number;
