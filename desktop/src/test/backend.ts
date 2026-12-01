@@ -1482,7 +1482,7 @@ function localFrame(length: number, looping: LoopMode, first: number, elapsed: n
   if (first >= length) {
     return first;
   }
-  return first + (elapsed % (length - first));
+  return (first + elapsed) % length;
 }
 
 function ellipseNodes(x: number, y: number, w: number, h: number): PathNode[] {
@@ -1677,7 +1677,7 @@ function symbolLayers(
   book: Map<string, Shape[]>
 ): Shape[] {
   const out: Shape[] = [];
-  for (const layer of layers) {
+  for (const layer of [...layers].reverse()) {
     if (layer.folder) {
       if (layer.visible) {
         out.push(...symbolLayers(layer.children, frame, opacity * layer.opacity, symbols, book));

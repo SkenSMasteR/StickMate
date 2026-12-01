@@ -357,7 +357,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     inkRef.current = inkRef.current.filter((entry) => !finished.has(entry));
     setPendingInk(inkRef.current);
   }, []);
-  const [frames, setFrames] = useState<EvalFrame[]>([]);
+  const [evaluation, setEvaluation] = useState<{ docId: string; sceneId: string; frames: EvalFrame[] } | null>(null);
   const shapeClipboard = useRef<Promise<ShapeClip | null>>(Promise.resolve(null));
 
   const doc = activeId ? docs[activeId] ?? null : null;
@@ -372,6 +372,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       : null;
   const total = scene ? sceneLength(scene) : 1;
   const frame = tab ? clamp(tab.frame, 0, total - 1) : 0;
+  const frames = evaluation?.docId === doc?.id && evaluation?.sceneId === scene?.id ? evaluation?.frames ?? [] : [];
   const currentFrame = frames.find((item) => item.frame === frame);
   const evaluated = currentFrame && layer ? findLayer(currentFrame.layers, layer.id) : undefined;
   const transform =
@@ -512,22 +513,23 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const onion = tab?.onion ?? false;
   const onionRange = tab?.onionRange ?? 2;
   const futureOnion = tab?.futureOnion ?? true;
+  const playing = tab?.playing ?? false;
+  const start = playing ? Math.floor(frame / 12) * 12 : onion ? Math.max(0, frame - onionRange) : frame;
+  const end = playing ? Math.min(total - 1, start + 11) : onion && futureOnion ? Math.min(total - 1, frame + onionRange) : frame;
 
   useEffect(() => {
     if (!doc || !scene) {
-      setFrames([]);
+      setEvaluation(null);
       return;
     }
     let cancelled = false;
-    const start = onion ? Math.max(0, frame - onionRange) : frame;
-    const end = onion && futureOnion ? Math.min(total - 1, frame + onionRange) : frame;
     const finished = new Set(inkRef.current.filter((entry) =>
       entry.docId === doc.id && acceptedInk.current.has(entry)
     ));
     docEvaluate(doc.id, scene.id, start, end)
       .then((next) => {
         if (!cancelled) {
-          setFrames(next);
+          setEvaluation({ docId: doc.id, sceneId: scene.id, frames: next });
           if (finished.size) removeInk(finished);
         }
       })
@@ -539,13 +541,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [doc, frame, scene, onion, onionRange, futureOnion, total, removeInk]);
+  }, [doc, scene, start, end, removeInk]);
 
   useEffect(() => {
-    if (!doc || !tab?.playing) {
+    if (!doc || !tab?.playing || !currentFrame) {
       return;
     }
-    const timer = window.setInterval(() => {
+    const timer = window.setTimeout(() => {
       setTabs((prev) => {
         const current = prev[doc.id];
         if (!current) {
@@ -585,8 +587,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         };
       });
     }, 1000 / doc.fps);
-    return () => window.clearInterval(timer);
-  }, [doc, tab?.playing, total]);
+    return () => window.clearTimeout(timer);
+  }, [doc, tab?.playing, total, currentFrame]);
 
   const selectionStart = (): number => {
     const selected = tab?.selectedFrames ?? [];

@@ -28,6 +28,7 @@ import type {
   Blend,
   Bounds,
   Effect,
+  EvalFrame,
   EvalLayer,
   Figure,
   Gradient,
@@ -817,8 +818,9 @@ export default function Canvas() {
       ? Math.min((host.width - 48) / doc.width, (host.height - 48) / doc.height)
       : 1;
   const scale = Math.max(0.02, fit * tab.zoom);
-  const current = frames.find((item) => item.frame === frame);
-  const onion = tab.onion ? frames.filter((item) => item.frame !== frame && (item.frame < frame || tab.futureOnion)) : [];
+  const current = frames.find((item) => item.frame === frame) ?? frames.reduce<EvalFrame | undefined>((closest, item) =>
+    !closest || Math.abs(item.frame - frame) < Math.abs(closest.frame - frame) ? item : closest, undefined);
+  const onion = tab.onion && !tab.playing ? frames.filter((item) => item.frame !== frame && (item.frame < frame || tab.futureOnion)) : [];
   const erasing = tab.tool === "eraser";
   const cursor = erasing
     ? "none"

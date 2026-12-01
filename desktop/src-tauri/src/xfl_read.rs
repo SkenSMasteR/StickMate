@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
@@ -50,6 +51,7 @@ struct EdgeRef<'a> {
 
 struct BitmapSource {
     href: String,
+    data_href: String,
 }
 
 struct Media<'a> {
@@ -60,11 +62,15 @@ struct Media<'a> {
 
 impl Media<'_> {
     fn read(&self, name: &str) -> Option<Vec<u8>> {
-        let href = self.items.get(name)?.href.as_str();
-        if href.is_empty() {
-            return None;
+        let item = self.items.get(name)?;
+        if let Some(bytes) = self.file(&item.href).filter(|bytes| crate::media::kind_of(bytes).is_some()) {
+            return Some(bytes);
         }
-        self.file(href)
+        let bytes = crate::fla::member_bytes(self.members, &format!("bin/{}", item.data_href))?;
+        if crate::media::kind_of(&bytes).is_some() {
+            return Some(bytes);
+        }
+        bitmap_data(&bytes)
     }
 
     fn file(&self, href: &str) -> Option<Vec<u8>> {
@@ -83,6 +89,7 @@ fn media_of<'a>(root: &Element, members: &'a [(String, Vec<u8>)]) -> Media<'a> {
                 name.to_string(),
                 BitmapSource {
                     href: item.attr("href").unwrap_or_default().to_string(),
+                    data_href: item.attr("bitmapDataHRef").unwrap_or_default().to_string(),
                 },
             );
         }
@@ -179,7 +186,7 @@ fn symbol_kind(value: Option<&str>) -> SymbolKind {
         .to_ascii_lowercase()
         .as_str()
     {
-        "movieclip" | "clip" => SymbolKind::MovieClip,
+        "" | "movieclip" | "clip" => SymbolKind::MovieClip,
         "button" => SymbolKind::Button,
         _ => SymbolKind::Graphic,
     }
@@ -217,7 +224,10 @@ fn instance(el: &Element, mut place: Affine, media: &Media, notes: &mut Notes) -
         matrix: (place != Affine::default()).then_some(place),
         visible: el.flag("isVisible", true),
         first_frame: el.number("firstFrame", 0.0).max(0.0) as u32,
-        looping: loop_mode(el.attr("loop")),
+        looping: match el.attr("loop") {
+            None if symbol_kind(el.attr("symbolType")) == SymbolKind::MovieClip => LoopMode::Loop,
+            value => loop_mode(value),
+        },
     })
 }
 
@@ -1014,6 +1024,61 @@ fn bitmap(el: &Element, place: Affine, media: &Media) -> Option<Shape> {
 
 fn is_box(w: f64, h: f64) -> bool {
     w > 0.0 && h > 0.0 && w <= 16384.0 && h <= 16384.0
+}
+
+fn bitmap_data(bytes: &[u8]) -> Option<Vec<u8>> {
+    let major = *bytes.first()?;
+    if major > 3 || *bytes.get(1)? != 5 {
+        return None;
+    }
+    let number = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as usize);
+    let stride = number(2)?;
+    let width = number(4)?;
+    let height = number(6)?;
+    let size = stride.checked_mul(height)?;
+    if width == 0 || height == 0 || stride < width.checked_mul(4)? || size > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut offset = 24;
+    let alpha = major >= 3 && bytes.get(offset)? & 1 != 0;
+    if major >= 3 {
+        offset += 1;
+    }
+    let compressed = major >= 2 && *bytes.get(offset)? == 1;
+    if major >= 2 {
+        offset += 1;
+    }
+    let data = if compressed {
+        let mut chunks = Vec::new();
+        loop {
+            let length = number(offset)?;
+            offset += 2;
+            if length == 0 { break; }
+            chunks.extend_from_slice(bytes.get(offset..offset.checked_add(length)?)?);
+            offset += length;
+        }
+        let mut data = Vec::new();
+        flate2::read::ZlibDecoder::new(chunks.as_slice()).take(size as u64 + 1).read_to_end(&mut data).ok()?;
+        data
+    } else {
+        bytes.get(offset..)?.to_vec()
+    };
+    if data.len() != size {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for row in data.chunks_exact(stride) {
+        for pixel in row[..width * 4].chunks_exact(4) {
+            let a = if alpha { pixel[0] } else { 255 };
+            let channel = |value: u8| {
+                if a > 1 && a < 255 {
+                    (u32::from(value) * 256 / u32::from(a - 1)).min(255) as u8
+                } else if a == 0 { 0 } else { value }
+            };
+            rgba.extend_from_slice(&[channel(pixel[3]), channel(pixel[2]), channel(pixel[1]), if a > 1 && a < 255 { a - 1 } else { a }]);
+        }
+    }
+    crate::media::png_of(width, height, &rgba).ok()
 }
 
 fn matrix(el: &Element) -> Option<Affine> {
@@ -1856,6 +1921,31 @@ mod tests {
         assert_eq!((*ix, *iy, *iw, *ih), (0.0, 0.0, 40.0, 20.0));
     }
 
+    #[test]
+    fn embedded_bitmap_data_decodes_chunks_alpha_and_row_padding() {
+        use std::io::Write;
+        let mut bytes = vec![3, 5, 12, 0, 2, 0, 1, 0];
+        bytes.resize(24, 0);
+        bytes.extend_from_slice(&[1, 1]);
+        let pixels = [255, 30, 20, 10, 129, 0, 32, 64, 0, 0, 0, 0];
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&pixels).expect("compress");
+        let compressed = encoder.finish().expect("compressed");
+        for chunk in compressed.chunks(3) {
+            bytes.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(chunk);
+        }
+        bytes.extend_from_slice(&[0, 0]);
+        let png = bitmap_data(&bytes).expect("decode");
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().expect("png");
+        let mut rgba = vec![0; reader.output_buffer_size().expect("size")];
+        let info = reader.next_frame(&mut rgba).expect("pixels");
+        assert_eq!((info.width, info.height), (2, 1));
+        assert_eq!(rgba, vec![10, 20, 30, 255, 128, 64, 0, 128]);
+        bytes.truncate(bytes.len() - 3);
+        assert!(bitmap_data(&bytes).is_none());
+    }
+
     fn path_of(key: &Keyframe) -> (Vec<PathNode>, bool, String) {
         match &key.shapes[0] {
             Shape::Path {
@@ -2356,6 +2446,23 @@ mod tests {
             }
             other => panic!("expected a placement, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_movie_clip_with_no_loop_attribute_renders_after_a_blank_first_frame() {
+        let member = symbol_member("Guy", "id-1", &art(&format!("{}{}", plain(0, 1, ""), plain(1, 1, &square(0.0)))));
+        let xml = library_stage(
+            &include("Guy.xml", "id-1"),
+            &art(&plain(0, 3, &placement("libraryItemName=\"Guy\"", ""))),
+        );
+        let import = parse(&xml, "Imported", &[member]).expect("parse");
+        let scene = &import.doc.scenes[0].id;
+        let first = import.doc.evaluate(scene, 0).expect("first");
+        let next = import.doc.evaluate(scene, 1).expect("next");
+        let [Shape::Group { children }] = first.layers[0].shapes.as_slice() else { panic!("instance") };
+        assert!(children.is_empty());
+        let [Shape::Group { children }] = next.layers[0].shapes.as_slice() else { panic!("instance") };
+        assert!(!children.is_empty());
     }
 
     #[test]

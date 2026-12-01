@@ -1664,17 +1664,17 @@ describe("editor and export renderer conformance", () => {
     expect(grow.shapes.map((shape) => shape.kind)).toEqual([
       "Rect",
       "Ellipse",
-      "Rect",
-      "Ellipse"
+      "Ellipse",
+      "Rect"
     ]);
     expect(grow.shapes.map((shape) => (shape as { box: number[] }).box)).toEqual([
-      [10, 4, 16, 8],
-      [24, 16, 10, 6],
       [10, 16, 16, 8],
-      [24, 28, 10, 6]
+      [24, 28, 10, 6],
+      [24, 16, 10, 6],
+      [10, 4, 16, 8]
     ]);
-    expect(grow.shapes[1]).toMatchObject({ paint: { fill: "#22c55e80" } });
-    expect(grow.shapes[2]).toMatchObject({ paint: { fill: "#ef4444bf" } });
+    expect(grow.shapes[2]).toMatchObject({ paint: { fill: "#22c55e80" } });
+    expect(grow.shapes[0]).toMatchObject({ paint: { fill: "#ef4444bf" } });
     expect(clipped.shapes).toHaveLength(4);
     expect(clipped.mask?.shapes).toEqual(provider.shapes);
     expect(turn.shapes.map((shape) => shape.kind)).toEqual(["Path", "Path", "Path", "Path"]);
@@ -1692,7 +1692,7 @@ describe("editor and export renderer conformance", () => {
     expect(walked).toEqual([
       [5, 12],
       [0, 7],
-      [5, 12]
+      [0, 7]
     ]);
   });
 

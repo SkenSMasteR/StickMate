@@ -852,7 +852,7 @@
     if (first >= length) {
       return first;
     }
-    return first + (elapsed % (length - first));
+    return (first + elapsed) % length;
   }
 
   function expandShapes(shapes, elapsed, symbols, book) {
@@ -920,7 +920,7 @@
 
   function symbolLayers(layers, frame, opacity, symbols, book) {
     const out = [];
-    for (const layer of layers) {
+    for (const layer of [...layers].reverse()) {
       if (layer.folder) {
         if (layer.visible) {
           out.push(...symbolLayers(layer.children, frame, opacity * layer.opacity, symbols, book));

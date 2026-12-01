@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { store } from "./backend";
+import * as documentApi from "@/lib/document";
 import { flush, getCanvas, press, renderEditor } from "./utils";
 import {
   docDraw,
@@ -537,6 +538,40 @@ describe("loop range", () => {
         expect(frameValue()).toBe(expected);
       }
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps artwork visible and waits when the playback buffer is delayed", async () => {
+    const { doc } = await renderEditor();
+    await build(doc, 26);
+    await docDraw(doc.id, doc.scenes[0].id, doc.scenes[0].layers[0].id, 0, stroke(10));
+    await press("F6");
+    await clickCell(0);
+    await waitFor(() => expect(getCanvas().querySelectorAll("polyline").length).toBeGreaterThan(0));
+    const evaluate = documentApi.docEvaluate;
+    let resume!: () => void;
+    const delayed = new Promise<void>((resolve) => { resume = resolve; });
+    const spy = vi.spyOn(documentApi, "docEvaluate").mockImplementation(async (...args) => {
+      await delayed;
+      return evaluate(...args);
+    });
+    vi.useFakeTimers();
+    try {
+      await press("space");
+      await act(async () => { vi.advanceTimersByTime(1000 / 24); });
+      await flush();
+      expect(getCanvas().querySelectorAll("polyline").length).toBeGreaterThan(0);
+      await act(async () => { vi.advanceTimersByTime(500); });
+      expect(frameValue()).toBe("2");
+      await act(async () => { resume(); });
+      await flush();
+      await act(async () => { vi.advanceTimersByTime(1000 / 24); });
+      await flush();
+      expect(frameValue()).toBe("3");
+    } finally {
+      resume();
+      spy.mockRestore();
       vi.useRealTimers();
     }
   });

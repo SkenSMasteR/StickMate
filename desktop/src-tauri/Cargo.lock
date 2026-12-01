@@ -3841,6 +3841,7 @@ version = "0.1.43"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
+ "flate2",
  "gif",
  "keyring",
  "png",

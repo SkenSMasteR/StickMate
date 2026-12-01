@@ -2790,12 +2790,12 @@ fn held_frame(layer: &Layer, frame: u32) -> u32 {
 fn local_frame(length: u32, looping: LoopMode, first: u32, elapsed: u32) -> u32 {
     match looping {
         LoopMode::SingleFrame => first,
-        LoopMode::PlayOnce => (first + elapsed).min(length.saturating_sub(1)),
+        LoopMode::PlayOnce => first.saturating_add(elapsed).min(length.saturating_sub(1)),
         LoopMode::Loop => {
             if first >= length {
                 return first;
             }
-            first + elapsed % (length - first)
+            ((u64::from(first) + u64::from(elapsed)) % u64::from(length)) as u32
         }
     }
 }
@@ -2997,7 +2997,7 @@ fn symbol_layers(
     book: &mut Placements,
 ) -> Vec<Shape> {
     let mut out = Vec::new();
-    for layer in layers {
+    for layer in layers.iter().rev() {
         if layer.folder {
             if !layer.visible {
                 continue;
@@ -11792,7 +11792,7 @@ mod tests {
         let seen: Vec<f64> = (0..4)
             .map(|frame| boxes(&drawn(&doc.evaluate(&scene, frame).expect("evaluate").layers))[0].0)
             .collect();
-        assert_eq!(seen, vec![10.0, 20.0, 10.0, 20.0]);
+        assert_eq!(seen, vec![10.0, 20.0, 0.0, 10.0]);
     }
 
     #[test]
@@ -11847,7 +11847,7 @@ mod tests {
         let frame = doc.evaluate(scene, 0).expect("evaluate");
         assert_eq!(
             boxes(&drawn(&frame.layers)),
-            vec![(5.0, 0.0, 10.0, 10.0), (20.0, 0.0, 10.0, 10.0)]
+            vec![(20.0, 0.0, 10.0, 10.0), (5.0, 0.0, 10.0, 10.0)]
         );
     }
 
@@ -11875,7 +11875,7 @@ mod tests {
             let frame = doc.evaluate(scene, frame).expect("evaluate");
             boxes(&drawn(&frame.layers)).first().map(|rect| rect.0)
         }).collect();
-        assert_eq!(seen, vec![Some(10.0), Some(20.0), None, Some(10.0)]);
+        assert_eq!(seen, vec![Some(10.0), Some(20.0), None, Some(0.0)]);
     }
 
     #[test]
@@ -11940,6 +11940,22 @@ mod tests {
             ink_of(&drawn(&doc.evaluate(&scene, 0).expect("evaluate").layers)),
             vec!["#ff000080".to_string()]
         );
+    }
+
+    #[test]
+    fn a_symbols_foreground_paints_after_its_background() {
+        let mut doc = Fixture::new("symbol-stacking").doc.clone();
+        let front = plate(0.0);
+        let mut back = plate(0.0);
+        if let Shape::Rect { fill, .. } = &mut back {
+            *fill = "#0000ff".to_string();
+        }
+        let mut folder = Layer::new_folder("Foreground".into());
+        folder.children = vec![ink_layer("front", 1.0, 1, vec![held(0, vec![front])])];
+        doc.symbols = vec![symbol("y1", vec![folder, ink_layer("back", 1.0, 1, vec![held(0, vec![back])])])];
+        doc.scenes[0].layers[0].keys[0].shapes = vec![placed("y1", LoopMode::SingleFrame, 0, true)];
+        let frame = doc.evaluate(&doc.scenes[0].id, 0).expect("evaluate");
+        assert_eq!(ink_of(&drawn(&frame.layers)), vec!["#0000ff", "#ff0000"]);
     }
 
     #[test]
