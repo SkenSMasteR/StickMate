@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { Frame, ZoomIn, ZoomOut } from "lucide-react";
 import { toast } from "sonner";
@@ -327,6 +327,20 @@ function GradientDefs({
   );
 }
 
+function effectBounds(shape: Shape): Bounds {
+  if (shape.kind === "Group") {
+    const boxes = shape.children.map(effectBounds);
+    if (!boxes.length) return shapeBounds(shape);
+    const x = Math.min(...boxes.map((box) => box.x));
+    const y = Math.min(...boxes.map((box) => box.y));
+    return { x, y, w: Math.max(...boxes.map((box) => box.x + box.w)) - x,
+      h: Math.max(...boxes.map((box) => box.y + box.h)) - y };
+  }
+  const bounds = shapeBounds(shape);
+  const padding = shape.kind === "Rect" || shape.kind === "Ellipse" || shape.kind === "Polygon" ? shape.width / 2 : 0;
+  return { x: bounds.x - padding, y: bounds.y - padding, w: bounds.w + padding * 2, h: bounds.h + padding * 2 };
+}
+
 function ShapeNode({
   shape,
   uid,
@@ -342,6 +356,24 @@ function ShapeNode({
   selected: boolean;
   onDown: (event: ReactPointerEvent) => void;
 }) {
+  const colorId = useId();
+  const colorContent = useRef<SVGGElement>(null);
+  const [colorBounds, setColorBounds] = useState<Bounds | null>(null);
+  useLayoutEffect(() => {
+    const content = colorContent.current;
+    if (shape.kind !== "Group" || !shape.color || !content || typeof content.getBBox !== "function") return;
+    let bounds: DOMRect;
+    try {
+      bounds = content.getBBox();
+    } catch {
+      return;
+    }
+    const padding = Array.from(content.querySelectorAll("[stroke-width]")).reduce(
+      (largest, item) => Math.max(largest, Number(item.getAttribute("stroke-width")) / 2), 0);
+    const next = { x: bounds.x - padding, y: bounds.y - padding, w: bounds.width + padding * 2, h: bounds.height + padding * 2 };
+    setColorBounds((previous) => previous && previous.x === next.x && previous.y === next.y &&
+      previous.w === next.w && previous.h === next.h ? previous : next);
+  }, [shape]);
   const box = shapeBounds(shape);
   const gradient = shapeGradient(shape);
   const gradientId = `stickmate-${uid}`;
@@ -505,6 +537,16 @@ function ShapeNode({
   }
 
   if (shape.kind === "Group") {
+    const color = shape.color;
+    const filterBox = color ? colorBounds ?? effectBounds(shape) : box;
+    const values = color ? color.mult.flatMap((mult, i) => [
+      ...[0, 1, 2, 3].map((channel) => channel === i ? mult : 0),
+      color.offset[i] / 255
+    ]).join(" ") : "";
+    const children = shape.children.map((child, index) => (
+      <ShapeNode key={index} shape={child} uid={`${uid}-${index}`}
+        interactive={false} cursor={cursor} selected={false} onDown={() => undefined} />
+    ));
     return (
       <g
         data-group
@@ -522,17 +564,11 @@ function ShapeNode({
             strokeWidth={12}
           />
         )}
-        {shape.children.map((child, index) => (
-          <ShapeNode
-            key={index}
-            shape={child}
-            uid={`${uid}-${index}`}
-            interactive={false}
-            cursor={cursor}
-            selected={false}
-            onDown={() => undefined}
-          />
-        ))}
+        {color && <defs><filter id={colorId} filterUnits="userSpaceOnUse"
+          x={filterBox.x} y={filterBox.y} width={filterBox.w} height={filterBox.h} colorInterpolationFilters="sRGB">
+          <feColorMatrix type="matrix" values={values} />
+        </filter></defs>}
+        {color ? <g ref={colorContent} data-color-content filter={`url(#${colorId})`}>{children}</g> : children}
         {outline}
       </g>
     );

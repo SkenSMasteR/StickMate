@@ -6,7 +6,7 @@ use quick_xml::reader::Reader;
 use quick_xml::XmlVersion;
 
 use crate::document::{
-    apply_affine, new_id, Affine, Blend, Document, Easing, Gradient, GradientStop, Keyframe, Layer,
+    apply_affine, new_id, Affine, Blend, ColorTransform, Document, Easing, Gradient, GradientStop, Keyframe, Layer,
     LoopMode, Point, Scene, Shape, Symbol, SymbolKind, TextAlign, Transform,
 };
 use crate::path::PathNode;
@@ -205,6 +205,32 @@ fn loop_mode(value: Option<&str>) -> LoopMode {
     }
 }
 
+fn instance_color(el: &Element) -> Option<ColorTransform> {
+    let value = child(child(el, "color")?, "Color")?;
+    let mut color = ColorTransform::default();
+    for (i, name) in ["red", "green", "blue", "alpha"].iter().enumerate() {
+        color.mult[i] = value.number(&format!("{name}Multiplier"), 1.0);
+        color.offset[i] = value.number(&format!("{name}Offset"), 0.0);
+    }
+    if value.attr("brightness").is_some() {
+        let brightness = value.number("brightness", 0.0).clamp(-1.0, 1.0);
+        for i in 0..3 {
+            color.mult[i] = 1.0 - brightness.abs();
+            color.offset[i] = brightness.max(0.0) * 255.0;
+        }
+    } else if value.attr("tintMultiplier").is_some() {
+        let tint = value.number("tintMultiplier", 0.0).clamp(0.0, 1.0);
+        let hex = value.attr("tintColor").unwrap_or("#000000").trim_start_matches('#');
+        if let Ok(rgb) = u32::from_str_radix(hex, 16) {
+            for i in 0..3 {
+                color.mult[i] = 1.0 - tint;
+                color.offset[i] = f64::from((rgb >> (16 - 8 * i)) & 255) * tint;
+            }
+        }
+    }
+    (color != ColorTransform::default() && color.validate().is_ok()).then_some(color)
+}
+
 fn instance(el: &Element, mut place: Affine, media: &Media, notes: &mut Notes) -> Option<Shape> {
     if let Some(filters) = child(el, "filters") {
         notes.filters += filters.children.len();
@@ -219,6 +245,7 @@ fn instance(el: &Element, mut place: Affine, media: &Media, notes: &mut Notes) -
         place.d = -place.d;
     }
     Some(Shape::Instance {
+        color: instance_color(el),
         symbol: id.clone(),
         name: el.attr("name").unwrap_or_default().to_string(),
         matrix: (place != Affine::default()).then_some(place),
@@ -411,7 +438,7 @@ fn prune_shapes(shapes: &mut Vec<Shape>, ids: &HashSet<String>, notes: &mut Note
             }
             landed
         }
-        Shape::Group { children } => {
+        Shape::Group { children, .. } => {
             prune_shapes(children, ids, notes);
             !children.is_empty()
         }
@@ -985,7 +1012,7 @@ fn elements(holder: &Element, parent: &Affine, media: &Media, notes: &mut Notes)
                     let place = local.map_or(*parent, |m| xfl::compose(parent, &m));
                     let children = elements(members, &place, media, notes);
                     if !children.is_empty() {
-                        out.push(Shape::Group { children });
+                        out.push(Shape::Group { children, color: None });
                     }
                 }
             }
@@ -1913,8 +1940,8 @@ mod tests {
             bitmap(""), bitmap("<matrix><Matrix/></matrix>"),
         );
         let shapes = placed(&format!("<DOMGroup>{shift}<members>{path}{nested}</members></DOMGroup>"));
-        let [Shape::Group { children }] = shapes.as_slice() else { panic!("outer group") };
-        let [Shape::Path { nodes, .. }, Shape::Group { children }] = children.as_slice() else { panic!("path and nested group") };
+        let [Shape::Group { color: _, children }] = shapes.as_slice() else { panic!("outer group") };
+        let [Shape::Path { nodes, .. }, Shape::Group { color: _, children }] = children.as_slice() else { panic!("path and nested group") };
         assert_eq!(nodes[0].point, Point { x: 4.0, y: 5.0 });
         let [Shape::Bitmap { x, y, w, h, .. }, Shape::Bitmap { x: ix, y: iy, w: iw, h: ih, .. }] = children.as_slice() else { panic!("bitmap members") };
         assert_eq!((*x, *y, *w, *h), (12.0, 14.0, 80.0, 60.0));
@@ -2420,6 +2447,7 @@ mod tests {
         ));
         match shape {
             Shape::Instance {
+                color: _,
                 symbol,
                 name,
                 matrix,
@@ -2449,6 +2477,34 @@ mod tests {
     }
 
     #[test]
+    fn symbol_color_effects_survive_import_evaluation_and_export() {
+        let cases = [
+            ("alphaMultiplier=\"0.2109375\"", [1.0, 1.0, 1.0, 0.2109375], [0.0; 4]),
+            ("brightness=\"-0.19\"", [0.81, 0.81, 0.81, 1.0], [0.0; 4]),
+            ("brightness=\"1\"", [0.0, 0.0, 0.0, 1.0], [255.0, 255.0, 255.0, 0.0]),
+            ("tintMultiplier=\"0.5\" tintColor=\"#ff8000\"", [0.5, 0.5, 0.5, 1.0], [127.5, 64.0, 0.0, 0.0]),
+            ("redMultiplier=\"0.125\" blueOffset=\"24\" alphaOffset=\"-3\"", [0.125, 1.0, 1.0, 1.0], [0.0, 0.0, 24.0, -3.0]),
+        ];
+        for (attributes, mult, offset) in cases {
+            let member = symbol_member("Guy", "id-1", &art(&plain(0, 1, &square(0.0))));
+            let body = placement("libraryItemName=\"Guy\" symbolType=\"graphic\"", &format!("<color><Color {attributes}/></color>"));
+            let xml = library_stage(&include("Guy.xml", "id-1"), &art(&plain(0, 1, &body)));
+            let import = parse(&xml, "Colors", &[member]).expect("parse");
+            assert!(import.notes.is_empty(), "{:?}", import.notes);
+            let expected = ColorTransform { mult, offset };
+            let Shape::Instance { color: Some(actual), .. } = &import.doc.scenes[0].layers[0].keys[0].shapes[0] else { panic!("colored instance") };
+            assert_eq!(actual, &expected);
+            let frame = import.doc.evaluate(&import.doc.scenes[0].id, 0).expect("evaluate");
+            let Shape::Group { color: Some(color), .. } = &frame.layers[0].shapes[0] else { panic!("colored artwork") };
+            assert_eq!(color, &expected);
+            let (xml, members) = xfl::export_package(&import.doc);
+            let restored = parse(&xml, "Colors", &members).expect("restore");
+            let Shape::Instance { color: Some(color), .. } = &restored.doc.scenes[0].layers[0].keys[0].shapes[0] else { panic!("restored color") };
+            assert_eq!(color, &expected);
+        }
+    }
+
+    #[test]
     fn a_movie_clip_with_no_loop_attribute_renders_after_a_blank_first_frame() {
         let member = symbol_member("Guy", "id-1", &art(&format!("{}{}", plain(0, 1, ""), plain(1, 1, &square(0.0)))));
         let xml = library_stage(
@@ -2459,9 +2515,9 @@ mod tests {
         let scene = &import.doc.scenes[0].id;
         let first = import.doc.evaluate(scene, 0).expect("first");
         let next = import.doc.evaluate(scene, 1).expect("next");
-        let [Shape::Group { children }] = first.layers[0].shapes.as_slice() else { panic!("instance") };
+        let [Shape::Group { color: _, children }] = first.layers[0].shapes.as_slice() else { panic!("instance") };
         assert!(children.is_empty());
-        let [Shape::Group { children }] = next.layers[0].shapes.as_slice() else { panic!("instance") };
+        let [Shape::Group { color: _, children }] = next.layers[0].shapes.as_slice() else { panic!("instance") };
         assert!(!children.is_empty());
     }
 
@@ -2473,6 +2529,7 @@ mod tests {
         ));
         match shape {
             Shape::Instance {
+                color: _,
                 symbol,
                 name,
                 matrix,

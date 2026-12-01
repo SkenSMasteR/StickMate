@@ -986,7 +986,7 @@ function fromSvgGroup(wrapper: SVGGElement): NormalLayer {
       });
       return;
     }
-    if (group.hasAttribute("data-group")) {
+    if (group.hasAttribute("data-group") || group.hasAttribute("data-color-content")) {
       for (const child of Array.from(group.children)) {
         readShape(child);
       }

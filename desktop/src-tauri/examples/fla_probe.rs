@@ -68,7 +68,7 @@ impl Metrics {
     fn shape(&mut self, shape: &Shape) {
         match shape {
             Shape::Path { nodes, .. } => self.edge_nodes += nodes.len(),
-            Shape::Group { children } => {
+            Shape::Group { children, .. } => {
                 for child in children {
                     self.shape(child);
                 }

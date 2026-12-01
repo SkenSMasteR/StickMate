@@ -234,6 +234,17 @@
     return out;
   }
 
+  function mixColorTransform(a, b, t) {
+    if (!a && !b) return undefined;
+    const identity = { mult: [1, 1, 1, 1], offset: [0, 0, 0, 0] };
+    const left = a || identity;
+    const right = b || identity;
+    return {
+      mult: left.mult.map((value, i) => mix(value, right.mult[i], t)),
+      offset: left.offset.map((value, i) => mix(value, right.offset[i], t))
+    };
+  }
+
   function gradientOf(shape) {
     return shape.gradient || null;
   }
@@ -416,7 +427,7 @@
     }
     if (a.kind === "Instance" && a.symbol === b.symbol) {
       const identity = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
-      return { ...a, matrix: mixPlacement(a.matrix || identity, b.matrix || identity, t) };
+      return { ...a, matrix: mixPlacement(a.matrix || identity, b.matrix || identity, t), color: mixColorTransform(a.color, b.color, t) };
     }
     if (a.kind === "Group") {
       if (!mixable(a, b)) {
@@ -424,6 +435,7 @@
       }
       return {
         kind: "Group",
+        color: mixColorTransform(a.color, b.color, t),
         children: a.children.map((child, index) => mixShape(child, b.children[index], t))
       };
     }
@@ -613,6 +625,7 @@
     if (shape.kind === "Group") {
       return {
         kind: "Group",
+        color: shape.color,
         children: shape.children.map(function (child) {
           return transformShape(child, matrix, sx, sy, rotation);
         })
@@ -774,6 +787,7 @@
     if (shape.kind === "Group") {
       return {
         kind: "Group",
+        color: shape.color,
         children: shape.children.map(function (child) {
           return curvedEllipse(child, rotation);
         })
@@ -902,7 +916,7 @@
   function expandShape(shape, elapsed, symbols, book) {
     if (shape.kind === "Group") {
       return [
-        { kind: "Group", children: expandShapes(shape.children, elapsed, symbols, book) }
+        { kind: "Group", color: shape.color, children: expandShapes(shape.children, elapsed, symbols, book) }
       ];
     }
     if (shape.kind !== "Instance") {
@@ -931,6 +945,7 @@
     return [
       {
         kind: "Group",
+        color: shape.color,
         children: symbolShapes(index, local, symbols, book).map(function (item) {
           const baked = bakeShape(item, matrix);
           return baked ? baked : item;
@@ -1225,8 +1240,125 @@
     return out;
   }
 
+  function boundsOfPoints(points, padding = 0) {
+    if (!points.length) return null;
+    const left = Math.min(...points.map((point) => point.x)) - padding;
+    const top = Math.min(...points.map((point) => point.y)) - padding;
+    return { x: left, y: top, w: Math.max(...points.map((point) => point.x)) + padding - left,
+      h: Math.max(...points.map((point) => point.y)) + padding - top };
+  }
+
+  function transformBounds(box, matrix) {
+    if (!box) return null;
+    return boundsOfPoints([
+      { x: box.x, y: box.y }, { x: box.x + box.w, y: box.y },
+      { x: box.x, y: box.y + box.h }, { x: box.x + box.w, y: box.y + box.h }
+    ].map((point) => applyAffine(matrix, point)));
+  }
+
+  function unionPaintBounds(boxes) {
+    return boundsOfPoints(boxes.filter(Boolean).flatMap((box) => [
+      { x: box.x, y: box.y }, { x: box.x + box.w, y: box.y + box.h }
+    ]));
+  }
+
+  function paintBounds(shape, ctx) {
+    if (shape.kind === "Group") return unionPaintBounds(shape.children.map((child) => paintBounds(child, ctx)));
+    if (shape.kind === "Instance") return null;
+    if (shape.kind === "Stroke") return boundsOfPoints(shape.points, shape.width / 2);
+    if (shape.kind === "Figure") {
+      const places = figurePlaces(shape.figure);
+      return unionPaintBounds(shape.figure.bones.flatMap((bone, i) => {
+        const place = places[i];
+        const sin = Math.sin(place.angle);
+        const cos = Math.cos(place.angle);
+        const matrix = { a: cos, b: sin, c: -sin, d: cos, e: place.base.x, f: place.base.y };
+        return [boundsOfPoints([place.base, place.tip], bone.width / 2),
+          ...bone.art.map((child) => transformBounds(paintBounds(child, ctx), matrix))];
+      }));
+    }
+    if (shape.kind === "Text") {
+      ctx.save();
+      ctx.font = shape.size + "px " + shape.family;
+      ctx.textBaseline = "hanging";
+      ctx.letterSpacing = (shape.spacing || 0) + "px";
+      const boxes = textLines(shape).map((line) => {
+        const metrics = ctx.measureText(line.text);
+        const left = metrics.actualBoundingBoxLeft || 0;
+        const top = metrics.actualBoundingBoxAscent || 0;
+        return { x: line.x - left, y: line.y - top,
+          w: left + (metrics.actualBoundingBoxRight ?? metrics.width),
+          h: top + (metrics.actualBoundingBoxDescent ?? shape.size) };
+      });
+      ctx.restore();
+      return transformBounds(unionPaintBounds(boxes), shape.matrix || IDENTITY_MATRIX);
+    }
+    const box = gradientBox(shape);
+    const padding = (shape.width || 0) / 2;
+    return transformBounds({ x: box.x - padding, y: box.y - padding,
+      w: box.w + padding * 2, h: box.h + padding * 2 }, shape.matrix || IDENTITY_MATRIX);
+  }
+
+  const colorSurfaces = new WeakMap();
+
+  function drawColoredGroup(ctx, shape, images) {
+    const bounds = transformBounds(paintBounds(shape, ctx), ctx.getTransform());
+    if (!bounds) return;
+    const left = Math.max(0, Math.floor(bounds.x));
+    const top = Math.max(0, Math.floor(bounds.y));
+    const width = Math.min(ctx.canvas.width, Math.ceil(bounds.x + bounds.w)) - left;
+    const height = Math.min(ctx.canvas.height, Math.ceil(bounds.y + bounds.h)) - top;
+    if (width <= 0 || height <= 0) return;
+    let surface = colorSurfaces.get(ctx.canvas);
+    if (!surface) {
+      surface = document.createElement("canvas");
+      colorSurfaces.set(ctx.canvas, surface);
+    }
+    if (surface.width !== width || surface.height !== height) {
+      surface.width = width;
+      surface.height = height;
+    }
+    const target = surface.getContext("2d", { willReadFrequently: true });
+    target.setTransform(1, 0, 0, 1, 0, 0);
+    target.clearRect(0, 0, width, height);
+    const matrix = ctx.getTransform();
+    target.setTransform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e - left, matrix.f - top);
+    for (const child of shape.children) drawShape(target, child, images);
+    const color = shape.color;
+    const alphaOnly = color.mult.slice(0, 3).every((value) => value === 1) &&
+      color.offset.every((value) => value === 0) && color.mult[3] >= 0 && color.mult[3] <= 1;
+    const solidColor = color.mult.slice(0, 3).every((value) => value === 0) &&
+      color.offset[3] === 0 && color.mult[3] >= 0 && color.mult[3] <= 1;
+    if (solidColor) {
+      target.save();
+      target.setTransform(1, 0, 0, 1, 0, 0);
+      target.globalCompositeOperation = "source-in";
+      target.globalAlpha = color.mult[3];
+      target.fillStyle = "rgb(" + color.offset.slice(0, 3).map((value) => Math.round(clamp(value, 0, 255))).join(",") + ")";
+      target.fillRect(0, 0, width, height);
+      target.restore();
+    } else if (!alphaOnly) {
+      const pixels = target.getImageData(0, 0, width, height);
+      for (let at = 0; at < pixels.data.length; at += 4) {
+        for (let channel = 0; channel < 4; channel += 1) {
+          pixels.data[at + channel] = Math.round(clamp(pixels.data[at + channel] * color.mult[channel] + color.offset[channel], 0, 255));
+        }
+      }
+      target.putImageData(pixels, 0, 0);
+    }
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (alphaOnly) ctx.globalAlpha *= color.mult[3];
+    ctx.drawImage(surface, left, top);
+    ctx.restore();
+  }
+
   function drawShape(ctx, shape, images) {
     if (shape.kind === "Group") {
+      if (shape.color) {
+        drawColoredGroup(ctx, shape, images);
+        return;
+      }
       for (const child of shape.children) {
         drawShape(ctx, child, images);
       }

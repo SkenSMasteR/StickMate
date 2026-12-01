@@ -46,6 +46,7 @@ import type {
   Blend,
   BoolOp,
   Bone,
+  ColorTransform,
   Effect,
   Easing,
   EasingPresetId,
@@ -911,6 +912,11 @@ function ShapeFields({
 
   if (shape.kind === "Instance") {
     const place = shape.matrix ?? { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+    const color: ColorTransform = shape.color ?? { mult: [1, 1, 1, 1], offset: [0, 0, 0, 0] };
+    const setColor = (part: "mult" | "offset", channel: number, value: number) => {
+      const next = { ...color, [part]: color[part].map((entry, i) => i === channel ? value : entry) };
+      onReplace(index, { ...shape, color: next as ColorTransform });
+    };
     return (
       <>
         <NumberField
@@ -923,6 +929,21 @@ function ShapeFields({
           value={rounded(place.f)}
           onCommit={(f) => onReplace(index, { ...shape, matrix: { ...place, f } })}
         />
+        <details className="col-span-2">
+          <summary className="cursor-pointer text-xs">{t("editor.symbolColor")}</summary>
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            {(["red", "green", "blue", "alpha"] as const).map((channel, i) => (
+              <div key={channel} className="contents">
+                <NumberField label={t(`editor.${channel}Multiplier`)} value={rounded(color.mult[i] * 100)}
+                  min={-1000} max={1000} onCommit={(value) => setColor("mult", i, value / 100)} />
+                <NumberField label={t(`editor.${channel}Offset`)} value={rounded(color.offset[i])}
+                  min={-255} max={255} onCommit={(value) => setColor("offset", i, value)} />
+              </div>
+            ))}
+          </div>
+          <button type="button" className="mt-2 text-xs underline"
+            onClick={() => onReplace(index, { ...shape, color: null })}>{t("editor.resetColor")}</button>
+        </details>
       </>
     );
   }

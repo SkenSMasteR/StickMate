@@ -33,6 +33,9 @@ fn check_transform(t: &Transform) -> Result<(), String> {
 }
 
 fn check_shape(shape: &Shape) -> Result<(), String> {
+    if let Shape::Group { color: Some(color), .. } | Shape::Instance { color: Some(color), .. } = shape {
+        color.validate()?;
+    }
     let point = |p: &Point| p.x.is_finite() && p.y.is_finite();
     let width = |w: f64| w.is_finite() && w >= 0.0;
     let paint = |s: &str| s.len() <= 1024;
@@ -163,7 +166,7 @@ fn check_shape(shape: &Shape) -> Result<(), String> {
                     .as_ref()
                     .map_or(true, |item| validate_gradient(item).is_ok())
         }
-        Shape::Group { children } => {
+        Shape::Group { children, .. } => {
             !children.is_empty() && children.iter().try_for_each(check_shape).is_ok()
         }
         Shape::Figure { figure } => check_figure(figure),
@@ -541,7 +544,7 @@ mod tests {
             | Shape::Text { x, y, .. } => Point { x: *x, y: *y },
             Shape::Stroke { points, .. } => points[0].clone(),
             Shape::Path { nodes, .. } => nodes[0].point.clone(),
-            Shape::Group { children } => anchor(&children[0]),
+            Shape::Group { color: _, children } => anchor(&children[0]),
             Shape::Figure { figure } => Point {
                 x: figure.x,
                 y: figure.y,
@@ -668,6 +671,7 @@ mod tests {
         stage.draw(
             &stage.source.clone(),
             Shape::Instance {
+                color: None,
                 symbol: "y1".to_string(),
                 name: "hero".to_string(),
                 matrix: None,
@@ -684,6 +688,7 @@ mod tests {
         assert_eq!(moved.len(), 1);
         match &moved[0] {
             Shape::Instance {
+                color: _,
                 symbol,
                 name,
                 matrix,

@@ -3,7 +3,7 @@ use std::f64::consts::TAU;
 
 use crate::document::{
     polygon_vertices, shape_gradient, text_block_height, text_block_width, text_lines, Affine,
-    Document, Easing, Gradient, Keyframe, Layer, LoopMode, Point, Scene, Shape, Symbol, SymbolKind,
+    ColorTransform, Document, Easing, Gradient, Keyframe, Layer, LoopMode, Point, Scene, Shape, Symbol, SymbolKind,
     Transform, TextAlign,
 };
 use crate::path::PathNode;
@@ -68,6 +68,7 @@ pub struct XflSymbol {
 }
 
 pub struct XflInstance {
+    pub color: Option<ColorTransform>,
     pub item: String,
     pub kind: &'static str,
     pub label: String,
@@ -690,7 +691,7 @@ fn push_elements(
 ) {
     for shape in shapes {
         match shape {
-            Shape::Group { children } => {
+            Shape::Group { children, .. } => {
                 let mut members = Vec::with_capacity(children.len());
                 push_elements(children, matrix, transform, &mut members, library);
                 if !members.is_empty() {
@@ -803,6 +804,7 @@ fn push_elements(
                 visible,
                 first_frame,
                 looping,
+                color,
             } => {
                 let Some(item) = library.symbol(symbol) else {
                     continue;
@@ -812,6 +814,7 @@ fn push_elements(
                     .map_or_else(|| *matrix, |inner| compose(matrix, inner));
                 let (item_name, kind, label) = (item.name.clone(), item.kind, name.clone());
                 out.push(Element::Instance(XflInstance {
+                    color: color.clone(),
                     item: item_name,
                     kind,
                     label,
@@ -1311,8 +1314,13 @@ fn instance_xml(instance: &XflInstance, indent: &str) -> String {
         flags.push_str(&format!(" firstFrame=\"{}\"", instance.first_frame));
     }
     flags.push_str(&format!(" loop=\"{}\"", instance.looping));
+    let color = instance.color.as_ref().map_or(String::new(), |color| format!(
+        "{indent}     <color><Color redMultiplier=\"{}\" greenMultiplier=\"{}\" blueMultiplier=\"{}\" alphaMultiplier=\"{}\" redOffset=\"{}\" greenOffset=\"{}\" blueOffset=\"{}\" alphaOffset=\"{}\"/></color>\n",
+        color.mult[0], color.mult[1], color.mult[2], color.mult[3],
+        color.offset[0], color.offset[1], color.offset[2], color.offset[3]
+    ));
     format!(
-        "{indent}<DOMSymbolInstance{flags}>\n{indent}     <matrix>\n{indent}          <Matrix a=\"{}\" b=\"{}\" c=\"{}\" d=\"{}\" tx=\"{}\" ty=\"{}\"/>\n{indent}     </matrix>\n{indent}</DOMSymbolInstance>\n",
+        "{indent}<DOMSymbolInstance{flags}>\n{indent}     <matrix>\n{indent}          <Matrix a=\"{}\" b=\"{}\" c=\"{}\" d=\"{}\" tx=\"{}\" ty=\"{}\"/>\n{indent}     </matrix>\n{color}{indent}</DOMSymbolInstance>\n",
         num(instance.matrix.a),
         num(instance.matrix.b),
         num(instance.matrix.c),
@@ -1782,9 +1790,11 @@ mod tests {
     fn nested_groups_keep_member_order_placement_and_tween_on_round_trip() {
         let source = crate::media::data_url("png", &png(20, 10));
         let group = Shape::Group {
+            color: None,
             children: vec![
                 rect(0.0, 0.0, 2.0, 2.0),
                 Shape::Group {
+                    color: None,
                     children: vec![
                         image(4.0, 6.0, 20.0, 10.0, &source),
                         rect(3.0, 3.0, 1.0, 1.0),
@@ -1806,10 +1816,10 @@ mod tests {
         let keys = &imported.doc.scenes[0].layers[0].keys;
         assert!(keys[0].tween);
         assert_eq!(keys[1].frame, 5);
-        let [Shape::Group { children }] = keys[0].shapes.as_slice() else {
+        let [Shape::Group { color: _, children }] = keys[0].shapes.as_slice() else {
             panic!("expected one group on the keyframe");
         };
-        let [Shape::Path { nodes, .. }, Shape::Group { children }] = children.as_slice() else {
+        let [Shape::Path { nodes, .. }, Shape::Group { color: _, children }] = children.as_slice() else {
             panic!("expected a path followed by a nested group");
         };
         assert_eq!(nodes[0].point.x, 10.0);

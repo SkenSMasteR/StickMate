@@ -29,6 +29,7 @@ import type {
   AlignReference,
   Blend,
   Bounds,
+  ColorTransform,
   Document,
   Effect,
   EvalMask,
@@ -506,6 +507,10 @@ function densify(path: Point[], spacing: number): Point[] {
 }
 
 function validateShape(shape: Shape): void {
+  if ((shape.kind === "Group" || shape.kind === "Instance") && shape.color &&
+      [...shape.color.mult, ...shape.color.offset].some((value) => !Number.isFinite(value))) {
+    throw new Error("color transform must be finite");
+  }
   if (shape.kind === "Group") {
     if (shape.children.length === 0) {
       throw new Error("group is empty");
@@ -698,6 +703,7 @@ export function transformShape(
   if (shape.kind === "Group") {
     return {
       kind: "Group",
+      color: shape.color,
       children: shape.children.map((child) => transformShape(child, matrix, sx, sy, rotation))
     };
   }
@@ -1346,6 +1352,17 @@ function mixable(a: Shape, b: Shape): boolean {
   return false;
 }
 
+function mixColorTransform(a: ColorTransform | null | undefined, b: ColorTransform | null | undefined, t: number): ColorTransform | undefined {
+  if (!a && !b) return undefined;
+  const identity: ColorTransform = { mult: [1, 1, 1, 1], offset: [0, 0, 0, 0] };
+  const left = a ?? identity;
+  const right = b ?? identity;
+  return {
+    mult: left.mult.map((value, i) => mix(value, right.mult[i], t)) as ColorTransform["mult"],
+    offset: left.offset.map((value, i) => mix(value, right.offset[i], t)) as ColorTransform["offset"]
+  };
+}
+
 function mixShape(a: Shape, b: Shape, t: number): Shape {
   if (t <= 0) {
     return structuredClone(a);
@@ -1355,11 +1372,12 @@ function mixShape(a: Shape, b: Shape, t: number): Shape {
   }
   if (a.kind === "Instance" && b.kind === "Instance" && a.symbol === b.symbol) {
     const identity = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
-    return { ...a, matrix: mixPlacement(a.matrix ?? identity, b.matrix ?? identity, t) };
+    return { ...a, matrix: mixPlacement(a.matrix ?? identity, b.matrix ?? identity, t), color: mixColorTransform(a.color, b.color, t) };
   }
   if (a.kind === "Group" && b.kind === "Group" && mixable(a, b)) {
     return {
       kind: "Group",
+      color: mixColorTransform(a.color, b.color, t),
       children: a.children.map((child, index) => mixShape(child, b.children[index], t))
     };
   }
@@ -1546,6 +1564,7 @@ function curvedEllipse(shape: Shape, rotation: number): Shape {
   if (shape.kind === "Group") {
     return {
       kind: "Group",
+      color: shape.color,
       children: shape.children.map((child) => curvedEllipse(child, rotation))
     };
   }
@@ -1677,6 +1696,7 @@ function expandShape(
   return [
     {
       kind: "Group",
+      color: shape.color,
       children: symbolShapes(index, local, symbols, book).map(
         (item) => bakeShape(item, matrix) ?? item
       )

@@ -1,6 +1,6 @@
 import { runInThisContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import type { Affine, Document, Keyframe, Layer, Scene, Shape, SymbolDef } from "@/lib/document";
+import type { Affine, ColorTransform, Document, Keyframe, Layer, Scene, Shape, SymbolDef } from "@/lib/document";
 import source from "@/export/runtime.js?raw";
 
 runInThisContext(source);
@@ -172,8 +172,16 @@ function painted(player: Player, frame: number): string[] {
 let log: unknown[][] = [];
 let ids = new Map<HTMLCanvasElement, number>();
 
-function recorder(index: number): CanvasRenderingContext2D {
+function recorder(index: number, canvas: HTMLCanvasElement): CanvasRenderingContext2D {
   const target: Record<string, unknown> = {};
+  target.canvas = canvas;
+  target.getTransform = () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 });
+  target.measureText = (text: string) => ({
+    width: text.length * 20, actualBoundingBoxLeft: 1, actualBoundingBoxRight: text.length * 20,
+    actualBoundingBoxAscent: 2, actualBoundingBoxDescent: 20
+  });
+  target.getImageData = () => ({ data: new Uint8ClampedArray([100, 50, 25, 128]), width: 1, height: 1 });
+  target.putImageData = (pixels: ImageData) => log.push([index, "pixels", ...pixels.data]);
   const methods = [
     "setTransform",
     "clearRect",
@@ -215,7 +223,7 @@ function recorder(index: number): CanvasRenderingContext2D {
     "font",
     "textBaseline"
   ]) {
-    let value: unknown = null;
+    let value: unknown = name === "globalAlpha" ? 1 : null;
     Object.defineProperty(target, name, {
       get: () => value,
       set: (next: unknown) => {
@@ -249,7 +257,7 @@ beforeEach(() => {
       index = ids.size;
       ids.set(this, index);
     }
-    return recorder(index);
+    return recorder(index, this);
   } as unknown as () => CanvasRenderingContext2D);
 });
 
@@ -258,6 +266,47 @@ afterEach(() => {
 });
 
 describe("export runtime", () => {
+  test("renders solid symbol colors without reading back pixels", () => {
+    const shape: Shape = {
+      kind: "Group", children: [dot, dash],
+      color: { mult: [0, 0, 0, 1], offset: [255, 255, 255, 0] }
+    };
+    const { player } = mountPlayer(project({ scenes: [scene("s", [layer("colored", { keys: [key(0, [shape])] })])] }));
+    expect(log.some((call) => call[1] === "pixels")).toBe(false);
+    expect(log.some((call) => call[1] === "set:fillStyle" && call[2] === "rgb(255,255,255)")).toBe(true);
+    player.pause();
+  });
+
+  test("uses measured glyph bounds for symbol color surfaces", () => {
+    const text: Shape = { kind: "Text", x: 10, y: 10, text: "WWW", size: 20, family: "Arial", color: "#ff0000" };
+    const shape: Shape = { kind: "Group", children: [text], color: { mult: [1, 1, 1, 0.5], offset: [0, 0, 0, 0] } };
+    const { player } = mountPlayer(project({ scenes: [scene("s", [layer("colored", { keys: [key(0, [shape])] })])] }));
+    const textDraw = log.find((call) => call[1] === "fillText" && call[2] === "WWW")!;
+    const surface = [...ids].find(([, index]) => index === textDraw[0])![0];
+    expect([surface.width, surface.height]).toEqual([61, 22]);
+    expect(log.some((call) => call[1] === "drawImage" && call[2] === textDraw[0] && call[3] === 9 && call[4] === 8)).toBe(true);
+    player.pause();
+  });
+
+  test("applies symbol color to isolated pixels after drawing its overlapping children", () => {
+    const color: ColorTransform = { mult: [0.5, 1, 0, 0.5], offset: [20, -10, 255, 0] };
+    const payload = project({
+      symbols: [sym("colored", [layer("art", { keys: [key(0, [dot, dash])] })])],
+      scenes: [scene("s", [layer("placed", { keys: [key(0, [place("colored", { color })])] })])]
+    });
+    const { player } = mountPlayer(payload);
+    log = [];
+    player.seek(0);
+    const output = log.filter((call) => call[1] === "pixels");
+    expect(output).toHaveLength(1);
+    expect(output[0].slice(2)).toEqual([70, 40, 255, 64]);
+    const draws = log.filter((call) => call[0] === output[0][0] && call[1] === "rect");
+    expect(draws).toHaveLength(2);
+    const lastDraw = log.map((call) => call[0] === output[0][0] && call[1] === "rect").lastIndexOf(true);
+    expect(lastDraw).toBeLessThan(log.indexOf(output[0]));
+    player.pause();
+  });
+
   test("exposes a global api and a module export without dynamic code", () => {
     expect(typeof StickMate.load).toBe("function");
     expect(source).not.toMatch(/\beval\s*\(|new\s+Function|innerHTML/);

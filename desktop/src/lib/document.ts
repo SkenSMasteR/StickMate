@@ -17,6 +17,11 @@ export type Gradient =
   | { kind: "linear"; angle: number; stops: GradientStop[] }
   | { kind: "radial"; stops: GradientStop[] };
 
+export interface ColorTransform {
+  mult: [number, number, number, number];
+  offset: [number, number, number, number];
+}
+
 export type Shape =
   | { kind: "Stroke"; points: Point[]; color: string; width: number }
   | {
@@ -84,7 +89,7 @@ export type Shape =
       width: number;
       gradient?: Gradient | null;
     }
-  | { kind: "Group"; children: Shape[] }
+  | { kind: "Group"; children: Shape[]; color?: ColorTransform | null }
   | { kind: "Figure"; figure: Figure }
   | {
       kind: "Instance";
@@ -94,6 +99,7 @@ export type Shape =
       visible: boolean;
       firstFrame: number;
       looping: LoopMode;
+      color?: ColorTransform | null;
     };
 
 export type SymbolKind = "graphic" | "movieClip" | "button";
