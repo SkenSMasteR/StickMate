@@ -868,16 +868,20 @@ pub fn export_layers(layers: &[Layer], library: &mut Library) -> Vec<XflLayer> {
             let mut out = export_layer(layer, index, library);
             if layer.folder {
                 out.kind = "folder".to_string();
-            } else if flat
+            } else if layer.mask_provider || !layer.masked && flat
                 .get(index + 1)
                 .is_some_and(|(next, _)| next.masked && !next.folder)
             {
                 out.kind = "mask".to_string();
             }
-            out.parent = match parent {
-                Some(at) => Some(*at),
-                None if layer.masked && index > 0 => Some(index - 1),
-                None => None,
+            let mask_parent = layer.masked.then(|| flat[..index].iter().rposition(|(provider, _)| !provider.masked)).flatten();
+            out.parent = match mask_parent {
+                Some(at) => Some(at),
+                None => match parent {
+                    Some(at) => Some(*at),
+                    None if layer.masked && index > 0 => Some(index - 1),
+                    None => None,
+                },
             };
             out
         })
@@ -1416,6 +1420,7 @@ mod tests {
             blend: crate::document::Blend::Normal,
             effects: Vec::new(),
             masked: false,
+            mask_provider: false,
             length,
             keys,
             folder: false,
@@ -1816,12 +1821,12 @@ mod tests {
     #[test]
     fn nested_groups_keep_member_order_placement_and_tween_on_round_trip() {
         let source = crate::media::data_url("png", &png(20, 10));
-        let group = Shape::Group {
+        let group = Shape::Group { clip: None,
             filters: Vec::new(),
             color: None,
             children: vec![
                 rect(0.0, 0.0, 2.0, 2.0),
-                Shape::Group {
+                Shape::Group { clip: None,
                     filters: Vec::new(),
                     color: None,
                     children: vec![
@@ -1845,10 +1850,10 @@ mod tests {
         let keys = &imported.doc.scenes[0].layers[0].keys;
         assert!(keys[0].tween);
         assert_eq!(keys[1].frame, 5);
-        let [Shape::Group { filters: _, color: _, children }] = keys[0].shapes.as_slice() else {
+        let [Shape::Group { clip: _, filters: _, color: _, children }] = keys[0].shapes.as_slice() else {
             panic!("expected one group on the keyframe");
         };
-        let [Shape::Path { nodes, .. }, Shape::Group { filters: _, color: _, children }] = children.as_slice() else {
+        let [Shape::Path { nodes, .. }, Shape::Group { clip: _, filters: _, color: _, children }] = children.as_slice() else {
             panic!("expected a path followed by a nested group");
         };
         assert_eq!(nodes[0].point.x, 10.0);

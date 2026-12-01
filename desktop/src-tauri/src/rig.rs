@@ -201,7 +201,7 @@ pub fn figure_bounds(figure: &Figure) -> Option<Bounds> {
         });
     }
     for (index, matrix) in art_frames(figure) {
-        let local = crate::document::shape_bounds(&Shape::Group {
+        let local = crate::document::shape_bounds(&Shape::Group { clip: None,
             filters: Vec::new(),
             color: None,
             children: figure.bones[index].art.clone(),
@@ -701,7 +701,7 @@ mod tests {
             align: TextAlign::Left,
             matrix: None,
         });
-        figure.bones[1].art.push(Shape::Group {
+        figure.bones[1].art.push(Shape::Group { clip: None,
             filters: Vec::new(),
             color: None,
             children: vec![rect(0.0, 0.0, 3.0, 3.0)],

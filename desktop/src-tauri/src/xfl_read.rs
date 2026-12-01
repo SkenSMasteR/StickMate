@@ -734,6 +734,7 @@ fn blank_layer(name: &str) -> Layer {
         blend: Blend::Normal,
         effects: Vec::new(),
         masked: false,
+        mask_provider: false,
         length: 1,
         keys: vec![blank_key(0)],
         folder: false,
@@ -777,48 +778,36 @@ fn scene_layers(holder: &Element, media: &Media, notes: &mut Notes) -> Vec<Layer
 }
 
 fn folder_parent(slots: &[Option<Parsed>], index: usize) -> Option<usize> {
-    let at = slots[index].as_ref()?.parent?;
-    if at >= index {
-        return None;
+    let mut at = slots[index].as_ref()?.parent?;
+    let mut before = index;
+    while at < before {
+        let entry = slots[at].as_ref()?;
+        if entry.layer.folder { return Some(at); }
+        if !entry.mask { return None; }
+        before = at;
+        at = entry.parent?;
     }
-    slots[at].as_ref().filter(|entry| entry.layer.folder).map(|_| at)
+    None
 }
 
 fn mask_groups(slots: &[Option<Parsed>], members: &[usize], notes: &mut Notes) -> Vec<usize> {
     let mut out = vec![usize::MAX; slots.len()];
-    let provider = |at: usize| {
-        slots
-            .get(at)
-            .map_or(false, |entry| entry.as_ref().is_some_and(|parsed| parsed.mask))
-    };
+    let provider = |at: usize| slots.get(at).and_then(Option::as_ref).is_some_and(|entry| entry.mask);
     for (position, index) in members.iter().copied().enumerate() {
-        let Some(entry) = slots[index].as_ref() else {
-            continue;
-        };
-        if entry.mask {
-            continue;
-        }
-        let above = if position == 0 {
-            None
-        } else {
-            Some(members[position - 1])
-        };
-        let claimed = above.filter(|at| provider(*at) && out[*at] == usize::MAX);
-        let at = entry
-            .parent
-            .filter(|value| *value < index && provider(*value))
-            .or(claimed);
+        let entry = slots[index].as_ref().unwrap();
+        if entry.mask { continue; }
+        let above = position.checked_sub(1).map(|at| members[at]);
+        let claimed = above.filter(|at| provider(*at));
+        let at = entry.parent.filter(|value| *value < index && provider(*value)).or(claimed);
         match at {
-            Some(at) if out[at] == usize::MAX => out[at] = index,
+            Some(at) if folder_parent(slots, at) == folder_parent(slots, index) => out[index] = at,
             Some(_) => notes.masks += 1,
             None if entry.masked => notes.masks += 1,
             None => {}
         }
     }
     for index in members {
-        if provider(*index) && out[*index] == usize::MAX {
-            notes.masks += 1;
-        }
+        if provider(*index) && !out.contains(index) { notes.masks += 1; }
     }
     out
 }
@@ -841,7 +830,8 @@ fn assembled(
             out.push(layer);
             continue;
         }
-        layer.masked = position > 0 && clipped[members[position - 1]] == *index;
+        layer.masked = position > 0 && members[..position].contains(&clipped[*index]);
+        layer.mask_provider = entry.mask && clipped.contains(index);
         out.push(layer);
     }
     out
@@ -879,6 +869,7 @@ fn parsed(el: &Element, media: &Media, notes: &mut Notes) -> Option<Parsed> {
                 blend: Blend::Normal,
                 effects: Vec::new(),
                 masked: false,
+                mask_provider: false,
                 length: 1,
                 keys: Vec::new(),
                 folder: true,
@@ -917,6 +908,7 @@ fn parsed(el: &Element, media: &Media, notes: &mut Notes) -> Option<Parsed> {
             blend: Blend::Normal,
             effects: Vec::new(),
             masked: false,
+            mask_provider: false,
             length,
             keys,
             folder: false,
@@ -1042,7 +1034,7 @@ fn elements(holder: &Element, parent: &Affine, media: &Media, notes: &mut Notes)
                     let place = local.map_or(*parent, |m| xfl::compose(parent, &m));
                     let children = elements(members, &place, media, notes);
                     if !children.is_empty() {
-                        out.push(Shape::Group { children, color: None, filters: Vec::new() });
+                        out.push(Shape::Group { clip: None, children, color: None, filters: Vec::new() });
                     }
                 }
             }
@@ -1912,6 +1904,7 @@ mod tests {
                     blend: Blend::Normal,
                     effects: Vec::new(),
                     masked: false,
+                    mask_provider: false,
                     length: 1,
                     keys: vec![Keyframe {
                         frame: 0,
@@ -1970,8 +1963,8 @@ mod tests {
             bitmap(""), bitmap("<matrix><Matrix/></matrix>"),
         );
         let shapes = placed(&format!("<DOMGroup>{shift}<members>{path}{nested}</members></DOMGroup>"));
-        let [Shape::Group { filters: _, color: _, children }] = shapes.as_slice() else { panic!("outer group") };
-        let [Shape::Path { nodes, .. }, Shape::Group { filters: _, color: _, children }] = children.as_slice() else { panic!("path and nested group") };
+        let [Shape::Group { clip: _, filters: _, color: _, children }] = shapes.as_slice() else { panic!("outer group") };
+        let [Shape::Path { nodes, .. }, Shape::Group { clip: _, filters: _, color: _, children }] = children.as_slice() else { panic!("path and nested group") };
         assert_eq!(nodes[0].point, Point { x: 4.0, y: 5.0 });
         let [Shape::Bitmap { x, y, w, h, .. }, Shape::Bitmap { x: ix, y: iy, w: iw, h: ih, .. }] = children.as_slice() else { panic!("bitmap members") };
         assert_eq!((*x, *y, *w, *h), (12.0, 14.0, 80.0, 60.0));
@@ -2587,9 +2580,9 @@ mod tests {
         let scene = &import.doc.scenes[0].id;
         let first = import.doc.evaluate(scene, 0).expect("first");
         let next = import.doc.evaluate(scene, 1).expect("next");
-        let [Shape::Group { filters: _, color: _, children }] = first.layers[0].shapes.as_slice() else { panic!("instance") };
+        let [Shape::Group { clip: _, filters: _, color: _, children }] = first.layers[0].shapes.as_slice() else { panic!("instance") };
         assert!(children.is_empty());
-        let [Shape::Group { filters: _, color: _, children }] = next.layers[0].shapes.as_slice() else { panic!("instance") };
+        let [Shape::Group { clip: _, filters: _, color: _, children }] = next.layers[0].shapes.as_slice() else { panic!("instance") };
         assert!(!children.is_empty());
     }
 
@@ -2850,7 +2843,7 @@ mod tests {
     }
 
     #[test]
-    fn extra_layers_behind_one_mask_are_reported() {
+    fn one_mask_clips_multiple_layers_and_round_trips() {
         let layers = format!(
             "{}{}{}{}",
             holder("Clip", "layerType=\"mask\""),
@@ -2861,11 +2854,17 @@ mod tests {
         let import = parse(&stage_xml(&layers), "Imported", &[]).expect("parse");
         let scene = &import.doc.scenes[0];
         assert!(scene.layers[1].masked);
-        assert!(!scene.layers[2].masked);
-        assert_eq!(
-            import.notes,
-            vec!["1 mask layer was imported as a plain layer".to_string()]
-        );
+        assert!(scene.layers[0].mask_provider);
+        assert!(scene.layers[2].masked);
+        assert!(import.notes.is_empty());
+        let frame = import.doc.evaluate(&scene.id, 0).expect("evaluate");
+        assert_eq!(frame.layers.len(), 3);
+        assert!(frame.layers[0].mask.is_some() && frame.layers[1].mask.is_some());
+        let (xml, members) = xfl::export_package(&import.doc);
+        let restored = parse(&xml, "Restored", &members).expect("restore");
+        assert!(restored.notes.is_empty());
+        let layers = &restored.doc.scenes[0].layers;
+        assert!(layers[0].mask_provider && layers[1].masked && layers[2].masked);
     }
 
     #[test]
@@ -3238,6 +3237,7 @@ mod tests {
                     blend: Blend::Normal,
                     effects: Vec::new(),
                     masked: false,
+                    mask_provider: false,
                     length: 6,
                     keys: vec![
                         Keyframe {

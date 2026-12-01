@@ -271,6 +271,21 @@ afterEach(() => {
 });
 
 describe("export runtime", () => {
+  test("shared symbol masks use isolated surfaces and blank mask frames hide artwork", () => {
+    const mask = layer("mask", { maskProvider: true, length: 2,
+      keys: [key(0, [{ ...dot, fill: "#000000" }]), key(1, [])] });
+    const front = layer("front", { masked: true, keys: [key(0, [dot])] });
+    const back = layer("back", { masked: true, keys: [key(0, [dash])] });
+    const { player } = mountPlayer(project({ symbols: [sym("masked", [mask, front, back])],
+      scenes: [scene("s", [layer("art", { keys: [key(0, [place("masked")])] })])] }));
+    expect(boxes(player, 0)).toHaveLength(4);
+    const rectangles = log.filter((call) => call[1] === "rect");
+    expect(rectangles.every((call) => Number(call[0]) > 2)).toBe(true);
+    expect(boxes(player, 1)).toEqual([]);
+    expect(boxes(player, 2)).toEqual([]);
+    player.pause();
+  });
+
   test("directional blur preserves premultiplied colors at transparent edges", () => {
     filterPixelSource = (width, height) => {
       expect([width, height]).toEqual([3, 5]);

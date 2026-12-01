@@ -169,8 +169,9 @@ fn check_shape(shape: &Shape) -> Result<(), String> {
                     .as_ref()
                     .map_or(true, |item| validate_gradient(item).is_ok())
         }
-        Shape::Group { children, .. } => {
+        Shape::Group { children, clip, .. } => {
             !children.is_empty() && children.iter().try_for_each(check_shape).is_ok()
+                && clip.as_ref().map_or(true, |shapes| shapes.iter().try_for_each(check_shape).is_ok())
         }
         Shape::Figure { figure } => check_figure(figure),
         Shape::Instance {
@@ -547,7 +548,7 @@ mod tests {
             | Shape::Text { x, y, .. } => Point { x: *x, y: *y },
             Shape::Stroke { points, .. } => points[0].clone(),
             Shape::Path { nodes, .. } => nodes[0].point.clone(),
-            Shape::Group { filters: _, color: _, children } => anchor(&children[0]),
+            Shape::Group { clip: _, filters: _, color: _, children } => anchor(&children[0]),
             Shape::Figure { figure } => Point {
                 x: figure.x,
                 y: figure.y,

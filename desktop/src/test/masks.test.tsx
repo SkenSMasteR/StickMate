@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { emit } from "@tauri-apps/api/event";
 import en from "@/i18n/en.json";
 import {
   docAddLayer,
@@ -97,6 +98,39 @@ async function showHistory(): Promise<void> {
 }
 
 describe("layer mask engine", () => {
+  test("shared masks survive symbol expansion, transforms and blank frames", async () => {
+    const { doc } = await renderEditor();
+    const layer = state(doc.id).doc.scenes[0].layers[0];
+    const mask: Layer = { ...structuredClone(layer), id: "mask", maskProvider: true, length: 2,
+      keys: [{ ...layer.keys[0], shapes: [box(10)] }, { ...layer.keys[0], frame: 1, shapes: [] }] };
+    const front: Layer = { ...structuredClone(layer), id: "front", masked: true, length: 3,
+      keys: [{ ...layer.keys[0], shapes: [box(0)] }] };
+    const back: Layer = { ...structuredClone(front), id: "back" };
+    state(doc.id).doc.symbols = [{ id: "masked", name: "Masked", kind: "graphic", layers: [mask, front, back] }];
+    layer.length = 3;
+    layer.keys[0].shapes = [{ kind: "Instance", symbol: "masked", name: "", visible: true,
+      firstFrame: 0, looping: "loop", matrix: { a: 2, b: 0, c: 0, d: 2, e: 20, f: 0 } }];
+    await act(async () => { await emit("editor-open", doc.id); });
+    await waitFor(() => expect(getCanvas().querySelectorAll("mask")).toHaveLength(2));
+    for (let frame = 0; frame < 3; frame += 1) {
+      const evaluated = (await docEvaluate(doc.id, sceneOf(doc.id), frame, frame))[0];
+      const group = evaluated.layers[0].shapes[0];
+      expect(group.kind).toBe("Group");
+      if (group.kind !== "Group") throw new Error("placement");
+      expect(group.children).toHaveLength(2);
+      for (const child of group.children) {
+        if (child.kind !== "Group") throw new Error("clipped artwork");
+        expect(child.clip).toEqual(frame === 0 ? [{ ...box(40), y: 20, w: 80, h: 80 }] : []);
+        expect(child.children).toEqual([{ ...box(20), y: 20, w: 80, h: 80 }]);
+      }
+    }
+    mask.visible = false;
+    const evaluated = (await docEvaluate(doc.id, sceneOf(doc.id), 0, 0))[0];
+    const group = evaluated.layers[0].shapes[0];
+    if (group.kind !== "Group") throw new Error("placement");
+    expect(group.children.every((child) => child.kind === "Group" && child.clip?.length === 0)).toBe(true);
+  });
+
   test("clipping round-trips and undo restores the previous state", async () => {
     installBackend("editor");
     const doc = await docNew("Test", 800, 600, 24, "#ffffff");
@@ -250,17 +284,18 @@ describe("layer mask controls", () => {
     await click(toggles()[1]!);
     expect(flags(doc.id)).toEqual([false, true]);
     expect(toggles()[1]!.getAttribute("aria-pressed")).toBe("true");
-    const clipped = getCanvas().querySelector("[clip-path]") as HTMLElement;
-    expect(clipped.getAttribute("clip-path")).toBe(
+    const clipped = getCanvas().querySelector("[mask]") as HTMLElement;
+    expect(clipped.getAttribute("mask")).toBe(
       `url(#clip-${layersOf(doc.id)[1]!.id})`
     );
-    const clipPath = getCanvas().querySelector("clipPath")!;
-    expect(clipPath.getAttribute("clipPathUnits")).toBe("userSpaceOnUse");
-    expect(clipPath.querySelectorAll("rect")).toHaveLength(1);
+    const mask = getCanvas().querySelector("mask")!;
+    expect(mask.getAttribute("maskUnits")).toBe("userSpaceOnUse");
+    expect(mask.getAttribute("maskContentUnits")).toBe("userSpaceOnUse");
+    expect(mask.querySelectorAll("rect")).toHaveLength(1);
     await click(toggles()[1]!);
     expect(flags(doc.id)).toEqual([false, false]);
-    expect(getCanvas().querySelector("[clip-path]")).toBeNull();
-    expect(getCanvas().querySelector("clipPath")).toBeNull();
+    expect(getCanvas().querySelector("[mask]")).toBeNull();
+    expect(getCanvas().querySelector("mask")).toBeNull();
   });
 
   test("keyboard undo releases the clip", async () => {
@@ -272,10 +307,10 @@ describe("layer mask controls", () => {
     await press("z", { ctrlKey: true });
     expect(flags(doc.id)).toEqual([false, false]);
     expect(toggles()[1]!.getAttribute("aria-pressed")).toBe("false");
-    expect(getCanvas().querySelector("clipPath")).toBeNull();
+    expect(getCanvas().querySelector("mask")).toBeNull();
     await press("z", { ctrlKey: true, shiftKey: true });
     expect(flags(doc.id)).toEqual([false, true]);
-    expect(getCanvas().querySelector("clipPath")).toBeTruthy();
+    expect(getCanvas().querySelector("mask")).toBeTruthy();
   });
 
   test("the palette command clips the chosen layer", async () => {
@@ -308,7 +343,7 @@ describe("layer mask controls", () => {
       fireEvent.click(within(form).getByRole("button", { name: en["palette.run"] }));
     });
     await waitFor(() => expect(flags(doc.id)).toEqual([false, true]));
-    expect(getCanvas().querySelector("clipPath")).toBeTruthy();
+    expect(getCanvas().querySelector("mask")).toBeTruthy();
   });
 
   test("the history panel names the mask step", async () => {

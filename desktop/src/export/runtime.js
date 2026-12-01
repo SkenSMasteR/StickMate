@@ -457,6 +457,7 @@
       return {
         kind: "Group",
         color: mixColorTransform(a.color, b.color, t),
+        clip: a.clip,
         filters: mixSymbolFilters(a.filters, b.filters, t),
         children: a.children.map((child, index) => mixShape(child, b.children[index], t))
       };
@@ -648,6 +649,7 @@
       return {
         kind: "Group",
         color: shape.color,
+        clip: shape.clip?.map((child) => transformShape(child, matrix, sx, sy, rotation)),
         filters: shape.filters,
         children: shape.children.map(function (child) {
           return transformShape(child, matrix, sx, sy, rotation);
@@ -811,6 +813,7 @@
       return {
         kind: "Group",
         color: shape.color,
+        clip: shape.clip?.map((child) => curvedEllipse(child, rotation)),
         filters: shape.filters,
         children: shape.children.map(function (child) {
           return curvedEllipse(child, rotation);
@@ -940,7 +943,7 @@
   function expandShape(shape, elapsed, symbols, book) {
     if (shape.kind === "Group") {
       return [
-        { kind: "Group", color: shape.color, filters: shape.filters, children: expandShapes(shape.children, elapsed, symbols, book) }
+        { kind: "Group", color: shape.color, clip: shape.clip ? expandShapes(shape.clip, elapsed, symbols, book) : shape.clip, filters: shape.filters, children: expandShapes(shape.children, elapsed, symbols, book) }
       ];
     }
     if (shape.kind !== "Instance") {
@@ -994,9 +997,27 @@
     return out.slice();
   }
 
+  function maskProvider(layers, position) {
+    if (position === 0) return undefined;
+    let at = position - 1;
+    while (at >= 0 && layers[at].masked) at -= 1;
+    const provider = layers[at];
+    return provider && !provider.folder && (provider.maskProvider || !layers[position - 1].masked) ? provider : undefined;
+  }
+
+  function layerMask(layers, position, frame, symbols, book) {
+    if (!layers[position].masked) return null;
+    const provider = maskProvider(layers, position);
+    return maskFrom(provider, frame, symbols, book) || (provider?.maskProvider ? {
+      transform: { x: 0, y: 0, rotation: 0, scale: 1, opacity: 1 }, shapes: []
+    } : null);
+  }
+
   function symbolLayers(layers, frame, opacity, symbols, book) {
     const out = [];
-    for (const layer of [...layers].reverse()) {
+    for (let position = layers.length - 1; position >= 0; position -= 1) {
+      const layer = layers[position];
+      if (layer.maskProvider) continue;
       if (layer.folder) {
         if (layer.visible) {
           out.push(...symbolLayers(layer.children, frame, opacity * layer.opacity, symbols, book));
@@ -1010,9 +1031,13 @@
       const ink = clamp(opacity * item.opacity, 0, 1);
       const elapsed = Math.max(0, frame - heldFrame(layer, frame));
       const place = layerMatrix(item.transform);
-      for (const shape of expandShapes(item.shapes, elapsed, symbols, book)) {
-        const baked = bakeShape(shape, place);
-        out.push(tintShape(baked ? baked : shape, ink));
+      const children = expandShapes(item.shapes, elapsed, symbols, book).map((shape) => tintShape(bakeShape(shape, place) || shape, ink));
+      const mask = layerMask(layers, position, frame, symbols, book);
+      if (mask) {
+        const matrix = layerMatrix(mask.transform);
+        out.push({ kind: "Group", children, clip: mask.shapes.map((shape) => bakeShape(shape, matrix) || shape) });
+      } else {
+        out.push(...children);
       }
     }
     return out;
@@ -1099,6 +1124,7 @@
   function evaluateLayers(layers, frame, symbols, book) {
     const evaluated = [];
     layers.forEach((layer, position) => {
+      if (layer.maskProvider) return;
       const result = layer.folder
         ? evaluateFolder(layer, frame, symbols, book)
         : evaluateLayer(layer, frame);
@@ -1109,9 +1135,7 @@
         const elapsed = Math.max(0, frame - heldFrame(layer, frame));
         result.shapes = expandShapes(result.shapes, elapsed, symbols, book);
       }
-      if (layer.masked && position > 0) {
-        result.mask = maskFrom(layers[position - 1], frame, symbols, book);
-      }
+      result.mask = layerMask(layers, position, frame, symbols, book);
       evaluated.push(result);
     });
     return evaluated;
@@ -1531,8 +1555,53 @@
     ctx.restore();
   }
 
+  const clipSurfaces = new WeakMap();
+
+  function drawClippedGroup(ctx, shape, images, stageScale) {
+    if (!shape.clip.length) return;
+    const bounds = devicePaintBounds(shape, ctx.getTransform(), ctx, stageScale);
+    if (!bounds) return;
+    const left = Math.max(0, Math.floor(bounds.x));
+    const top = Math.max(0, Math.floor(bounds.y));
+    const width = Math.min(ctx.canvas.width, Math.ceil(bounds.x + bounds.w)) - left;
+    const height = Math.min(ctx.canvas.height, Math.ceil(bounds.y + bounds.h)) - top;
+    if (width <= 0 || height <= 0) return;
+    let surfaces = clipSurfaces.get(ctx.canvas);
+    if (!surfaces) {
+      surfaces = [document.createElement("canvas"), document.createElement("canvas")];
+      clipSurfaces.set(ctx.canvas, surfaces);
+    }
+    const matrix = ctx.getTransform();
+    for (const surface of surfaces) {
+      if (surface.width !== width) surface.width = width;
+      if (surface.height !== height) surface.height = height;
+      const target = surface.getContext("2d");
+      target.setTransform(1, 0, 0, 1, 0, 0);
+      target.globalAlpha = 1;
+      target.globalCompositeOperation = "source-over";
+      target.clearRect(0, 0, width, height);
+      target.setTransform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e - left, matrix.f - top);
+    }
+    const target = surfaces[0].getContext("2d");
+    const mask = surfaces[1].getContext("2d");
+    drawShape(target, { ...shape, clip: null }, images, stageScale);
+    for (const item of shape.clip) drawShape(mask, item, images, stageScale);
+    target.setTransform(1, 0, 0, 1, 0, 0);
+    target.globalCompositeOperation = "destination-in";
+    target.drawImage(surfaces[1], 0, 0);
+    target.globalCompositeOperation = "source-over";
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(surfaces[0], left, top);
+    ctx.restore();
+  }
+
   function drawShape(ctx, shape, images, stageScale = 1) {
     if (shape.kind === "Group") {
+      if (shape.clip) {
+        drawClippedGroup(ctx, shape, images, stageScale);
+        return;
+      }
       if (shape.color || shape.filters?.some((filter) => filter.enabled !== false)) {
         drawStyledGroup(ctx, shape, images, stageScale);
         return;

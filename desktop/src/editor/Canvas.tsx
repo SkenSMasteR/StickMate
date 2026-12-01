@@ -589,6 +589,12 @@ function ShapeNode({
       <ShapeNode key={index} shape={child} uid={`${uid}-${index}`}
         interactive={false} cursor={cursor} selected={false} onDown={() => undefined} />
     ));
+    const clipId = `${colorId}-mask`;
+    const content = <>{styled && <SymbolFilterDefs id={colorId} color={color} filters={filters} bounds={filterBox} stageScale={filterScale} />}
+      {styled ? <g ref={colorContent} data-color-content filter={`url(#${colorId})`}
+        transform={`matrix(${[inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f].join(" ")})`}>
+        <g data-color-content transform={`matrix(${[filterFrame.a, filterFrame.b, filterFrame.c, filterFrame.d, filterFrame.e, filterFrame.f].join(" ")})`}>{children}</g>
+      </g> : children}</>;
     return (
       <g
         data-group
@@ -607,11 +613,14 @@ function ShapeNode({
             strokeWidth={12}
           />
         )}
-        {styled && <SymbolFilterDefs id={colorId} color={color} filters={filters} bounds={filterBox} stageScale={filterScale} />}
-        {styled ? <g ref={colorContent} data-color-content filter={`url(#${colorId})`}
-          transform={`matrix(${[inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f].join(" ")})`}>
-          <g data-color-content transform={`matrix(${[filterFrame.a, filterFrame.b, filterFrame.c, filterFrame.d, filterFrame.e, filterFrame.f].join(" ")})`}>{children}</g>
-        </g> : children}
+        {shape.clip ? <>
+          <defs><mask id={clipId} maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" style={{ maskType: "alpha" }}
+            x={filterBox.x - 1} y={filterBox.y - 1} width={filterBox.w + 2} height={filterBox.h + 2}>
+            {shape.clip.map((child, index) => <ShapeNode key={index} shape={child} uid={`${uid}-mask-${index}`}
+              interactive={false} cursor={cursor} selected={false} onDown={() => undefined} />)}
+          </mask></defs>
+          <g mask={`url(#${clipId})`}>{content}</g>
+        </> : content}
         {outline}
       </g>
     );
@@ -770,11 +779,14 @@ function LayerContent({
   if (!evaluated.mask || !clipId) {
     return body;
   }
+  const localMaskBounds = effectBounds({ kind: "Group", children: evaluated.mask.shapes });
+  const maskBounds = mapBounds(localMaskBounds, evaluated.mask.transform);
   return (
-    <g clipPath={`url(#${clipId})`}>
+    <g mask={`url(#${clipId})`}>
       {body}
       <defs>
-        <clipPath id={clipId} clipPathUnits="userSpaceOnUse">
+        <mask id={clipId} data-layer-mask maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" style={{ maskType: "alpha" }}
+          x={maskBounds.x - 1} y={maskBounds.y - 1} width={maskBounds.w + 2} height={maskBounds.h + 2}>
           <g
             transform={`translate(${evaluated.mask.transform.x} ${evaluated.mask.transform.y}) rotate(${evaluated.mask.transform.rotation}) scale(${evaluated.mask.transform.scale})`}
           >
@@ -790,7 +802,7 @@ function LayerContent({
               />
             ))}
           </g>
-        </clipPath>
+        </mask>
       </defs>
     </g>
   );

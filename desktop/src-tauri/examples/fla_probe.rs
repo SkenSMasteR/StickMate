@@ -46,7 +46,7 @@ impl Metrics {
         for layer in layers {
             self.layers += 1;
             self.effects += layer.effects.len();
-            self.masks += usize::from(layer.masked);
+            self.masks += usize::from(layer.mask_provider);
             self.folders += usize::from(layer.folder);
             self.keys_of(&layer.keys);
             self.layers_of(&layer.children);

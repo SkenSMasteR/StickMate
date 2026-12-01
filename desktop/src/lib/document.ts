@@ -112,7 +112,7 @@ export type Shape =
       width: number;
       gradient?: Gradient | null;
     }
-  | { kind: "Group"; children: Shape[]; color?: ColorTransform | null; filters?: SymbolFilter[] }
+  | { kind: "Group"; children: Shape[]; clip?: Shape[] | null; color?: ColorTransform | null; filters?: SymbolFilter[] }
   | { kind: "Figure"; figure: Figure }
   | {
       kind: "Instance";
@@ -1041,6 +1041,7 @@ export interface Layer {
   blend: Blend;
   effects: Effect[];
   masked: boolean;
+  maskProvider?: boolean;
   length: number;
   keys: Keyframe[];
   folder: boolean;

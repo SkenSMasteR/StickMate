@@ -1103,7 +1103,7 @@ function fromSvgGroup(wrapper: SVGGElement): NormalLayer {
   }
   const painted = shapes;
   let mask: NormalMask | null = null;
-  const clip = wrapper.querySelector("clipPath");
+  const clip = wrapper.querySelector("mask");
   if (clip) {
     const clipInner = clip.querySelector<SVGGElement>("g[transform]");
     if (!clipInner) {
@@ -1917,7 +1917,7 @@ describe("editor and export renderer conformance", () => {
     );
     expect(painted.map((shape) => shape.kind)).toEqual(["Rect", "Polygon", "Path"]);
     const defs = Array.from(svg.querySelectorAll("[gradientUnits]")).filter(
-      (def) => !def.closest("clipPath")
+      (def) => !def.closest("mask")
     );
     expect(defs.map((def) => def.getAttribute("gradientUnits"))).toEqual(
       expected.flatMap((layer) =>

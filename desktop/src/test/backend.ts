@@ -104,7 +104,7 @@ function maskFrom(
 
 function validateLayerMasks(layers: Layer[]): void {
   for (let index = 1; index < layers.length; index += 1) {
-    const clipped = layers[index - 1].masked || layers[index - 1].folder;
+    const clipped = !maskProvider(layers, index);
     if (layers[index].folder || (layers[index].masked && clipped)) {
       layers[index].masked = false;
     }
@@ -529,6 +529,7 @@ function validateShape(shape: Shape): void {
     for (const child of shape.children) {
       validateShape(child);
     }
+    for (const child of shape.clip ?? []) validateShape(child);
     return;
   }
   if (shape.kind === "Figure") {
@@ -715,6 +716,7 @@ export function transformShape(
     return {
       kind: "Group",
       color: shape.color,
+      clip: shape.clip?.map((child) => transformShape(child, matrix, sx, sy, rotation)),
       filters: shape.filters,
       children: shape.children.map((child) => transformShape(child, matrix, sx, sy, rotation))
     };
@@ -1108,7 +1110,7 @@ function setLayerMask(layers: Layer[], layerId: string, masked: boolean): void {
         if (index === 0) {
           throw new Error("the top layer cannot be clipped");
         }
-        if (layers[index - 1].masked) {
+        if (layers[index - 1].masked && !maskProvider(layers, index)) {
           throw new Error("a mask layer cannot itself be clipped");
         }
         if (layers[index - 1].folder) {
@@ -1411,6 +1413,7 @@ function mixShape(a: Shape, b: Shape, t: number): Shape {
     return {
       kind: "Group",
       color: mixColorTransform(a.color, b.color, t),
+      clip: a.clip,
       filters: mixSymbolFilters(a.filters, b.filters, t),
       children: a.children.map((child, index) => mixShape(child, b.children[index], t))
     };
@@ -1599,6 +1602,7 @@ function curvedEllipse(shape: Shape, rotation: number): Shape {
     return {
       kind: "Group",
       color: shape.color,
+      clip: shape.clip?.map((child) => curvedEllipse(child, rotation)),
       filters: shape.filters,
       children: shape.children.map((child) => curvedEllipse(child, rotation))
     };
@@ -1709,7 +1713,7 @@ function expandShape(
   book: Map<string, Shape[]>
 ): Shape[] {
   if (shape.kind === "Group") {
-    return [{ ...shape, children: expandShapes(shape.children, elapsed, symbols, book) }];
+    return [{ ...shape, clip: shape.clip?.length ? expandShapes(shape.clip, elapsed, symbols, book) : shape.clip, children: expandShapes(shape.children, elapsed, symbols, book) }];
   }
   if (shape.kind !== "Instance") {
     return [structuredClone(shape)];
@@ -1761,6 +1765,22 @@ function symbolShapes(
   return [...out];
 }
 
+function maskProvider(layers: Layer[], position: number): Layer | undefined {
+  if (position === 0) return undefined;
+  let at = position - 1;
+  while (at >= 0 && layers[at].masked) at -= 1;
+  const provider = layers[at];
+  return provider && !provider.folder && (provider.maskProvider || !layers[position - 1].masked) ? provider : undefined;
+}
+
+function layerMask(layers: Layer[], position: number, frame: number, symbols: SymbolDef[], book: Map<string, Shape[]>): EvalMask | null {
+  if (!layers[position].masked) return null;
+  const provider = maskProvider(layers, position);
+  return maskFrom(provider, frame, symbols, book) || (provider?.maskProvider ? {
+    transform: { x: 0, y: 0, rotation: 0, scale: 1, opacity: 1 }, shapes: []
+  } : null);
+}
+
 function symbolLayers(
   layers: Layer[],
   frame: number,
@@ -1769,7 +1789,9 @@ function symbolLayers(
   book: Map<string, Shape[]>
 ): Shape[] {
   const out: Shape[] = [];
-  for (const layer of [...layers].reverse()) {
+  for (let position = layers.length - 1; position >= 0; position -= 1) {
+    const layer = layers[position];
+    if (layer.maskProvider) continue;
     if (layer.folder) {
       if (layer.visible) {
         out.push(...symbolLayers(layer.children, frame, opacity * layer.opacity, symbols, book));
@@ -1783,8 +1805,13 @@ function symbolLayers(
     const ink = Math.min(1, Math.max(0, opacity * item.opacity));
     const elapsed = Math.max(0, frame - heldFrame(layer, frame));
     const place = layerMatrix(item.transform);
-    for (const shape of expandShapes(item.shapes, elapsed, symbols, book)) {
-      out.push(tintShape(bakeShape(shape, place) ?? shape, ink));
+    const children = expandShapes(item.shapes, elapsed, symbols, book).map((shape) => tintShape(bakeShape(shape, place) ?? shape, ink));
+    const mask = layerMask(layers, position, frame, symbols, book);
+    if (mask) {
+      const matrix = layerMatrix(mask.transform);
+      out.push({ kind: "Group", children, clip: mask.shapes.map((shape) => bakeShape(shape, matrix) ?? shape) });
+    } else {
+      out.push(...children);
     }
   }
   return out;
@@ -1862,6 +1889,7 @@ function evaluateLayers(
 ): EvalLayer[] {
   const evaluated: EvalLayer[] = [];
   layers.forEach((item, position) => {
+    if (item.maskProvider) return;
     const evaluatedLayer = item.folder
       ? evaluateFolder(item, frame, symbols, book)
       : evaluateLayer(item, frame);
@@ -1872,9 +1900,7 @@ function evaluateLayers(
       const elapsed = Math.max(0, frame - heldFrame(item, frame));
       evaluatedLayer.shapes = expandShapes(evaluatedLayer.shapes, elapsed, symbols, book);
     }
-    if (item.masked && position > 0) {
-      evaluatedLayer.mask = maskFrom(layers[position - 1], frame, symbols, book);
-    }
+    evaluatedLayer.mask = layerMask(layers, position, frame, symbols, book);
     evaluated.push(evaluatedLayer);
   });
   return evaluated;
