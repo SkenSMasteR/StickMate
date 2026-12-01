@@ -198,7 +198,6 @@ fn gradients_mixable(a: Option<&Gradient>, b: Option<&Gradient>) -> bool {
         (Some(left), Some(right)) => {
             std::mem::discriminant(left) == std::mem::discriminant(right)
                 && left.stops().len() == right.stops().len()
-                && left.space().is_some() == right.space().is_some()
         }
         _ => false,
     }
@@ -2693,6 +2692,20 @@ fn mix_shape(a: &Shape, b: &Shape, t: f64) -> Shape {
     }
     if t >= 1.0 {
         return b.clone();
+    }
+    if let (Some(left), Some(right)) = (shape_gradient(a), shape_gradient(b)) {
+        if left.space().is_some() != right.space().is_some() && gradients_mixable(Some(left), Some(right)) {
+            let mapped = |shape: &Shape, gradient: &Gradient| {
+                let paint = crate::xfl::mapped_gradient(gradient, shape);
+                let mut shape = shape.clone();
+                match &mut shape {
+                    Shape::Rect { gradient, .. } | Shape::Ellipse { gradient, .. } | Shape::Polygon { gradient, .. } | Shape::Path { gradient, .. } => *gradient = Some(paint),
+                    _ => {},
+                }
+                shape
+            };
+            return mix_shape(&mapped(a, left), &mapped(b, right), t);
+        }
     }
     match (a, b) {
         (
@@ -10643,6 +10656,21 @@ mod tests {
         invalid.space_mut().as_mut().unwrap().matrix.a = f64::NAN;
         assert_eq!(validate_gradient(&invalid), Err("gradient placement is invalid".into()));
         assert_eq!(gradient.space().unwrap().matrix.a, 20.0);
+    }
+
+    #[test]
+    fn default_gradient_placement_tweens_into_an_explicit_placement() {
+        let start = filled_rect(0.0, Some(Gradient::Radial { stops: stops(&[(0.0, "#ff0000"), (1.0, "#0000ff")]), space: None }));
+        let mut end = start.clone();
+        let paint = match &mut end { Shape::Rect { gradient: Some(gradient), .. } => gradient, _ => panic!("gradient") };
+        *paint.space_mut() = Some(GradientSpace { matrix: Affine { a: 50.0, b: 0.0, c: 0.0, d: 25.0, e: 100.0, f: 80.0 }, spread: GradientSpread::Pad, focal: 0.6 });
+        let default = crate::xfl::mapped_gradient(shape_gradient(&start).unwrap(), &start);
+        let expected = mix_affine(&default.space().unwrap().matrix, &paint.space().unwrap().matrix, 0.5);
+        let middle = mix_shape(&start, &end, 0.5);
+        let space = shape_gradient(&middle).unwrap().space().unwrap();
+        assert_eq!(space.matrix, expected);
+        assert_eq!(space.focal, 0.3);
+        assert!(shape_gradient(&start).unwrap().space().is_none());
     }
 
     #[test]

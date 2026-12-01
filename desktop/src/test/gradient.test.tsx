@@ -131,6 +131,19 @@ async function openWith(shape: Extract<Shape, { kind: "Rect" }>): Promise<Docume
 }
 
 describe("gradient engine", () => {
+  test("a default radial fill tweens smoothly into an explicit fill placement", async () => {
+    installBackend("editor");
+    const doc = await docNew("Test", 800, 600, 24, "#ffffff");
+    const { scene, layer } = slots(doc.id);
+    const start = radial([[0, "#ff0000"], [1, "#0000ff"]]);
+    await docDraw(doc.id, scene, layer, 0, rect(start));
+    await docKeyframe(doc.id, scene, layer, 2, true);
+    await docDraw(doc.id, scene, layer, 2, rect({ ...start, space: { matrix: { a: 50, b: 0, c: 0, d: 25, e: 160, f: 135 }, spread: "pad", focal: 0.6 } }));
+    await docSetTween(doc.id, scene, layer, 0, true);
+    const frames = await docEvaluate(doc.id, scene, 0, 2);
+    expect(gradient(frames[1].layers[0].shapes[0]).space).toMatchObject({ matrix: { a: 37.5, d: 25, e: 140, f: 135 }, focal: 0.3 });
+    expect(gradient(frames[0].layers[0].shapes[0]).space).toBeUndefined();
+  });
   test("keeps a gradient through draw and replace", async () => {
     installBackend("editor");
     const doc = await docNew("Test", 800, 600, 24, "#ffffff");

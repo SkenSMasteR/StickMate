@@ -1305,7 +1305,7 @@ fn shape_xml(shape: &XflShape, indent: &str) -> String {
     out
 }
 
-fn mapped_gradient(gradient: &Gradient, shape: &Shape) -> Gradient {
+pub(crate) fn mapped_gradient(gradient: &Gradient, shape: &Shape) -> Gradient {
     if gradient.space().is_some() { return gradient.clone(); }
     let mut bounds = crate::document::shape_bounds(shape);
     if let Shape::Path { nodes, .. } = shape {
@@ -1335,7 +1335,8 @@ fn gradient_fill(gradient: &Gradient) -> String {
         let m = space.matrix;
         let kind = if matches!(gradient, Gradient::Linear { .. }) { "LinearGradient" } else { "RadialGradient" };
         let spread = match space.spread { crate::document::GradientSpread::Pad => "pad", crate::document::GradientSpread::Repeat => "repeat", crate::document::GradientSpread::Reflect => "reflect" };
-        let mut xml = format!("<{kind} spreadMethod=\"{spread}\" focalPointRatio=\"{}\"><matrix><Matrix a=\"{}\" b=\"{}\" c=\"{}\" d=\"{}\" tx=\"{}\" ty=\"{}\"/></matrix>", space.focal, m.a / 819.2, m.b / 819.2, m.c / 819.2, m.d / 819.2, m.e, m.f);
+        let focal = if matches!(gradient, Gradient::Radial { .. }) { format!(" focalPointRatio=\"{}\"", space.focal) } else { String::new() };
+        let mut xml = format!("<{kind} spreadMethod=\"{spread}\"{focal}><matrix><Matrix a=\"{}\" b=\"{}\" c=\"{}\" d=\"{}\" tx=\"{}\" ty=\"{}\"/></matrix>", m.a / 819.2, m.b / 819.2, m.c / 819.2, m.d / 819.2, m.e, m.f);
         for stop in gradient.stops() {
             let (color, alpha) = color_alpha(&stop.color);
             xml.push_str(&format!("<GradientEntry color=\"{}\" alpha=\"{alpha}\" ratio=\"{}\"/>", escape(&color), stop.offset));

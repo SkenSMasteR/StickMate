@@ -3028,6 +3028,7 @@ mod tests {
         let (xml, members) = xfl::export_package(&doc);
         assert!(xml.contains("<LinearGradient "));
         assert!(!xml.contains("LinearGradientFill"));
+        assert!(!xml.contains("focalPointRatio"));
         let back = parse(&xml, "Authored", &members).unwrap();
         let gradient = crate::document::shape_gradient(&back.doc.scenes[0].layers[0].keys[0].shapes[0]).unwrap();
         assert_eq!(gradient.space().unwrap().matrix, Affine { a: 10.0, b: 0.0, c: 0.0, d: 10.0, e: 10.0, f: 5.0 });

@@ -278,6 +278,22 @@ afterEach(() => {
 });
 
 describe("export runtime", () => {
+  test("default gradient placement tweens into an edited fill transform", () => {
+    const start = { ...rect, gradient: { kind: "radial" as const, stops: [{ offset: 0, color: "#ff0000" }, { offset: 1, color: "#0000ff" }] } };
+    const end = { ...start, gradient: { ...start.gradient, space: { matrix: { a: 50, b: 0, c: 0, d: 25, e: 75, f: 40 }, spread: "pad" as const, focal: 0.6 } } };
+    const { player } = mountPlayer(project({ scenes: [scene("s", [layer("art", { keys: [key(0, [start], { tween: true }), key(2, [end])] })])] }));
+    log = [];
+    player.seek(1);
+    expect(log.filter(call => call[1] === "createRadialGradient").map(call => call.slice(2))).toEqual([[0.3, 0, 0, 0, 0, 1]]);
+    expect(log.some(call => call[1] === "transform" && JSON.stringify(call.slice(2)) === JSON.stringify([37.5, 0, 0, 25, 50, 40]))).toBe(true);
+  });
+  test("a gradient tween can pass through a collapsed matrix", () => {
+    const paint = (height: number): Shape => ({ ...rect, gradient: { kind: "linear", angle: 0, stops: [{ offset: 0, color: "#ff0000" }, { offset: 1, color: "#0000ff" }], space: { matrix: { a: 20, b: 0, c: 0, d: height, e: 25, f: 40 }, spread: "pad", focal: 0 } } });
+    const { player } = mountPlayer(project({ scenes: [scene("s", [layer("art", { keys: [key(0, [paint(30)], { tween: true }), key(2, [paint(-30)])] })])] }));
+    log = [];
+    expect(() => player.seek(1)).not.toThrow();
+    expect(log.some(call => call[1] === "set:fillStyle" && call[2] === "transparent")).toBe(true);
+  });
   test("mapped fills transform independently of the shape outline", () => {
     const gradient = { kind: "radial" as const, stops: [{ offset: 0, color: "#ffffff80" }, { offset: 1, color: "#0000ff" }], space: { matrix: { a: 20, b: 3, c: -4, d: 30, e: 25, f: 40 }, spread: "pad" as const, focal: 0.635 } };
     const { player } = mountPlayer(project({ scenes: [scene("s", [layer("art", { keys: [key(0, [{ ...rect, gradient }, rect])] })])] }));

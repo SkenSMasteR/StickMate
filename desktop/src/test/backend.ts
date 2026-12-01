@@ -12,6 +12,8 @@ import {
   easeProgress,
   figurePlaces,
   flattenPath,
+  gradientBox,
+  gradientPlacement,
   humanoidFigure,
   linearEasing,
   looksLikeImage,
@@ -1281,7 +1283,7 @@ function gradientsMixable(a: Gradient | null, b: Gradient | null): boolean {
   if (!a && !b) {
     return true;
   }
-  return !!a && !!b && a.kind === b.kind && a.stops.length === b.stops.length && Boolean(a.space) === Boolean(b.space);
+  return !!a && !!b && a.kind === b.kind && a.stops.length === b.stops.length;
 }
 
 function placementParts(matrix: Affine): number[] {
@@ -1418,6 +1420,11 @@ function mixShape(a: Shape, b: Shape, t: number): Shape {
   }
   if (t >= 1) {
     return structuredClone(b);
+  }
+  const left = shapeGradient(a), right = shapeGradient(b);
+  if (left && right && Boolean(left.space) !== Boolean(right.space) && gradientsMixable(left, right)) {
+    const mapped = (shape: Shape, gradient: Gradient): Shape => ({ ...shape, gradient: { ...gradient, space: gradientPlacement(gradientBox(shape), gradient) } } as Shape);
+    return mixShape(mapped(a, left), mapped(b, right), t);
   }
   if (a.kind === "Instance" && b.kind === "Instance" && a.symbol === b.symbol) {
     const identity = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };

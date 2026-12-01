@@ -323,7 +323,7 @@
     if (!a && !b) {
       return true;
     }
-    return !!a && !!b && a.kind === b.kind && a.stops.length === b.stops.length && !!a.space === !!b.space;
+    return !!a && !!b && a.kind === b.kind && a.stops.length === b.stops.length;
   }
 
   function gradientBox(shape) {
@@ -377,6 +377,7 @@
   function rasterGradient(ctx, shape, gradient, paint) {
     const bounds = gradientBox(shape);
     const frame = ctx.getTransform();
+    if (Math.abs(frame.a * frame.d - frame.b * frame.c) < 1e-12) return "transparent";
     const inverse = m => {
       const det = m.a * m.d - m.b * m.c;
       return { a: m.d / det, b: -m.b / det, c: -m.c / det, d: m.a / det, e: (m.c * m.f - m.d * m.e) / det, f: (m.b * m.e - m.a * m.f) / det };
@@ -440,13 +441,14 @@
     }
     if (gradient.space) {
       const { matrix: m, spread, focal } = gradient.space;
+      const determinant = m.a * m.d - m.b * m.c;
+      if (!Number.isFinite(determinant) || Math.abs(determinant) < 1e-12) return "transparent";
       const radial = gradient.kind === "radial";
       const focus = clamp(focal, -0.999999, 0.999999);
       let first = 0;
       let last = 1;
       if (spread !== "pad") {
         const box = gradientBox(shape);
-        const determinant = m.a * m.d - m.b * m.c;
         const values = [[box.x, box.y], [box.x + box.w, box.y], [box.x, box.y + box.h], [box.x + box.w, box.y + box.h]].map(([x, y]) => {
           const u = (m.d * (x - m.e) - m.c * (y - m.f)) / determinant;
           const v = (-m.b * (x - m.e) + m.a * (y - m.f)) / determinant;
@@ -458,7 +460,6 @@
         last = Math.max(1, Math.ceil(Math.max(...values)));
       }
       if (last - first > 256) return rasterGradient(ctx, shape, gradient);
-      const determinant = m.a * m.d - m.b * m.c;
       const nx = m.d / determinant, ny = -m.c / determinant;
       const length = nx * nx + ny * ny;
       const paint = radial ? ctx.createRadialGradient(focus, 0, 0, focus * (1 - last), 0, last)
@@ -543,6 +544,18 @@
     }
     if (a.kind !== b.kind) {
       return a;
+    }
+    const left = gradientOf(a), right = gradientOf(b);
+    if (left && right && !!left.space !== !!right.space && gradientsMixable(left, right)) {
+      const mapped = shape => {
+        const gradient = gradientOf(shape);
+        if (gradient.space) return shape;
+        const [x1, y1, x2, y2, radius] = gradientGeometry(gradientBox(shape), gradient);
+        const a = gradient.kind === "radial" ? Math.max(radius, 0.001) : (x2 - x1) / 2;
+        const b = gradient.kind === "radial" ? 0 : (y2 - y1) / 2;
+        return { ...shape, gradient: { ...gradient, space: { matrix: { a, b, c: -b, d: a, e: (x1 + x2) / 2, f: (y1 + y2) / 2 }, spread: "pad", focal: 0 } } };
+      };
+      return mixShape(mapped(a), mapped(b), t);
     }
     if (a.kind === "Instance" && a.symbol === b.symbol) {
       const identity = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
