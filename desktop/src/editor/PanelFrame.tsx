@@ -19,7 +19,8 @@ export const PANEL_TITLE_KEYS: Record<PanelId, string> = {
   side: "panel.side",
   history: "panel.history",
   view: "panel.view",
-  report: "panel.report"
+  report: "panel.report",
+  library: "panel.library"
 };
 
 const menuItem = "rounded-none text-xs";

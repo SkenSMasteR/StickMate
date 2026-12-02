@@ -1,3 +1,4 @@
+use crate::library_clip::LibraryClip;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -10,6 +11,8 @@ use crate::rig::Figure;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShapeClip {
+    #[serde(flatten)]
+    pub library: LibraryClip,
     pub shapes: Vec<Shape>,
     pub transform: Transform,
 }
@@ -32,7 +35,7 @@ fn check_transform(t: &Transform) -> Result<(), String> {
     Ok(())
 }
 
-fn check_shape(shape: &Shape) -> Result<(), String> {
+pub(crate) fn check_shape(shape: &Shape) -> Result<(), String> {
     if let Shape::Group { filters, .. } | Shape::Instance { filters, .. } = shape {
         for filter in filters { filter.validate()?; }
     }
@@ -238,7 +241,7 @@ fn snapshot(layer: &Layer, frame: u32) -> Result<ShapeClip, String> {
     let mut visible = layer.clone();
     visible.visible = true;
     let evaluated = evaluate_layer(&visible, frame).ok_or("frame has no keyframe")?;
-    Ok(ShapeClip {
+    Ok(ShapeClip { library: LibraryClip::default(),
         shapes: evaluated.shapes,
         transform: evaluated.transform,
     })
@@ -367,6 +370,7 @@ impl DocStore {
             })
             .collect::<Result<_, _>>()?;
         check_clip(&clip)?;
+        clip.library = LibraryClip::collect(&doc, &clip.shapes, &[]);
         Ok(clip)
     }
 
@@ -376,11 +380,13 @@ impl DocStore {
         scene_id: &str,
         layer_id: &str,
         frame: u32,
-        clip: ShapeClip,
+        mut clip: ShapeClip,
     ) -> Result<ShapePaste, String> {
         check_clip(&clip)?;
         let mut indices = Vec::new();
         let document = self.edit_named(id, "paste_shapes", |doc| {
+            let remap = clip.library.import(doc)?;
+            remap.shapes(&mut clip.shapes);
             let layer = doc.leaf_mut(scene_id, layer_id)?;
             layer.writable()?;
             let target = snapshot(layer, frame)?;
@@ -718,7 +724,7 @@ mod tests {
     #[test]
     fn paste_refuses_an_image_it_cannot_draw() {
         let stage = Stage::new("image-remote");
-        let clip = ShapeClip {
+        let clip = ShapeClip { library: LibraryClip::default(),
             shapes: vec![Shape::Bitmap {
                 x: 0.0,
                 y: 0.0,
@@ -750,7 +756,7 @@ mod tests {
     #[test]
     fn paste_rejects_a_malformed_clipboard() {
         let stage = Stage::new("broken");
-        let empty = ShapeClip {
+        let empty = ShapeClip { library: LibraryClip::default(),
             shapes: Vec::new(),
             transform: Transform::default(),
         };
@@ -758,7 +764,7 @@ mod tests {
             stage.paste(&stage.source.clone(), empty).expect_err("empty"),
             "clipboard is empty"
         );
-        let distorted = ShapeClip {
+        let distorted = ShapeClip { library: LibraryClip::default(),
             shapes: vec![rect(f64::NAN, 0.0)],
             transform: Transform::default(),
         };
@@ -768,7 +774,7 @@ mod tests {
                 .expect_err("distorted"),
             "invalid clipboard shape"
         );
-        let unusable = ShapeClip {
+        let unusable = ShapeClip { library: LibraryClip::default(),
             shapes: vec![rect(0.0, 0.0)],
             transform: transform(0.0, 0.0, 0.0, 0.0),
         };

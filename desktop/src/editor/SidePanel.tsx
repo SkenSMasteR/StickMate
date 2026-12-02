@@ -24,6 +24,7 @@ import {
   Trash2
 } from "lucide-react";
 import { toast } from "sonner";
+import { canPlaceSymbol } from "@/lib/symbols";
 import { useI18n } from "@/i18n";
 import {
   blends,
@@ -857,6 +858,7 @@ function ShapeFields({
   onReplace: (index: number, shape: Shape) => void;
 }) {
   const { t } = useI18n();
+  const { doc, actions, tab } = useWorkspace();
   const rounded = (value: number) => Number(value.toFixed(2));
 
   if (shape.kind === "Text") {
@@ -1021,6 +1023,24 @@ function ShapeFields({
     };
     return (
       <>
+        <div className="col-span-2 flex flex-col gap-2">
+          <label className="text-xs">{t("library.symbol")}<select className="w-full border border-border bg-background p-1 text-xs" value={shape.symbol}
+            onChange={(event) => onReplace(index, { ...shape, symbol: event.target.value })}>
+            {!doc?.symbols?.some((symbol) => symbol.id === shape.symbol) && <option value={shape.symbol}>{shape.symbol}</option>}
+            {doc?.symbols?.map((symbol) => <option key={symbol.id} value={symbol.id} disabled={!canPlaceSymbol(doc, tab?.sceneId ?? "", symbol.id)}>{symbol.name}</option>)}
+          </select></label>
+          <button type="button" className="text-left text-xs underline" disabled={!doc?.symbols?.some((symbol) => symbol.id === shape.symbol)}
+            onClick={() => actions.editSymbol(shape.symbol)}>{t("library.edit")}</button>
+          <label className="text-xs">{t("library.instanceName")}<input className="w-full border border-border bg-background p-1 text-xs" value={shape.name}
+            onChange={(event) => onReplace(index, { ...shape, name: event.target.value })} /></label>
+          <label className="text-xs">{t("library.playback")}<select className="w-full border border-border bg-background p-1 text-xs" value={shape.looping}
+            onChange={(event) => onReplace(index, { ...shape, looping: event.target.value as typeof shape.looping })}>
+            <option value="loop">{t("library.loop")}</option><option value="playOnce">{t("library.playOnce")}</option><option value="singleFrame">{t("library.singleFrame")}</option>
+          </select></label>
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={shape.visible} onChange={(event) => onReplace(index, { ...shape, visible: event.target.checked })} />{t("library.visible")}</label>
+        </div>
+        <NumberField label={t("library.firstFrame")} value={shape.firstFrame + 1} min={1} max={1000001}
+          onCommit={(value) => onReplace(index, { ...shape, firstFrame: Math.round(value) - 1 })} />
         <NumberField
           label={t("editor.x")}
           value={rounded(place.e)}

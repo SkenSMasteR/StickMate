@@ -1,6 +1,6 @@
 import type { Document } from "@/lib/document";
 
-export type PanelId = "tools" | "scenes" | "timeline" | "side" | "history" | "view" | "report";
+export type PanelId = "tools" | "scenes" | "timeline" | "side" | "history" | "view" | "report" | "library";
 export type ZoneId = "left" | "top" | "bottom" | "right";
 
 export const PANEL_IDS: PanelId[] = [
@@ -10,7 +10,8 @@ export const PANEL_IDS: PanelId[] = [
   "side",
   "history",
   "view",
-  "report"
+  "report",
+  "library"
 ];
 export const ZONE_IDS: ZoneId[] = ["left", "top", "bottom", "right"];
 
@@ -75,7 +76,7 @@ export const defaultLayout: DockLayout = {
     left: ["tools"],
     top: ["scenes"],
     bottom: ["timeline"],
-    right: ["side", "history", "view", "report"]
+    right: ["side", "library", "history", "view", "report"]
   },
   sizes: { left: 40, right: 264, bottom: 220 },
   hidden: ["history", "report"],
@@ -273,6 +274,10 @@ export function validateLayout(raw: unknown): LayoutResult {
     }
     seen.add(item);
     detached.push(item);
+  }
+  if (seen.size === PANEL_IDS.length - 1 && !seen.has("library")) {
+    zones.right.push("library");
+    seen.add("library");
   }
   if (seen.size !== PANEL_IDS.length) {
     return { ok: false, error: "workspace.error.layout", detail: "panels" };

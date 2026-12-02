@@ -22,6 +22,8 @@ export interface DeltaSnap extends SnapLines {
 export interface StageSize {
   width: number;
   height: number;
+  x?: number;
+  y?: number;
 }
 
 export interface GridSetting {
@@ -61,13 +63,15 @@ export function collectTargets(
   grid: GridSetting,
   boxes: Bounds[]
 ): SnapTargets {
-  const xs = [0, stage.width / 2, stage.width];
-  const ys = [0, stage.height / 2, stage.height];
+  const x = stage.x ?? 0;
+  const y = stage.y ?? 0;
+  const xs = [x, x + stage.width / 2, x + stage.width];
+  const ys = [y, y + stage.height / 2, y + stage.height];
   if (grid.enabled && grid.size > 0) {
-    for (let value = grid.size; value < stage.width; value += grid.size) {
+    for (let value = Math.floor(x / grid.size) * grid.size + grid.size; value < x + stage.width; value += grid.size) {
       xs.push(value);
     }
-    for (let value = grid.size; value < stage.height; value += grid.size) {
+    for (let value = Math.floor(y / grid.size) * grid.size + grid.size; value < y + stage.height; value += grid.size) {
       ys.push(value);
     }
   }

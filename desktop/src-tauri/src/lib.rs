@@ -6,11 +6,13 @@ mod export;
 pub mod fla;
 mod frames;
 mod media;
+mod library_clip;
 pub mod morph;
 mod path;
 mod prefs;
 mod rig;
 mod shapes;
+mod symbols;
 pub mod sound;
 pub mod stroke;
 mod templates;
@@ -73,6 +75,12 @@ pub fn run() {
             updater::check_for_update,
             updater::install_update,
             updater::set_update_channel,
+            symbols::doc_create_symbol,
+            symbols::doc_set_symbol,
+            symbols::doc_duplicate_symbol,
+            symbols::doc_delete_symbol,
+            symbols::doc_place_symbol,
+            symbols::doc_convert_symbol,
             document::doc_new,
             document::doc_list,
             document::doc_recovery_report,

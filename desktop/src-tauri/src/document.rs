@@ -2008,7 +2008,7 @@ pub struct Layer {
 }
 
 impl Layer {
-    fn new(name: String) -> Self {
+    pub(crate) fn new(name: String) -> Self {
         Self {
             id: new_id("l"),
             name,
@@ -2225,10 +2225,10 @@ fn mask_provider(layers: &[Layer], index: usize) -> Option<&Layer> {
     (!provider.folder && (provider.mask_provider || !layers[index - 1].masked)).then_some(provider)
 }
 
-fn validate_scene_masks(scene: &mut Scene) -> Result<(), String> {
+pub(crate) fn validate_timeline_layers(layers: &mut Vec<Layer>) -> Result<(), String> {
     let mut ids = Vec::new();
-    validate_folders(&scene.layers, 1, &mut ids)?;
-    validate_layer_masks(&mut scene.layers);
+    validate_folders(layers, 1, &mut ids)?;
+    validate_layer_masks(layers);
     Ok(())
 }
 
@@ -2364,7 +2364,7 @@ fn duplicate_layer_tree(layers: &mut Vec<Layer>, layer_id: &str) -> Result<(), S
     Err("unknown layer".to_string())
 }
 
-fn reseed_layer(layer: &mut Layer) {
+pub(crate) fn reseed_layer(layer: &mut Layer) {
     layer.id = new_id("l");
     for child in &mut layer.children {
         reseed_layer(child);
@@ -2388,10 +2388,6 @@ impl Scene {
             .max()
             .unwrap_or(1)
             .max(1)
-    }
-
-    pub(crate) fn leaf_count(&self) -> usize {
-        leaf_count(&self.layers)
     }
 }
 
@@ -2418,17 +2414,31 @@ impl Document {
             .ok_or_else(|| "unknown scene".to_string())
     }
 
+    pub(crate) fn timeline_layers(&self, timeline: &str) -> Result<&Vec<Layer>, String> {
+        if let Some(id) = timeline.strip_prefix("symbol:") {
+            self.symbols.iter().find(|symbol| symbol.id == id)
+                .map(|symbol| &symbol.layers).ok_or_else(|| "unknown symbol".to_string())
+        } else {
+            Ok(&self.scenes[self.scene_index(timeline)?].layers)
+        }
+    }
+
+    pub(crate) fn timeline_layers_mut(&mut self, timeline: &str) -> Result<&mut Vec<Layer>, String> {
+        if let Some(id) = timeline.strip_prefix("symbol:") {
+            self.symbols.iter_mut().find(|symbol| symbol.id == id)
+                .map(|symbol| &mut symbol.layers).ok_or_else(|| "unknown symbol".to_string())
+        } else {
+            let index = self.scene_index(timeline)?;
+            Ok(&mut self.scenes[index].layers)
+        }
+    }
+
     pub(crate) fn leaf_mut(
         &mut self,
         scene_id: &str,
         layer_id: &str,
     ) -> Result<&mut Layer, String> {
-        let scene = self
-            .scenes
-            .iter_mut()
-            .find(|scene| scene.id == scene_id)
-            .ok_or_else(|| "unknown scene".to_string())?;
-        let (layer, inherited) = find_layer_mut(&mut scene.layers, layer_id)
+        let (layer, inherited) = find_layer_mut(self.timeline_layers_mut(scene_id)?, layer_id)
             .ok_or_else(|| "unknown layer".to_string())?;
         if layer.folder {
             return Err("folders cannot hold frames or shapes".to_string());
@@ -2440,11 +2450,11 @@ impl Document {
     }
 
     pub fn evaluate(&self, scene_id: &str, frame: u32) -> Result<EvalFrame, String> {
-        let index = self.scene_index(scene_id)?;
+        let layers = self.timeline_layers(scene_id)?;
         Ok(EvalFrame {
             frame,
             layers: evaluate_layers(
-                &self.scenes[index].layers,
+                layers,
                 frame,
                 &self.symbols,
                 &mut Placements::default(),
@@ -3521,6 +3531,7 @@ impl DocStore {
         let before = state.doc.clone();
         let mut next = before.clone();
         change(&mut next)?;
+        if name != "import_fla" { crate::symbols::validate_edit(&before, &next)?; }
         crate::morph::refresh(&mut next);
         if next == before {
             return Ok(before);
@@ -3717,12 +3728,11 @@ impl DocStore {
         parent_id: Option<String>,
     ) -> Result<Document, String> {
         self.edit_named(id, "add_layer", |doc| {
-            let index = doc.scene_index(scene_id)?;
-            let scene = &mut doc.scenes[index];
-            let fallback = format!("Layer {}", scene.leaf_count() + 1);
+            let layers = doc.timeline_layers_mut(scene_id)?;
+            let fallback = format!("Layer {}", leaf_count(layers) + 1);
             let layer = Layer::new(clean_name(&name).unwrap_or(fallback));
-            insert_layer_tree(&mut scene.layers, parent_id.as_deref(), 0, layer)?;
-            validate_scene_masks(scene)
+            insert_layer_tree(layers, parent_id.as_deref(), 0, layer)?;
+            validate_timeline_layers(layers)
         })
     }
 
@@ -3734,12 +3744,11 @@ impl DocStore {
         parent_id: Option<String>,
     ) -> Result<Document, String> {
         self.edit_named(id, "add_folder", |doc| {
-            let index = doc.scene_index(scene_id)?;
-            let scene = &mut doc.scenes[index];
-            let fallback = format!("Folder {}", scene.leaf_count() + 1);
+            let layers = doc.timeline_layers_mut(scene_id)?;
+            let fallback = format!("Folder {}", leaf_count(layers) + 1);
             let folder = Layer::new_folder(clean_name(&name).unwrap_or(fallback));
-            insert_layer_tree(&mut scene.layers, parent_id.as_deref(), 0, folder)?;
-            validate_scene_masks(scene)
+            insert_layer_tree(layers, parent_id.as_deref(), 0, folder)?;
+            validate_timeline_layers(layers)
         })
     }
 
@@ -3750,10 +3759,9 @@ impl DocStore {
         folder_id: &str,
     ) -> Result<Document, String> {
         self.edit_named(id, "remove_folder", |doc| {
-            let index = doc.scene_index(scene_id)?;
-            let scene = &mut doc.scenes[index];
-            open_folder(&mut scene.layers, folder_id)?;
-            validate_scene_masks(scene)
+            let layers = doc.timeline_layers_mut(scene_id)?;
+            open_folder(layers, folder_id)?;
+            validate_timeline_layers(layers)
         })
     }
 
@@ -3790,12 +3798,11 @@ impl DocStore {
             "layer_opacity"
         };
         self.edit_named(id, step, |doc| {
-            let scene_index = doc.scene_index(scene_id)?;
-            let scene = &mut doc.scenes[scene_index];
+            let layers = doc.timeline_layers_mut(scene_id)?;
             if let Some(masked) = mask {
-                set_layer_mask(&mut scene.layers, layer_id, masked)?;
+                set_layer_mask(layers, layer_id, masked)?;
             }
-            let (layer, _) = find_layer_mut(&mut scene.layers, layer_id)
+            let (layer, _) = find_layer_mut(layers, layer_id)
                 .ok_or_else(|| "unknown layer".to_string())?;
             if let Some(name) = &name {
                 layer.name = name.clone();
@@ -3815,7 +3822,7 @@ impl DocStore {
             if let Some(effects) = effects {
                 layer.effects = effects.iter().map(Effect::sanitized).collect();
             }
-            validate_scene_masks(scene)
+            validate_timeline_layers(layers)
         })
     }
 
@@ -3826,19 +3833,18 @@ impl DocStore {
         layer_id: &str,
     ) -> Result<Document, String> {
         self.edit_named(id, "remove_layer", |doc| {
-            let index = doc.scene_index(scene_id)?;
-            let scene = &mut doc.scenes[index];
-            if scene.leaf_count() < 2 {
+            let layers = doc.timeline_layers_mut(scene_id)?;
+            if leaf_count(layers) < 2 {
                 return Err("a scene needs at least one layer".to_string());
             }
-            let removed = find_layer(&scene.layers, layer_id)
+            let removed = find_layer(layers, layer_id)
                 .ok_or_else(|| "unknown layer".to_string())?;
             let leaves = subtree_leaf_count(removed);
-            if scene.leaf_count() - leaves < 1 {
+            if leaf_count(layers) - leaves < 1 {
                 return Err("a scene needs at least one layer".to_string());
             }
-            remove_layer_tree(&mut scene.layers, layer_id)?;
-            validate_scene_masks(scene)
+            remove_layer_tree(layers, layer_id)?;
+            validate_timeline_layers(layers)
         })
     }
 
@@ -3851,11 +3857,10 @@ impl DocStore {
         parent_id: Option<String>,
     ) -> Result<Document, String> {
         self.edit_named(id, "move_layer", |doc| {
-            let scene_index = doc.scene_index(scene_id)?;
-            let scene = &mut doc.scenes[scene_index];
+            let layers = doc.timeline_layers_mut(scene_id)?;
             let target = parent_id.as_deref();
             let (height, cycle) = {
-                let moved = find_layer(&scene.layers, layer_id)
+                let moved = find_layer(layers, layer_id)
                     .ok_or_else(|| "unknown layer".to_string())?;
                 let nested = target.map_or(false, |parent| {
                     parent == layer_id || contains_layer(&moved.children, parent)
@@ -3863,10 +3868,10 @@ impl DocStore {
                 (subtree_height(moved), nested)
             };
             if let Some(parent) = target {
-                let depth = layer_depth(&scene.layers, parent, 1)
+                let depth = layer_depth(layers, parent, 1)
                     .ok_or_else(|| "unknown folder".to_string())?;
                 let folder =
-                    find_layer(&scene.layers, parent).ok_or_else(|| "unknown folder".to_string())?;
+                    find_layer(layers, parent).ok_or_else(|| "unknown folder".to_string())?;
                 if !folder.folder {
                     return Err("target is not a folder".to_string());
                 }
@@ -3877,9 +3882,9 @@ impl DocStore {
                     return Err("folders cannot nest deeper than 16 levels".to_string());
                 }
             }
-            let moved = remove_layer_tree(&mut scene.layers, layer_id)?;
-            insert_layer_tree(&mut scene.layers, parent_id.as_deref(), index, moved)?;
-            validate_scene_masks(scene)
+            let moved = remove_layer_tree(layers, layer_id)?;
+            insert_layer_tree(layers, parent_id.as_deref(), index, moved)?;
+            validate_timeline_layers(layers)
         })
     }
 
@@ -4294,8 +4299,8 @@ impl DocStore {
         sorted.dedup();
         self.edit_named(id, "align_shapes", |doc| {
             let stage = Bounds {
-                x: 0.0,
-                y: 0.0,
+                x: if scene_id.starts_with("symbol:") { -f64::from(doc.width) / 2.0 } else { 0.0 },
+                y: if scene_id.starts_with("symbol:") { -f64::from(doc.height) / 2.0 } else { 0.0 },
                 w: f64::from(doc.width),
                 h: f64::from(doc.height),
             };
@@ -12549,10 +12554,9 @@ impl DocStore {
         layer_id: &str,
     ) -> Result<Document, String> {
         self.edit_named(id, "duplicate_layer", |doc| {
-            let index = doc.scene_index(scene_id)?;
-            let scene = &mut doc.scenes[index];
-            duplicate_layer_tree(&mut scene.layers, layer_id)?;
-            validate_scene_masks(scene)
+            let layers = doc.timeline_layers_mut(scene_id)?;
+            duplicate_layer_tree(layers, layer_id)?;
+            validate_timeline_layers(layers)
         })
     }
 }

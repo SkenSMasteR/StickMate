@@ -1,3 +1,4 @@
+import { collectLibrary, importLibrary } from "./symbols";
 import type { MockExtension } from "../backend";
 import type { FrameClip } from "@/lib/frames";
 import type { Keyframe, Layer } from "@/lib/document";
@@ -130,11 +131,14 @@ export const handlers: MockExtension = (context) => {
       const count = args.count as number;
       checkCount(count);
       checkFrame(target, frame);
-      return clipOf(target, frame, count);
+      const clip = clipOf(target, frame, count);
+      Object.assign(clip, collectLibrary(current.doc, [], clip.keys));
+      return clip;
     },
     doc_paste_frames: (args) => {
       const clip = structuredClone(args.clip as FrameClip);
       return edit(args.id as string, (doc) => {
+        importLibrary(doc, clip, [], clip.keys, context.id, context.reseedLayer);
         const target = layer(doc, args.sceneId as string, args.layerId as string);
         writable(target);
         checkClip(clip);

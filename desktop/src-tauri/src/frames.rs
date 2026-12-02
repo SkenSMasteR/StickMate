@@ -1,3 +1,4 @@
+use crate::library_clip::LibraryClip;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -5,6 +6,8 @@ use crate::document::{find_layer, DocStore, Document, Easing, Keyframe, Layer, T
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FrameClip {
+    #[serde(flatten)]
+    pub library: LibraryClip,
     pub span: u32,
     pub keys: Vec<Keyframe>,
 }
@@ -69,7 +72,7 @@ fn clip_of(layer: &Layer, frame: u32, count: u32) -> FrameClip {
             keys.push(copy);
         }
     }
-    FrameClip { span: count, keys }
+    FrameClip { library: LibraryClip::default(), span: count, keys }
 }
 
 fn paste_into(layer: &mut Layer, frame: u32, clip: &FrameClip) {
@@ -170,17 +173,14 @@ impl DocStore {
         count: u32,
     ) -> Result<FrameClip, String> {
         let doc = self.get(id)?;
-        let scene = doc
-            .scenes
-            .iter()
-            .find(|scene| scene.id == scene_id)
-            .ok_or_else(|| "unknown scene".to_string())?;
-        let layer = find_layer(&scene.layers, layer_id)
+        let layer = find_layer(doc.timeline_layers(scene_id)?, layer_id)
             .filter(|layer| !layer.folder)
             .ok_or_else(|| "unknown layer".to_string())?;
         check_count(count)?;
         check_frame(layer, frame)?;
-        Ok(clip_of(layer, frame, count))
+        let mut clip = clip_of(layer, frame, count);
+        clip.library = LibraryClip::collect(&doc, &[], &clip.keys);
+        Ok(clip)
     }
 
     pub(crate) fn paste_frames(
@@ -189,9 +189,11 @@ impl DocStore {
         scene_id: &str,
         layer_id: &str,
         frame: u32,
-        clip: FrameClip,
+        mut clip: FrameClip,
     ) -> Result<Document, String> {
         self.edit_named(id, "paste_frames", |doc| {
+            let remap = clip.library.import(doc)?;
+            remap.keys(&mut clip.keys);
             let layer = doc.leaf_mut(scene_id, layer_id)?;
             layer.writable()?;
             check_clip(&clip)?;
@@ -562,7 +564,7 @@ mod tests {
     #[test]
     fn paste_shifts_and_extends() {
         let fixture = Fixture::new("paste", vec![key(0, 1.0), key(5, 2.0)], 8);
-        let clip = FrameClip {
+        let clip = FrameClip { library: LibraryClip::default(),
             span: 3,
             keys: vec![key(0, 9.0), key(2, 8.0)],
         };
@@ -587,7 +589,7 @@ mod tests {
     #[test]
     fn paste_rejects_empty_and_invalid_clips() {
         let fixture = Fixture::new("paste-bad", vec![key(0, 1.0)], 8);
-        let empty = FrameClip { span: 3, keys: Vec::new() };
+        let empty = FrameClip { library: LibraryClip::default(), span: 3, keys: Vec::new() };
         assert_eq!(
             fixture
                 .store
@@ -595,7 +597,7 @@ mod tests {
                 .unwrap_err(),
             "clipboard is empty"
         );
-        let unsorted = FrameClip { span: 4, keys: vec![key(2, 1.0), key(1, 2.0)] };
+        let unsorted = FrameClip { library: LibraryClip::default(), span: 4, keys: vec![key(2, 1.0), key(1, 2.0)] };
         assert_eq!(
             fixture
                 .store
@@ -603,7 +605,7 @@ mod tests {
                 .unwrap_err(),
             "clipboard is invalid"
         );
-        let duplicate = FrameClip { span: 4, keys: vec![key(1, 1.0), key(1, 2.0)] };
+        let duplicate = FrameClip { library: LibraryClip::default(), span: 4, keys: vec![key(1, 1.0), key(1, 2.0)] };
         assert_eq!(
             fixture
                 .store
@@ -611,7 +613,7 @@ mod tests {
                 .unwrap_err(),
             "clipboard is invalid"
         );
-        let oversized = FrameClip { span: 2, keys: vec![key(2, 1.0)] };
+        let oversized = FrameClip { library: LibraryClip::default(), span: 2, keys: vec![key(2, 1.0)] };
         assert_eq!(
             fixture
                 .store
@@ -759,7 +761,7 @@ mod tests {
         assert_eq!(
             fixture
                 .store
-                .paste_frames(id, s, l, 1, FrameClip { span: 1, keys: vec![key(0, 9.0)] })
+                .paste_frames(id, s, l, 1, FrameClip { library: LibraryClip::default(), span: 1, keys: vec![key(0, 9.0)] })
                 .unwrap_err(),
             "layer is locked"
         );
@@ -788,7 +790,7 @@ mod tests {
         assert_eq!(
             fixture
                 .store
-                .paste_frames(id, s, l, 0, FrameClip { span: 0, keys: vec![key(0, 1.0)] })
+                .paste_frames(id, s, l, 0, FrameClip { library: LibraryClip::default(), span: 0, keys: vec![key(0, 1.0)] })
                 .unwrap_err(),
             message
         );
@@ -835,7 +837,7 @@ mod tests {
         assert_eq!(
             fixture
                 .store
-                .paste_frames(id, s, l, 5, FrameClip { span: 1, keys: vec![key(0, 1.0)] })
+                .paste_frames(id, s, l, 5, FrameClip { library: LibraryClip::default(), span: 1, keys: vec![key(0, 1.0)] })
                 .unwrap_err(),
             "frame is out of range"
         );
@@ -844,7 +846,7 @@ mod tests {
     #[test]
     fn paste_at_zero_without_offset_key_keeps_frame_zero() {
         let fixture = Fixture::new("paste-zero", vec![key(0, 1.0)], 8);
-        let clip = FrameClip { span: 2, keys: vec![key(1, 9.0)] };
+        let clip = FrameClip { library: LibraryClip::default(), span: 2, keys: vec![key(1, 9.0)] };
         let edited = fixture
             .store
             .paste_frames(&fixture.doc.id, &fixture.scene, &fixture.layer, 0, clip)
@@ -881,7 +883,7 @@ mod tests {
         assert_eq!(current_name(&fixture.store), "remove_frames");
         fixture
             .store
-            .paste_frames(id, s, l, 1, FrameClip { span: 2, keys: vec![key(0, 9.0)] })
+            .paste_frames(id, s, l, 1, FrameClip { library: LibraryClip::default(), span: 2, keys: vec![key(0, 9.0)] })
             .expect("paste");
         assert_eq!(current_name(&fixture.store), "paste_frames");
         fixture

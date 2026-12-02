@@ -14,6 +14,7 @@ import {
   setPanelVisible,
   SIZE_LIMITS,
   visiblePanels,
+  validateLayout,
   ZONE_IDS
 } from "@/lib/workspace-presets";
 import type { DockLayout, PanelId, ZoneId } from "@/lib/workspace-presets";
@@ -33,6 +34,7 @@ import type { BareChrome, PanelFocus } from "./DockLayout";
 import ExportDialog from "./ExportDialog";
 import FileMenu from "./FileMenu";
 import HistoryPanel from "./HistoryPanel";
+import LibraryPanel from "./LibraryPanel";
 import ReportPanel from "./ReportPanel";
 import ScenesBar from "./ScenesBar";
 import ShortcutsDialog from "./ShortcutsDialog";
@@ -247,7 +249,9 @@ export default function Editor() {
   const applyLayout = useCallback(
     (next: DockLayout) => {
       void (async () => {
-        let target = cloneLayout(next);
+        const parsed = validateLayout(next);
+        if (!parsed.ok) { toast.error(t(parsed.error)); return; }
+        let target = parsed.layout;
         const current = layoutRef.current;
         for (const panel of current.detached) {
           if (!target.detached.includes(panel)) {
@@ -346,6 +350,9 @@ export default function Editor() {
     if (panel === "history") {
       return <HistoryPanel />;
     }
+    if (panel === "library") {
+      return <LibraryPanel />;
+    }
     if (panel === "view") {
       return <ViewPanel />;
     }
@@ -404,6 +411,14 @@ export default function Editor() {
             />
           )}
           <div className="flex min-w-0 flex-1 flex-col">
+            {tab.sceneId.startsWith("symbol:") && (
+              <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1 text-xs" data-symbol-navigation>
+                <button type="button" className="underline" onClick={actions.exitSymbol}>{t("library.back")}</button>
+                <span className="truncate">{[...(tab.editStack ?? []).map((location) =>
+                  location.sceneId.startsWith("symbol:") ? doc.symbols?.find((symbol) => `symbol:${symbol.id}` === location.sceneId)?.name
+                    : doc.scenes.find((scene) => scene.id === location.sceneId)?.name), scene?.name].filter(Boolean).join(" / ")}</span>
+              </div>
+            )}
             <Canvas />
             {bottomVisible && (
               <div

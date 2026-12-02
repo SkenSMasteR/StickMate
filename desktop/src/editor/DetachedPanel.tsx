@@ -16,6 +16,7 @@ import { buildCommands, useCommandKeys } from "./commands";
 import { useAnimateExchange } from "./animate-exchange";
 import ExportDialog from "./ExportDialog";
 import HistoryPanel from "./HistoryPanel";
+import LibraryPanel from "./LibraryPanel";
 import PanelFrame, { PANEL_TITLE_KEYS } from "./PanelFrame";
 import ReportPanel from "./ReportPanel";
 import ScenesBar from "./ScenesBar";
@@ -196,6 +197,7 @@ export default function DetachedPanel() {
           {panel === "timeline" && <Timeline />}
           {panel === "side" && <SidePanel />}
           {panel === "history" && <HistoryPanel />}
+          {panel === "library" && <LibraryPanel />}
           {panel === "view" && <ViewPanel />}
           {panel === "report" && <ReportPanel />}
         </PanelFrame>

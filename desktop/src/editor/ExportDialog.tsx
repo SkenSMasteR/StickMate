@@ -75,7 +75,7 @@ export default function ExportDialog({
       return;
     }
     setFps(String(doc.fps));
-    setSceneId(tab?.sceneId ?? doc.scenes[0].id);
+    setSceneId(doc.scenes.find((scene) => scene.id === tab?.sceneId)?.id ?? doc.scenes[0].id);
     setResult(null);
     setError(null);
   }, [docId]);

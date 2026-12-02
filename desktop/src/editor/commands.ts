@@ -178,6 +178,14 @@ function parameterCommands(
     scenes.findIndex((item) => item.id === scene?.id) + 1
   );
   return [
+    prompt("symbol.convert", t("library.convert"), "f8", [nameArg(t("library.symbol"))],
+      (values) => { void actions.createSymbol(String(values.name), "graphic", true); }, !ready || !tab?.selected.length),
+    prompt("symbol.create", t("library.new"), null, [nameArg(t("library.symbol"))],
+      (values) => { void actions.createSymbol(String(values.name), "graphic", false); }, !ready),
+    { id: "symbol.edit", label: t("library.edit"), keys: null,
+      run: () => { const shape = layer && tab?.selected.length === 1 ? heldKey(layer, frame)?.shapes[tab.selected[0]] : null; if (shape?.kind === "Instance") actions.editSymbol(shape.symbol); },
+      disabled: !layer || tab?.selected.length !== 1 || heldKey(layer, frame)?.shapes[tab.selected[0]]?.kind !== "Instance" },
+    { id: "symbol.exit", label: t("library.back"), keys: null, run: actions.exitSymbol, disabled: !tab?.sceneId.startsWith("symbol:") },
     {
       id: "playback.loopClear",
       label: t("command.loopClear"),

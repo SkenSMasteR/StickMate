@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Document, Shape, Transform } from "./document";
+import type { LibraryClip } from "./symbols";
 
-export interface ShapeClip {
+export interface ShapeClip extends LibraryClip {
   shapes: Shape[];
   transform: Transform;
 }

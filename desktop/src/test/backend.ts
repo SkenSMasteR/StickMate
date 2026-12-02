@@ -1,4 +1,6 @@
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { resolveTimeline } from "@/lib/symbols";
+import { validateSymbolEdit } from "./backend/symbols";
 import { combineShapes } from "@/lib/boolean";
 import { mixStrokeStyle } from "@/lib/stroke";
 import type { BoolOp } from "@/lib/boolean";
@@ -1950,7 +1952,7 @@ function state(docId: string): State {
 }
 
 function scene(doc: Document, sceneId: string): Scene {
-  const found = doc.scenes.find((item) => item.id === sceneId);
+  const found = resolveTimeline(doc, sceneId);
   if (!found) {
     throw new Error("unknown scene");
   }
@@ -1985,6 +1987,7 @@ function edit(docId: string, change: (doc: Document) => void, name?: string): Do
   const before = structuredClone(current.doc);
   const next = structuredClone(current.doc);
   change(next);
+  validateSymbolEdit(before, next);
   if (JSON.stringify(next) === JSON.stringify(before)) {
     return current.doc;
   }
@@ -2666,7 +2669,8 @@ mockIPC(
         }
         const sorted = [...new Set(indices)].sort((x, y) => x - y);
         return edit(a.id as string, (doc) => {
-          const stage: Bounds = { x: 0, y: 0, w: doc.width, h: doc.height };
+          const editingSymbol = (a.sceneId as string).startsWith("symbol:");
+          const stage: Bounds = { x: editingSymbol ? -doc.width / 2 : 0, y: editingSymbol ? -doc.height / 2 : 0, w: doc.width, h: doc.height };
           const target = layer(doc, a.sceneId as string, a.layerId as string);
           writable(target);
           const frame = a.frame as number;

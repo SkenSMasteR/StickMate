@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Document, Keyframe } from "./document";
+import type { LibraryClip } from "./symbols";
 
-export interface FrameClip {
+export interface FrameClip extends LibraryClip {
   span: number;
   keys: Keyframe[];
 }

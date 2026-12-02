@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useRef,
+  useMemo,
   useState
 } from "react";
 import type { ReactNode } from "react";
@@ -63,7 +64,8 @@ import {
   findLayer,
   heldKey,
   identityTransform,
-  sceneLength
+  sceneLength,
+  unionBounds
 } from "@/lib/document";
 import type {
   AlignMode,
@@ -93,6 +95,8 @@ import {
 import { docDuplicateLayer } from "@/lib/tauri";
 import { docCopyShapes, docPasteShapes } from "@/lib/shapes";
 import type { ShapeClip } from "@/lib/shapes";
+import { docCreateSymbol, docSetSymbol, docDuplicateSymbol, docDeleteSymbol, docPlaceSymbol, docConvertSymbol, resolveTimeline, symbolTimeline } from "@/lib/symbols";
+import type { SymbolDef } from "@/lib/document";
 
 export type Tool =
   | "select"
@@ -111,9 +115,17 @@ export type Tool =
   | "width"
   | "figure";
 
+export interface TimelineLocation {
+  sceneId: string;
+  layerId: string;
+  frame: number;
+  selected: number[];
+}
+
 export interface TabState {
   sceneId: string;
   layerId: string;
+  editStack: TimelineLocation[];
   collapsedFolders: string[];
   frame: number;
   selectedFrames: number[];
@@ -158,6 +170,7 @@ function firstTab(doc: Document): TabState {
   return {
     sceneId: scene.id,
     layerId: scene.layers[0].id,
+    editStack: [],
     collapsedFolders: [],
     frame: 0,
     selectedFrames: [],
@@ -213,7 +226,7 @@ function bitmapAt(
 }
 
 function firstIn(doc: Document, sceneId: string, parentId: string | null): Layer | null {
-  const target = doc.scenes.find((item) => item.id === sceneId);
+  const target = resolveTimeline(doc, sceneId);
   if (!target) {
     return null;
   }
@@ -256,6 +269,13 @@ interface WorkspaceValue {
 }
 
 export interface Actions {
+  createSymbol: (name: string, kind: SymbolDef["kind"], convert: boolean) => Promise<boolean>;
+  setSymbol: (id: string, name: string, kind: SymbolDef["kind"]) => Promise<boolean>;
+  duplicateSymbol: (id: string) => Promise<boolean>;
+  deleteSymbol: (id: string, removeInstances: boolean) => Promise<boolean>;
+  placeSymbol: (id: string) => Promise<boolean>;
+  editSymbol: (id: string) => void;
+  exitSymbol: () => void;
   setTool: (tool: Tool) => void;
   select: (index: number | null) => void;
   selectMany: (indices: number[]) => void;
@@ -368,10 +388,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const doc = activeId ? docs[activeId] ?? null : null;
   const tab = activeId ? tabs[activeId] ?? null : null;
-  const scene =
-    doc && tab
-      ? doc.scenes.find((item) => item.id === tab.sceneId) ?? doc.scenes[0]
-      : null;
+  const scene = useMemo(() => doc && tab
+    ? resolveTimeline(doc, tab.sceneId) ?? doc.scenes[0] : null, [doc, tab?.sceneId]);
   const layer =
     scene && tab
       ? findLayer(scene.layers, tab.layerId) ?? scene.layers[0]
@@ -398,6 +416,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     },
     [activeId]
   );
+
+  useEffect(() => {
+    if (!doc || !tab || resolveTimeline(doc, tab.sceneId)) return;
+    const stack = [...(tab.editStack ?? [])];
+    let location = stack.pop();
+    while (location && !resolveTimeline(doc, location.sceneId)) location = stack.pop();
+    const target = location ? resolveTimeline(doc, location.sceneId)! : doc.scenes[0];
+    setTab({ sceneId: target.id, layerId: location?.layerId ?? target.layers[0].id,
+      frame: location?.frame ?? 0, selected: [], selectedFrames: [], editStack: stack, playing: false });
+  }, [doc, tab?.sceneId, setTab]);
 
   const adopt = useCallback((next: Document) => {
     setDocs((prev) => ({ ...prev, [next.id]: next }));
@@ -526,7 +554,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const audioFrameRef = useRef(frame);
   useEffect(() => {
     if (!doc || !scene) return;
-    const audio = createTimelineAudio(doc, scene.id);
+    const audio = createTimelineAudio(scene.id.startsWith("symbol:") ? { ...doc, scenes: [scene] } : doc, scene.id);
     audioRef.current = audio;
     audio.ready().catch((error) => toast.error(String(error)));
     return () => { audio.dispose(); if (audioRef.current === audio) audioRef.current = null; };
@@ -602,7 +630,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           return { ...prev, [doc.id]: { ...current, frame: end, playing: false } };
         }
         const index = doc.scenes.findIndex((item) => item.id === current.sceneId);
-        const following = doc.scenes[index + 1];
+        const following = index >= 0 ? doc.scenes[index + 1] : undefined;
         if (!following) {
           return { ...prev, [doc.id]: { ...current, frame: total - 1, playing: false } };
         }
@@ -634,6 +662,50 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   };
 
   const actions: Actions = {
+    createSymbol: async (name, kind, convert) => {
+      if (!doc || !scene || !layer || !tab) return false;
+      const origin = unionBounds(heldKey(layer, frame)?.shapes ?? [], tab.selected);
+      const point = origin ? { x: origin.x + origin.w / 2, y: origin.y + origin.h / 2 } : { x: 0, y: 0 };
+      const result = await run(convert
+        ? docConvertSymbol(doc.id, scene.id, layer.id, frame, tab.selected, name, kind, point)
+        : docCreateSymbol(doc.id, name, kind));
+      if (result && convert) setTab({ selected: [Math.min(...tab.selected)], pivot: null, selectedNode: null });
+      return result;
+    },
+    setSymbol: (id, name, kind) => doc ? run(docSetSymbol(doc.id, id, name, kind)) : Promise.resolve(false),
+    duplicateSymbol: (id) => doc ? run(docDuplicateSymbol(doc.id, id)) : Promise.resolve(false),
+    deleteSymbol: (id, removeInstances) => doc ? run(docDeleteSymbol(doc.id, id, removeInstances)) : Promise.resolve(false),
+    placeSymbol: async (id) => {
+      if (!doc || !scene || !layer) return false;
+      const index = heldKey(layer, frame)?.shapes.length ?? 0;
+      const center = scene.id.startsWith("symbol:") ? { x: 0, y: 0 } : { x: doc.width / 2, y: doc.height / 2 };
+      const dx = center.x - transform.x;
+      const dy = center.y - transform.y;
+      const angle = -transform.rotation * Math.PI / 180;
+      const origin = { x: (dx * Math.cos(angle) - dy * Math.sin(angle)) / transform.scale,
+        y: (dx * Math.sin(angle) + dy * Math.cos(angle)) / transform.scale };
+      const result = await run(docPlaceSymbol(doc.id, scene.id, layer.id, frame, id, origin));
+      if (result) setTab({ selected: [index], pivot: null, selectedNode: null, tool: "select" });
+      return result;
+    },
+    editSymbol: (id) => {
+      if (!doc || !tab || tab.sceneId === symbolTimeline(id)) return;
+      const target = resolveTimeline(doc, symbolTimeline(id));
+      if (!target) return;
+      setTab({ sceneId: target.id, layerId: target.layers[0].id, frame: 0, selected: [], selectedFrames: [],
+        editStack: [...(tab.editStack ?? []), { sceneId: tab.sceneId, layerId: tab.layerId, frame, selected: tab.selected }],
+        playing: false, loopStart: null, loopEnd: null, pivot: null, selectedNode: null });
+    },
+    exitSymbol: () => {
+      if (!doc || !tab) return;
+      const stack = [...(tab.editStack ?? [])];
+      let location = stack.pop();
+      while (location && !resolveTimeline(doc, location.sceneId)) location = stack.pop();
+      const target = location ? resolveTimeline(doc, location.sceneId)! : doc.scenes[0];
+      setTab({ sceneId: target.id, layerId: location?.layerId ?? target.layers[0].id, frame: location?.frame ?? 0,
+        selected: location?.selected ?? [], selectedFrames: [], editStack: stack, playing: false,
+        loopStart: null, loopEnd: null, pivot: null, selectedNode: null });
+    },
     setTool: (tool) => setTab({ tool, selected: [], pivot: null, selectedNode: null }),
     select: (index) =>
       setTab({ selected: index === null ? [] : [index], pivot: null, selectedNode: null }),
@@ -797,6 +869,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
       setTab({
         sceneId,
+        editStack: [],
         layerId: next.layers[0].id,
         frame: 0,
         selected: [],

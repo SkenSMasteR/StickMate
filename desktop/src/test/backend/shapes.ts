@@ -1,3 +1,4 @@
+import { collectLibrary, importLibrary } from "./symbols";
 import { checkFigure, transformShape } from "../backend";
 import type { MockExtension } from "../backend";
 import { affineFrom, looksLikeImage } from "@/lib/document";
@@ -53,7 +54,8 @@ function checkClip(clip: ShapeClip): void {
   clip.shapes.forEach(checkShape);
 }
 
-export const handlers: MockExtension = ({ state, layer, edit, writable, keyAt, evaluateLayer }) => {
+export const handlers: MockExtension = (context) => {
+  const { state, layer, edit, writable, keyAt, evaluateLayer } = context;
   const snapshot = (target: Layer, frame: number): ShapeClip => {
     if (!Number.isInteger(frame) || frame < 0 || frame >= target.length) {
       throw new Error("frame is out of range");
@@ -73,6 +75,7 @@ export const handlers: MockExtension = ({ state, layer, edit, writable, keyAt, e
         return structuredClone(clip.shapes[i]);
       });
       checkClip(clip);
+      Object.assign(clip, collectLibrary(state(args.id as string).doc, clip.shapes, []));
       return clip;
     },
     doc_paste_shapes: (args) => {
@@ -80,6 +83,7 @@ export const handlers: MockExtension = ({ state, layer, edit, writable, keyAt, e
       checkClip(clip);
       let indices: number[] = [];
       const document = edit(args.id as string, (doc) => {
+        importLibrary(doc, clip, clip.shapes, [], context.id, context.reseedLayer);
         const target = layer(doc, args.sceneId as string, args.layerId as string);
         writable(target);
         const current = snapshot(target, args.frame as number);

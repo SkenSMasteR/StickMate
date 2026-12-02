@@ -249,7 +249,8 @@ function RulerStrip({
   vertical,
   background,
   left,
-  top
+  top,
+  origin = 0
 }: {
   dimension: number;
   scale: number;
@@ -257,14 +258,14 @@ function RulerStrip({
   background: string;
   left: number;
   top: number;
+  origin?: number;
 }) {
   const step = rulerStep(scale);
   const pixels = dimension * scale;
-  const ticks = gridPositions(step, dimension).map((value) => ({
-    at: value * scale,
-    label: String(value),
-    major: Math.round(value / step) % 5 === 0
-  }));
+  const ticks = gridPositions(step, dimension + Math.abs(origin)).map((value) => value + Math.floor(origin / step) * step)
+    .filter((value) => value >= origin && value <= origin + dimension).map((value) => ({
+      at: (value - origin) * scale, label: String(value), major: Math.round(value / step) % 5 === 0
+    }));
   return (
     <svg
       data-ruler={vertical ? "left" : "top"}
@@ -367,7 +368,8 @@ function ShapeNode({
   interactive,
   cursor,
   selected,
-  onDown
+  onDown,
+  onEdit
 }: {
   shape: Shape;
   uid: string;
@@ -375,6 +377,7 @@ function ShapeNode({
   cursor: string;
   selected: boolean;
   onDown: (event: ReactPointerEvent) => void;
+  onEdit?: () => void;
 }) {
   const colorId = useId();
   const groupContainer = useRef<SVGGElement>(null);
@@ -615,6 +618,7 @@ function ShapeNode({
         data-group
         ref={groupContainer}
         onPointerDown={down}
+        onDoubleClick={interactive && onEdit ? (event) => { event.stopPropagation(); onEdit(); } : undefined}
         style={{ cursor: interactive ? cursor : undefined }}
       >
         {interactive && (
@@ -753,13 +757,14 @@ function layerStyle(blend: Blend, effects: Effect[]): CSSProperties {
   return style;
 }
 
-function LayerContent({
+export function LayerContent({
   evaluated,
   transform,
   interactive,
   cursor,
   selected,
   onDown,
+  onEdit,
   children
 }: {
   evaluated: EvalLayer;
@@ -768,6 +773,7 @@ function LayerContent({
   cursor: string;
   selected: number[];
   onDown: (index: number, event: ReactPointerEvent) => void;
+  onEdit?: (index: number) => void;
   children?: ReactNode;
 }) {
   const clipId = evaluated.mask ? `clip-${evaluated.id}` : undefined;
@@ -786,6 +792,7 @@ function LayerContent({
           cursor={cursor}
           selected={interactive && selected.includes(index)}
           onDown={(event) => onDown(index, event)}
+          onEdit={() => onEdit?.(index)}
         />
       ))}
       {children}
@@ -899,6 +906,8 @@ export default function Canvas() {
     setDraft(null);
   }, [doc?.id, tab?.sceneId, tab?.layerId, tab?.frame]);
 
+  useEffect(() => { setPan({ x: 0, y: 0 }); }, [doc?.id, tab?.sceneId]);
+
   useEffect(() => () => commitRef.current(false), [tab?.tool]);
 
   useEffect(() => {
@@ -958,6 +967,9 @@ export default function Canvas() {
       ? Math.min((host.width - 48) / doc.width, (host.height - 48) / doc.height)
       : 1;
   const scale = Math.max(0.02, fit * tab.zoom);
+  const symbolEditing = tab.sceneId.startsWith("symbol:");
+  const originX = symbolEditing ? -doc.width / 2 : 0;
+  const originY = symbolEditing ? -doc.height / 2 : 0;
   const current = frames.find((item) => item.frame === frame) ?? frames.reduce<EvalFrame | undefined>((closest, item) =>
     !closest || Math.abs(item.frame - frame) < Math.abs(closest.frame - frame) ? item : closest, undefined);
   const onion = tab.onion && !tab.playing ? frames.filter((item) => item.frame !== frame && (item.frame < frame || tab.futureOnion)) : [];
@@ -981,7 +993,7 @@ export default function Canvas() {
     if (!rect) {
       return { x: 0, y: 0 };
     }
-    return { x: (clientX - rect.left) / scale, y: (clientY - rect.top) / scale };
+    return { x: originX + (clientX - rect.left) / scale, y: originY + (clientY - rect.top) / scale };
   };
 
   const toShape = (point: Point): Point => {
@@ -1031,7 +1043,7 @@ export default function Canvas() {
       });
     }
     return collectTargets(
-      { width: doc.width, height: doc.height },
+      { width: doc.width, height: doc.height, x: originX, y: originY },
       { enabled: view.grid, size: view.gridSize },
       boxes
     );
@@ -1944,6 +1956,10 @@ export default function Canvas() {
             onDown={(index, event) =>
               onShapeDown(index, item.shapes[index], event)
             }
+            onEdit={(index) => {
+              const source = heldKey(layer, frame)?.shapes[index];
+              if (tab.tool === "select" && source?.kind === "Instance") actions.editSymbol(source.symbol);
+            }}
           >
             {!faded && pendingInk.filter((entry) => entry.docId === doc.id &&
               entry.sceneId === tab.sceneId && entry.layerId === item.id && entry.frame === frame
@@ -2041,6 +2057,7 @@ export default function Canvas() {
         <>
           <RulerStrip
             dimension={doc.width}
+            origin={originX}
             scale={scale}
             vertical={false}
             background={view.backdrop}
@@ -2049,6 +2066,7 @@ export default function Canvas() {
           />
           <RulerStrip
             dimension={doc.height}
+            origin={originY}
             scale={scale}
             vertical
             background={view.backdrop}
@@ -2065,9 +2083,9 @@ export default function Canvas() {
           ref={svgRef}
           width={doc.width * scale}
           height={doc.height * scale}
-          viewBox={`0 0 ${doc.width} ${doc.height}`}
+          viewBox={`${originX} ${originY} ${doc.width} ${doc.height}`}
           className="border border-border"
-          style={{ cursor, touchAction: "none" }}
+          style={{ cursor, touchAction: "none", overflow: symbolEditing ? "visible" : undefined }}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
@@ -2135,8 +2153,8 @@ export default function Canvas() {
           )}
           <rect
             data-stage
-            x={0}
-            y={0}
+            x={originX}
+            y={originY}
             width={doc.width}
             height={doc.height}
             fill={view.checkerboard ? "url(#stickmate-transparency)" : doc.background}
@@ -2144,14 +2162,15 @@ export default function Canvas() {
           {view.grid && (
             <rect
               data-view-grid
-              x={0}
-              y={0}
+              x={originX}
+              y={originY}
               width={doc.width}
               height={doc.height}
               fill="url(#stickmate-grid)"
               pointerEvents="none"
             />
           )}
+          {symbolEditing && <path data-symbol-origin d="M -8 0 H 8 M 0 -8 V 8" fill="none" stroke="#64748b" strokeWidth={1 / scale} pointerEvents="none" />}
           {onion.map((item) => (
             <g key={item.frame} data-onion-mode={view.onionMode} data-onion-direction={item.frame < frame ? "past" : "future"} pointerEvents="none">
               {renderLayers(item.layers, true)}
@@ -2321,9 +2340,9 @@ export default function Canvas() {
                 <line
                   data-snap-line="x"
                   x1={snapLines.x}
-                  y1={0}
+                  y1={originY}
                   x2={snapLines.x}
-                  y2={doc.height}
+                  y2={originY + doc.height}
                   stroke="#f43f5e"
                   strokeWidth={1}
                   vectorEffect="non-scaling-stroke"
@@ -2332,9 +2351,9 @@ export default function Canvas() {
               {snapLines.y !== null && (
                 <line
                   data-snap-line="y"
-                  x1={0}
+                  x1={originX}
                   y1={snapLines.y}
-                  x2={doc.width}
+                  x2={originX + doc.width}
                   y2={snapLines.y}
                   stroke="#f43f5e"
                   strokeWidth={1}
@@ -2427,8 +2446,8 @@ export default function Canvas() {
               ].map((ring) => (
                 <rect
                   key={ring.ratio}
-                  x={(doc.width * (1 - ring.ratio)) / 2}
-                  y={(doc.height * (1 - ring.ratio)) / 2}
+                  x={originX + (doc.width * (1 - ring.ratio)) / 2}
+                  y={originY + (doc.height * (1 - ring.ratio)) / 2}
                   width={doc.width * ring.ratio}
                   height={doc.height * ring.ratio}
                   fill="none"

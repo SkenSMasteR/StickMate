@@ -61,6 +61,7 @@ function fixtureTab(): TabState {
   return {
     sceneId: "s1",
     layerId: "l1",
+    editStack: [],
     collapsedFolders: [],
     frame: 1,
     selectedFrames: [],
@@ -172,6 +173,10 @@ describe("command model", () => {
       "align.distributeH",
       "align.distributeV",
       "view.palette",
+      "symbol.convert",
+      "symbol.create",
+      "symbol.edit",
+      "symbol.exit",
       "playback.loopClear",
       "edit.bringToFront",
       "edit.sendToBack",
@@ -211,7 +216,7 @@ describe("command model", () => {
     ]) {
       expect(ids, id).toContain(id);
     }
-    expect(commands.length).toBe(111);
+    expect(commands.length).toBe(115);
     expect(commands.find((item) => item.id === "project.importAnimate")?.disabled).toBe(false);
     expect(commands.find((item) => item.id === "project.exportAnimate")?.disabled).toBe(false);
     for (const command of commands) {
