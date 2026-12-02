@@ -147,7 +147,7 @@ fn check_shape(shape: &Shape) -> Result<(), String> {
                     [m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|v| v.is_finite())
                 })
         }
-        Shape::Path {
+        Shape::Path { stroke_style: _,
             nodes,
             closed,
             fill,
@@ -315,7 +315,7 @@ pub(crate) fn converted(
                     }
                 })
                 .collect();
-            ellipse_path = Shape::Path {
+            ellipse_path = Shape::Path { stroke_style: None,
                 nodes,
                 closed: true,
                 fill: fill.clone(),

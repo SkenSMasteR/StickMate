@@ -39,6 +39,7 @@ import type {
   Transform
 } from "@/lib/document";
 import { symbolFilterPadding } from "@/lib/symbol-filters";
+import { strokeData } from "@/lib/stroke";
 import SymbolFilterDefs from "./SymbolFilterDefs";
 import { usePrefs } from "@/lib/prefs";
 import { collectTargets, mapBounds, snapDelta, snapPoint } from "@/lib/snapping";
@@ -553,6 +554,7 @@ function ShapeNode({
 
   if (shape.kind === "Path") {
     const d = pathData(shape.nodes, shape.closed);
+    const styled = shape.strokeStyle && shape.stroke !== "none" && shape.width > 0;
     return (
       <g onPointerDown={down} style={{ cursor: interactive ? cursor : undefined }}>
         {defs}
@@ -567,11 +569,12 @@ function ShapeNode({
         <path
           d={d}
           fill={shape.closed ? fillOf(shape.fill) : "none"}
-          stroke={shape.stroke}
+          stroke={styled ? "none" : shape.stroke}
           strokeWidth={shape.width}
           strokeLinecap="round"
           strokeLinejoin="round"
         />
+        {styled && <path d={strokeData(shape)} fill={shape.stroke} fillRule="nonzero" />}
         {outline}
       </g>
     );

@@ -11,6 +11,7 @@ use crate::document::{
     LoopMode, Point, Scene, Shape, Symbol, SymbolFilter, SymbolFilterKind, SymbolKind, TextAlign, Transform,
 };
 use crate::path::PathNode;
+use crate::stroke::{StrokeCap, StrokeJoin, StrokeScale, StrokeStyle, WidthMarker};
 use crate::xfl;
 
 const PROJECT_LIMIT: usize = 8 * 1024 * 1024;
@@ -1318,7 +1319,7 @@ fn shape(el: &Element, place: Affine, notes: &mut Notes) -> Vec<Shape> {
         notes.filters += 1;
     }
     let fills = fills(el, &place, notes);
-    let strokes = strokes(el, notes);
+    let strokes = strokes(el, &place, notes);
     let mut painted: Vec<FaceRun> = Vec::new();
     let mut halves: Vec<HalfEdge> = Vec::new();
     let mut fills_out: Vec<Shape> = Vec::new();
@@ -1341,12 +1342,12 @@ fn shape(el: &Element, place: Affine, notes: &mut Notes) -> Vec<Shape> {
                 let last = run.nodes.len() - 1;
                 let ring = run.nodes.len() > 3 && same(&run.nodes[0].point, &run.nodes[last].point);
                 if ring {
-                    let (stroke_ink, width) = stroke.map_or(("none".to_string(), 0.0), |value| value);
+                    let (stroke_ink, width, stroke_style) = stroke.map_or(("none".to_string(), 0.0, None), |(ink, width, style)| (ink, width, Some(style)));
                     let (fill, gradient) = seal.map_or(("none".to_string(), None), |paint| {
                         (paint.ink, paint.gradient)
                     });
                     if fill != "none" || stroke_ink != "none" {
-                        fills_out.push(Shape::Path {
+                        fills_out.push(Shape::Path { stroke_style,
                             nodes: placed(run.nodes[..last].to_vec(), &place),
                             closed: true,
                             fill,
@@ -1357,8 +1358,8 @@ fn shape(el: &Element, place: Affine, notes: &mut Notes) -> Vec<Shape> {
                     }
                     continue;
                 }
-                if let Some((ink, width)) = stroke {
-                    strokes_out.push(Shape::Path {
+                if let Some((ink, width, style)) = stroke {
+                    strokes_out.push(Shape::Path { stroke_style: Some(style),
                         nodes: placed(run.nodes.clone(), &place),
                         closed: false,
                         fill: "none".to_string(),
@@ -1379,7 +1380,7 @@ fn shape(el: &Element, place: Affine, notes: &mut Notes) -> Vec<Shape> {
     let (face_list, isolated) = faces(&halves, &mut consumed);
     for (face, ring) in face_list {
         if let Some(paint) = paint_at(&fills, face) {
-            fills_out.push(Shape::Path {
+            fills_out.push(Shape::Path { stroke_style: None,
                 nodes: placed(ring, &place),
                 closed: true,
                 fill: paint.ink,
@@ -1395,7 +1396,7 @@ fn shape(el: &Element, place: Affine, notes: &mut Notes) -> Vec<Shape> {
         }
         let Some(paint) = run.seal else { continue };
         if run.nodes.len() > 2 {
-            fills_out.push(Shape::Path {
+            fills_out.push(Shape::Path { stroke_style: None,
                 nodes: placed(run.nodes, &place),
                 closed: true,
                 fill: paint.ink,
@@ -1646,7 +1647,7 @@ fn paint_at(styles: &[(usize, Option<Paint>)], index: usize) -> Option<Paint> {
         .and_then(|(_, paint)| paint.clone())
 }
 
-fn stroke_at(styles: &[(usize, Option<(String, f64)>)], index: usize) -> Option<(String, f64)> {
+fn stroke_at(styles: &[(usize, Option<(String, f64, StrokeStyle)>)], index: usize) -> Option<(String, f64, StrokeStyle)> {
     styles
         .iter()
         .find(|(position, _)| *position == index)
@@ -1754,7 +1755,7 @@ fn ink_of(value: &Element) -> String {
     )
 }
 
-fn strokes(el: &Element, notes: &mut Notes) -> Vec<(usize, Option<(String, f64)>)> {
+fn strokes(el: &Element, place: &Affine, notes: &mut Notes) -> Vec<(usize, Option<(String, f64, StrokeStyle)>)> {
     let mut out = Vec::new();
     for holder in named(el, "strokes") {
         for style in named(holder, "StrokeStyle") {
@@ -1778,7 +1779,19 @@ fn strokes(el: &Element, notes: &mut Notes) -> Vec<(usize, Option<(String, f64)>
                 }
                 Some(_) => None,
             };
-            out.push((index, ink.map(|(color, width)| (color, width.max(0.5)))));
+            let value = style.children.first();
+            let profile = value.map(|value| StrokeStyle {
+                cap: match value.attr("caps") { Some("none") => StrokeCap::Butt, Some("square") => StrokeCap::Square, _ => StrokeCap::Round },
+                join: match value.attr("joints") { Some("miter") => StrokeJoin::Miter, Some("bevel") => StrokeJoin::Bevel, _ => StrokeJoin::Round },
+                miter_limit: value.number("miterLimit", 3.0).clamp(1.0, 1000.0),
+                scale_mode: if value.attr("scaleMode") == Some("none") { StrokeScale::None } else { StrokeScale::Normal },
+                matrix: *place,
+                widths: child(value, "VariablePointWidth").map(|widths| named(widths, "WidthMarker").into_iter().map(|marker| WidthMarker {
+                    position: marker.number("position", 0.0), left: marker.number("left", 0.5), right: marker.number("right", 0.5), corner: marker.attr("type") == Some("corner"),
+                }).collect()).unwrap_or_default(),
+            }).unwrap_or_default();
+            let profile = if profile.validate().is_ok() { profile } else { StrokeStyle { widths: Vec::new(), ..profile } };
+            out.push((index, ink.map(|(color, width)| (color, width.max(0.5), profile))));
         }
     }
     out
@@ -2333,6 +2346,30 @@ mod tests {
             }
             other => panic!("expected a path, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn variable_width_strokes_preserve_geometry_and_styles_through_xfl() {
+        let body = r##"<DOMShape><matrix><Matrix a="2" b="0.5" c="-0.3" d="3" tx="20" ty="10"/></matrix><strokes><StrokeStyle index="1"><SolidStroke scaleMode="normal" caps="square" joints="miter" miterLimit="12" weight="15.4"><fill><SolidColor color="#123456" alpha="0.5"/></fill><VariablePointWidth><WidthMarker position="0" left="0" right="0" type="corner"/><WidthMarker position="0.5" left="0.5" right="0.25"/><WidthMarker position="1" left="0" right="0" type="corner"/></VariablePointWidth></SolidStroke></StrokeStyle></strokes><edges><Edge strokeStyle="1" edges="!0 0|2000 0"/></edges></DOMShape>"##;
+        let doc = parsed(&stage_xml(&art(&plain(0, 1, body))));
+        let shape = &doc.scenes[0].layers[0].keys[0].shapes[0];
+        let Shape::Path { nodes, stroke_style: Some(style), width, .. } = shape else { panic!("styled path"); };
+        assert_eq!(style.cap,StrokeCap::Square);
+        assert_eq!(style.join,StrokeJoin::Miter);
+        assert_eq!(style.miter_limit,12.0);
+        assert_eq!(style.scale_mode,StrokeScale::Normal);
+        assert_eq!(style.widths.len(),3);
+        assert_eq!(style.widths[1].right,0.25);
+        assert!(!style.widths[1].corner);
+        let before=crate::stroke::outline(nodes,false,*width,style);
+        let xml=xfl::document_xml(&doc);
+        assert!(xml.contains("<VariablePointWidth>"));
+        assert!(xml.contains("weight=\"15.4\""));
+        let again=parsed(&xml);
+        let Shape::Path { nodes: next, stroke_style: Some(next_style), width: next_width, .. } = &again.scenes[0].layers[0].keys[0].shapes[0] else { panic!("styled path"); };
+        assert_eq!(style,next_style);
+        assert_eq!(nodes,next);
+        assert_eq!(before,crate::stroke::outline(next,false,*next_width,next_style));
     }
 
     #[test]

@@ -459,6 +459,8 @@ pub enum Shape {
     },
     Path {
         nodes: Vec<PathNode>,
+        #[serde(default, rename = "strokeStyle", skip_serializing_if = "Option::is_none")]
+        stroke_style: Option<crate::stroke::StrokeStyle>,
         closed: bool,
         fill: String,
         stroke: String,
@@ -698,6 +700,20 @@ pub fn shape_bounds(shape: &Shape) -> Bounds {
             nodes,
             closed,
             width,
+            stroke_style: Some(style),
+            stroke,
+            fill,
+            gradient,
+        } if stroke != "none" && *width > 0.0 => {
+            let mut points: Vec<_> = crate::stroke::outline(nodes, *closed, *width, style).into_iter().flatten().collect();
+            if *closed && (fill != "none" || gradient.is_some()) { points.extend(flatten_path(nodes, true)); }
+            if points.is_empty() { points.extend(flatten_path(nodes, *closed)); }
+            points_bounds(&points, 0.0)
+        },
+        Shape::Path {
+            nodes,
+            closed,
+            width,
             ..
         } => points_bounds(&flatten_path(nodes, *closed), *width),
         Shape::Text {
@@ -758,7 +774,7 @@ fn corners_path(
     width: f64,
     gradient: Option<Gradient>,
 ) -> Shape {
-    Shape::Path {
+    Shape::Path { stroke_style: None,
         nodes: corners
             .iter()
             .map(|point| PathNode {
@@ -844,14 +860,14 @@ pub(crate) fn transform_shape(
             color: color.clone(),
             width: *width,
         }),
-        Shape::Path {
+        Shape::Path { stroke_style,
             nodes,
             closed,
             fill,
             stroke,
             width,
             gradient,
-        } => Ok(Shape::Path {
+        } => Ok(Shape::Path { stroke_style: stroke_style.as_ref().map(|style| { let mut style = style.clone(); style.matrix = compose_affine(matrix, &style.matrix); style }),
             nodes: nodes
                 .iter()
                 .map(|node| PathNode {
@@ -1335,6 +1351,20 @@ fn inside_polygon(p: &Point, vertices: &[Point]) -> bool {
 
 fn shape_hit(shape: &Shape, p: &Point, radius: f64) -> bool {
     match shape {
+        Shape::Path { nodes, closed, width, stroke_style: Some(style), stroke, fill, gradient } => {
+            let polygons = if stroke != "none" { crate::stroke::outline(nodes, *closed, *width, style) } else { Vec::new() };
+            let mut winding = 0;
+            for polygon in &polygons {
+                for (i,a) in polygon.iter().enumerate() {
+                    let b=&polygon[(i+1)%polygon.len()];
+                    if near_segment(p,a,b,radius) { return true; }
+                    let side=(b.x-a.x)*(p.y-a.y)-(p.x-a.x)*(b.y-a.y);
+                    if a.y<=p.y && b.y>p.y && side>0.0 { winding+=1; }
+                    if a.y>p.y && b.y<=p.y && side<0.0 { winding-=1; }
+                }
+            }
+            winding != 0 || (*closed && (fill != "none" || gradient.is_some()) && inside_polygon(p,&flatten_path(nodes,true)))
+        },
         Shape::Group { .. } | Shape::Instance { .. } => {
             let box_ = shape_bounds(shape);
             p.x >= box_.x - radius
@@ -1455,6 +1485,7 @@ fn densify(path: &[Point], spacing: f64) -> Vec<Point> {
 }
 
 pub(crate) fn validate(shape: &Shape) -> Result<(), String> {
+    if let Shape::Path { stroke_style: Some(style), .. } = shape { style.validate()?; }
     if let Some(gradient) = shape_gradient(shape) {
         validate_gradient(gradient)?;
     }
@@ -2565,7 +2596,7 @@ fn mix_handle(
     ))
 }
 
-fn mix_affine(a: &Affine, b: &Affine, t: f64) -> Affine {
+pub(crate) fn mix_affine(a: &Affine, b: &Affine, t: f64) -> Affine {
     Affine {
         a: mix(a.a, b.a, t),
         b: mix(a.b, b.b, t),
@@ -2878,7 +2909,7 @@ fn mix_shape(a: &Shape, b: &Shape, t: f64) -> Shape {
             width: mix(*width, *bwidth, t),
         },
         (
-            Shape::Path {
+            Shape::Path { stroke_style,
                 nodes,
                 closed,
                 fill,
@@ -2886,7 +2917,7 @@ fn mix_shape(a: &Shape, b: &Shape, t: f64) -> Shape {
                 width,
                 gradient,
             },
-            Shape::Path {
+            Shape::Path { stroke_style: bstroke_style,
                 nodes: bnodes,
                 closed: bclosed,
                 fill: bf,
@@ -2894,7 +2925,7 @@ fn mix_shape(a: &Shape, b: &Shape, t: f64) -> Shape {
                 width: bwidth,
                 gradient: bgradient,
             },
-        ) if closed == bclosed && nodes.len() == bnodes.len() && nodes.len() > 1 => Shape::Path {
+        ) if closed == bclosed && nodes.len() == bnodes.len() && nodes.len() > 1 => Shape::Path { stroke_style: crate::stroke::mix(stroke_style, bstroke_style, t),
             nodes: nodes
                 .iter()
                 .zip(bnodes)
@@ -3109,7 +3140,7 @@ fn curved_ellipse(shape: &Shape, rotation: f64) -> Shape {
             stroke,
             width,
             gradient,
-        } if rotation % 90.0 != 0.0 => Shape::Path {
+        } if rotation % 90.0 != 0.0 => Shape::Path { stroke_style: None,
             nodes: crate::xfl::ellipse_nodes(*x, *y, *w, *h),
             closed: true,
             fill: fill.clone(),
@@ -5838,7 +5869,7 @@ mod tests {
     #[test]
     fn shape_tween_endpoint_edits_refresh_mapping_and_undo() {
         let fixture = Fixture::new("morph-edit");
-        let path = |points: &[(f64, f64)]| Shape::Path { nodes: points.iter().map(|&(x, y)| PathNode { point: Point { x, y }, handle_in: None, handle_out: None }).collect(), closed: false, fill: "none".into(), stroke: "#000000".into(), width: 2.0, gradient: None };
+        let path = |points: &[(f64, f64)]| Shape::Path { stroke_style: None, nodes: points.iter().map(|&(x, y)| PathNode { point: Point { x, y }, handle_in: None, handle_out: None }).collect(), closed: false, fill: "none".into(), stroke: "#000000".into(), width: 2.0, gradient: None };
         fixture.store.edit(&fixture.doc.id, |doc| {
             let layer = doc.leaf_mut(&fixture.scene, &fixture.layer)?;
             layer.keys[0].shapes = vec![path(&[(0.0, 0.0), (20.0, 0.0)])];
@@ -6031,7 +6062,7 @@ mod tests {
     #[test]
     fn tween_interpolates_path_points_and_handles() {
         let fixture = Fixture::new("tween-path");
-        let start = Shape::Path {
+        let start = Shape::Path { stroke_style: None,
             nodes: vec![
                 PathNode {
                     point: Point { x: 0.0, y: 0.0 },
@@ -6050,7 +6081,7 @@ mod tests {
             width: 2.0,
             gradient: None,
         };
-        let end = Shape::Path {
+        let end = Shape::Path { stroke_style: None,
             nodes: vec![
                 PathNode {
                     point: Point { x: 20.0, y: 0.0 },
@@ -6073,7 +6104,7 @@ mod tests {
         let middle = frames[1].layers[0].shapes[0].clone();
         assert_eq!(
             middle,
-            Shape::Path {
+            Shape::Path { stroke_style: None,
                 nodes: vec![
                     PathNode {
                         point: Point { x: 10.0, y: 0.0 },
@@ -8086,7 +8117,7 @@ mod tests {
     }
 
     fn curve_path(closed: bool) -> Shape {
-        Shape::Path {
+        Shape::Path { stroke_style: None,
             nodes: curve_nodes(),
             closed,
             fill: "#ff0000".to_string(),
@@ -8130,7 +8161,7 @@ mod tests {
     fn path_validation_rejects_bad_input() {
         let fixture = Fixture::new("pathbad");
         let id = &fixture.doc.id;
-        let single = Shape::Path {
+        let single = Shape::Path { stroke_style: None,
             nodes: vec![PathNode {
                 point: Point { x: 0.0, y: 0.0 },
                 handle_in: None,
@@ -8158,7 +8189,7 @@ mod tests {
         );
         let mut nodes = curve_nodes();
         nodes[0].handle_out = Some(Point { x: f64::NAN, y: 0.0 });
-        let non_finite = Shape::Path {
+        let non_finite = Shape::Path { stroke_style: None,
             nodes,
             closed: false,
             fill: "#ff0000".to_string(),
@@ -8173,7 +8204,7 @@ mod tests {
                 .expect_err("nan"),
             "path coordinates must be finite"
         );
-        let zero_width = Shape::Path {
+        let zero_width = Shape::Path { stroke_style: None,
             nodes: curve_nodes(),
             closed: false,
             fill: "#ff0000".to_string(),
@@ -8203,7 +8234,7 @@ mod tests {
                     &fixture.layer,
                     0,
                     0,
-                    Shape::Path {
+                    Shape::Path { stroke_style: None,
                         nodes: shrunk,
                         closed: false,
                         fill: "#ff0000".to_string(),
@@ -8223,7 +8254,7 @@ mod tests {
                 &fixture.layer,
                 0,
                 0,
-                Shape::Path {
+                Shape::Path { stroke_style: None,
                     nodes: curve_nodes(),
                     closed: false,
                     fill: "#ff0000".to_string(),
@@ -8234,6 +8265,25 @@ mod tests {
             )
             .expect("unstroked");
         assert_eq!(fixture.target(&fixture.store.get(id).expect("get")).keys[0].shapes.len(), 1);
+    }
+
+    #[test]
+    fn styled_path_picking_follows_wide_edges_and_ignores_empty_tips() {
+        let shape = Shape::Path {
+            nodes: vec![PathNode { point: Point {x:0.0,y:0.0}, handle_in: None, handle_out: None },PathNode { point: Point {x:100.0,y:0.0}, handle_in: None, handle_out: None }],
+            closed: false, fill: "none".into(), stroke: "#000000".into(), width: 10.0, gradient: None,
+            stroke_style: Some(crate::stroke::StrokeStyle { cap: crate::stroke::StrokeCap::Butt, widths: vec![crate::stroke::WidthMarker {position:0.0,left:0.0,right:0.0,corner:true},crate::stroke::WidthMarker {position:0.5,left:2.0,right:0.25,corner:false},crate::stroke::WidthMarker {position:1.0,left:0.0,right:0.0,corner:true}], ..Default::default() }),
+        };
+        assert!(shape_hit(&shape,&Point {x:50.0,y:18.0},0.0));
+        assert!(!shape_hit(&shape,&Point {x:50.0,y:-4.0},0.0));
+        assert!(!shape_hit(&shape,&Point {x:0.0,y:4.0},0.0));
+        assert!(shape_hit(&shape,&Point {x:50.0,y:21.0},2.0));
+        let ring=Shape::Path {
+            nodes: [(0.0,0.0),(100.0,0.0),(100.0,100.0),(0.0,100.0)].into_iter().map(|(x,y)|PathNode { point: Point {x,y}, handle_in: None, handle_out: None }).collect(),
+            closed:true,fill:"none".into(),stroke:"#000000".into(),width:10.0,gradient:None,stroke_style:Some(Default::default()),
+        };
+        assert!(shape_hit(&ring,&Point {x:50.0,y:3.0},0.0));
+        assert!(!shape_hit(&ring,&Point {x:50.0,y:50.0},0.0));
     }
 
     #[test]

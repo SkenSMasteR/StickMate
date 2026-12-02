@@ -93,8 +93,8 @@ fn styled(nodes: Vec<PathNode>, closed: bool, prototypes: &[Shape]) -> Option<Sh
         let (other, other_closed) = path(shape)?;
         (other_closed == closed).then(|| (geometry_cost(&nodes, other, closed), shape))
     }).min_by(|a, b| a.0.total_cmp(&b.0))?.1;
-    let Shape::Path { fill, stroke, width, gradient, .. } = prototype else { return None; };
-    Some(Shape::Path { nodes, closed, fill: fill.clone(), stroke: stroke.clone(), width: *width, gradient: gradient.clone() })
+    let Shape::Path { fill, stroke, width, gradient, stroke_style, .. } = prototype else { return None; };
+    Some(Shape::Path { stroke_style: stroke_style.clone(), nodes, closed, fill: fill.clone(), stroke: stroke.clone(), width: *width, gradient: gradient.clone() })
 }
 
 pub fn from_source(source: MorphSource, start: &[Shape], end: &[Shape]) -> Option<MorphTween> {
@@ -202,11 +202,11 @@ pub fn prepare(start: &[Shape], end: &[Shape]) -> Option<MorphTween> {
         }).min_by(|a, b| a.1.total_cmp(&b.1))?.0;
         let mut other = available.remove(index).clone();
         let Shape::Path { nodes: a_nodes, .. } = shape else { return None; };
-        let Shape::Path { nodes: b_nodes, .. } = &mut other else { return None; };
+        let Shape::Path { nodes: b_nodes, stroke_style, .. } = &mut other else { return None; };
         if a_nodes.len().max(b_nodes.len()) > 1024 { return None; }
         while a_nodes.len() < b_nodes.len() { split_to_match(a_nodes, b_nodes, closed); }
         while b_nodes.len() < a_nodes.len() { split_to_match(b_nodes, a_nodes, closed); }
-        align(a_nodes, b_nodes, closed);
+        if stroke_style.as_ref().map_or(true, |style| style.widths.is_empty()) { align(a_nodes, b_nodes, closed); }
         b.push(other);
     }
     Some(MorphTween { start: a, end: b, source_start: start.to_vec(), source_end: end.to_vec(), source: None })
@@ -265,7 +265,7 @@ pub fn export_source(morph: &MorphTween) -> MorphSource {
     let mut fills = Vec::new();
     let mut strokes = Vec::new();
     for (a, b) in morph.start.iter().zip(&morph.end) {
-        let (Shape::Path { nodes: a, closed, fill: af, stroke: ast, width: aw, gradient: ag }, Shape::Path { nodes: b, fill: bf, stroke: bst, width: bw, gradient: bg, .. }) = (a, b) else { continue; };
+        let (Shape::Path { stroke_style: _, nodes: a, closed, fill: af, stroke: ast, width: aw, gradient: ag }, Shape::Path { nodes: b, fill: bf, stroke: bst, width: bw, gradient: bg, .. }) = (a, b) else { continue; };
         let mut indexes = [-1; 4];
         for (side, (fill, stroke, width, gradient)) in [(af, ast, aw, ag), (bf, bst, bw, bg)].into_iter().enumerate() {
             if fill != "none" || gradient.is_some() {
@@ -299,7 +299,7 @@ mod tests {
     use super::*;
 
     fn shape(points: &[(f64, f64)], closed: bool) -> Shape {
-        Shape::Path { nodes: points.iter().map(|&(x, y)| PathNode { point: Point { x, y }, handle_in: None, handle_out: None }).collect(), closed, fill: "#ff0000".into(), stroke: "none".into(), width: 0.0, gradient: None }
+        Shape::Path { stroke_style: None, nodes: points.iter().map(|&(x, y)| PathNode { point: Point { x, y }, handle_in: None, handle_out: None }).collect(), closed, fill: "#ff0000".into(), stroke: "none".into(), width: 0.0, gradient: None }
     }
 
     #[test]
@@ -322,6 +322,17 @@ mod tests {
         assert_eq!(nodes[1].point, Point { x: 10.0, y: 15.0 });
         assert_eq!(nodes[0].handle_out, Some(Point { x: 0.0, y: 10.0 }));
         assert_eq!(nodes[2].handle_in, Some(Point { x: 20.0, y: 10.0 }));
+    }
+
+    #[test]
+    fn asymmetric_profiles_keep_their_endpoint_direction() {
+        let a = shape(&[(0.0,0.0),(20.0,0.0)],false);
+        let mut b = shape(&[(20.0,10.0),(0.0,10.0)],false);
+        if let Shape::Path { stroke_style, .. } = &mut b {
+            *stroke_style = Some(crate::stroke::StrokeStyle { widths: vec![crate::stroke::WidthMarker {position:0.0,left:0.0,right:0.5,corner:true},crate::stroke::WidthMarker {position:1.0,left:1.0,right:0.0,corner:true}], ..Default::default() });
+        }
+        let tween=prepare(&[a],&[b.clone()]).unwrap();
+        assert_eq!(tween.end,vec![b]);
     }
 
     #[test]

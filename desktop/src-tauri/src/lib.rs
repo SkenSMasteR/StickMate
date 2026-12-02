@@ -12,6 +12,7 @@ mod prefs;
 mod rig;
 mod shapes;
 pub mod sound;
+pub mod stroke;
 mod templates;
 mod tokens;
 mod updater;

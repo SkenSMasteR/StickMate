@@ -764,7 +764,7 @@ fn path_from(ring: &[Point], template: &Shape) -> Shape {
         ),
         _ => (String::new(), String::new(), 1.0, None::<Gradient>),
     };
-    Shape::Path {
+    Shape::Path { stroke_style: None,
         nodes,
         closed: true,
         fill,

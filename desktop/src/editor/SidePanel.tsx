@@ -65,6 +65,7 @@ import { cn } from "@/lib/utils";
 import Picker from "@/components/color-field";
 import NumberField from "./NumberField";
 import BitmapRig from "./BitmapRig";
+import StrokeFields from "./StrokeFields";
 import { useWorkspace } from "./workspace";
 
 const alignModes: Array<{
@@ -926,6 +927,7 @@ function ShapeFields({
           step={0.5}
           onCommit={(width) => onReplace(index, { ...shape, width })}
         />
+        <StrokeFields shape={shape} onChange={next => onReplace(index, next)} />
       </>
     );
   }
@@ -960,6 +962,7 @@ function ShapeFields({
           step={0.5}
           onCommit={(width) => onReplace(index, { ...shape, width })}
         />
+        <StrokeFields shape={shape} onChange={next => onReplace(index, next)} />
       </>
     );
   }

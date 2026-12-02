@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { BoolOp } from "./boolean";
+import { strokeOutline } from "./stroke";
 
 export type { BoolOp };
 
@@ -138,6 +139,7 @@ export type Shape =
   | {
       kind: "Path";
       nodes: PathNode[];
+      strokeStyle?: StrokeStyle | null;
       closed: boolean;
       fill: string;
       stroke: string;
@@ -412,16 +414,19 @@ export function looksLikeImage(source: string): boolean {
 }
 
 function pointsBounds(points: Point[], width: number): Bounds {
-  const xs = points.map((point) => point.x);
-  const ys = points.map((point) => point.y);
   const pad = width / 2;
-  const x = Math.min(...xs) - pad;
-  const y = Math.min(...ys) - pad;
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (const point of points) {
+    left = Math.min(left, point.x); top = Math.min(top, point.y);
+    right = Math.max(right, point.x); bottom = Math.max(bottom, point.y);
+  }
+  const x = left - pad;
+  const y = top - pad;
   return {
     x,
     y,
-    w: Math.max(...xs) + pad - x,
-    h: Math.max(...ys) + pad - y
+    w: right + pad - x,
+    h: bottom + pad - y
   };
 }
 
@@ -430,6 +435,12 @@ export function shapeBounds(shape: Shape): Bounds {
     return pointsBounds(shape.points, shape.width);
   }
   if (shape.kind === "Path") {
+    if (shape.strokeStyle && shape.stroke !== "none" && shape.width > 0) {
+      const points = strokeOutline(shape).flat();
+      if (shape.closed && (shape.fill !== "none" || shape.gradient)) points.push(...flattenPath(shape.nodes, true));
+      if (points.length) return pointsBounds(points, 0);
+      return pointsBounds(flattenPath(shape.nodes, shape.closed), 0);
+    }
     return pointsBounds(flattenPath(shape.nodes, shape.closed), shape.width);
   }
   if (shape.kind === "Text") {
@@ -1022,6 +1033,22 @@ export interface Keyframe {
   tween: boolean;
   easing?: Easing;
   label: string | null;
+}
+
+export interface WidthMarker {
+  position: number;
+  left: number;
+  right: number;
+  corner: boolean;
+}
+
+export interface StrokeStyle {
+  cap: "round" | "butt" | "square";
+  join: "round" | "miter" | "bevel";
+  miterLimit: number;
+  scaleMode: "normal" | "none";
+  matrix: Affine;
+  widths: WidthMarker[];
 }
 
 export type Blend =

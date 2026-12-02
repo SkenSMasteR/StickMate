@@ -1,5 +1,6 @@
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { combineShapes } from "@/lib/boolean";
+import { mixStrokeStyle } from "@/lib/stroke";
 import type { BoolOp } from "@/lib/boolean";
 import {
   affineFrom,
@@ -768,6 +769,7 @@ export function transformShape(
   if (shape.kind === "Path") {
     return {
       ...shape,
+      strokeStyle: shape.strokeStyle ? { ...shape.strokeStyle, matrix: composeAffine(matrix, shape.strokeStyle.matrix) } : shape.strokeStyle,
       gradient: transformedGradient(shape.gradient, matrix, 0),
       nodes: shape.nodes.map((node) => ({
         point: applyAffine(matrix, node.point),
@@ -1538,6 +1540,7 @@ function mixShape(a: Shape, b: Shape, t: number): Shape {
         };
       }),
       closed: a.closed,
+      strokeStyle: mixStrokeStyle(a.strokeStyle, b.strokeStyle, t),
       fill: mixColor(a.fill, b.fill, t),
       stroke: mixColor(a.stroke, b.stroke, t),
       width: mix(a.width, b.width, t),

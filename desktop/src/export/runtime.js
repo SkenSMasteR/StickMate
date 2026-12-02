@@ -3,6 +3,163 @@
 
   const TAU = Math.PI * 2;
 
+  function strokeWidthAt(markers, position, left) {
+    if (!markers.length) return 0.5;
+    const value = (i) => left ? markers[i].left : markers[i].right;
+    const last = markers.length - 1;
+    if (position <= markers[0].position) return value(0);
+    if (position >= markers[last].position) return value(last);
+    const i = markers.findIndex((m, i) => i < last && position <= markers[i + 1].position);
+    const slope = (i) => (value(i + 1) - value(i)) / (markers[i + 1].position - markers[i].position);
+    const tangent = (i) => {
+      if (i === 0) return slope(0);
+      if (i === last) return slope(last - 1);
+      const a = slope(i - 1), b = slope(i);
+      if (a * b <= 0) return 0;
+      const h0 = markers[i].position - markers[i - 1].position;
+      const h1 = markers[i + 1].position - markers[i].position;
+      const w0 = 2 * h1 + h0, w1 = h1 + 2 * h0;
+      return (w0 + w1) / (w0 / a + w1 / b);
+    };
+    const h = markers[i + 1].position - markers[i].position;
+    const t = clamp((position - markers[i].position) / h, 0, 1);
+    const a = markers[i].corner ? slope(i) : tangent(i);
+    const b = markers[i + 1].corner ? slope(i) : tangent(i + 1);
+    return Math.max(0, (2*t*t*t-3*t*t+1)*value(i)+(t*t*t-2*t*t+t)*h*a+(-2*t*t*t+3*t*t)*value(i+1)+(t*t*t-t*t)*h*b);
+  }
+
+  const strokeCache = new WeakMap();
+
+  function mixStrokeStyle(a, b, t) {
+    if (t <= 0 || (!a && !b)) return a;
+    if (t >= 1) return b;
+    const empty = () => ({cap:"round",join:"round",miterLimit:3,scaleMode:"none",matrix:IDENTITY_MATRIX,widths:[]});
+    a = a || empty(); b = b || empty();
+    let positions = [...a.widths, ...b.widths].map(m=>m.position).sort((a,b)=>a-b);
+    positions = positions.filter((p,i)=>i===0 || p-positions[i-1]>=1e-10);
+    if (positions.length>128) positions=Array.from({length:128},(_,i)=>i/127);
+    return {...a, matrix:mixAffine(a.matrix,b.matrix,t), miterLimit:mix(a.miterLimit,b.miterLimit,t), widths:positions.map(position=>({position,
+      left:mix(strokeWidthAt(a.widths,position,true),strokeWidthAt(b.widths,position,true),t),
+      right:mix(strokeWidthAt(a.widths,position,false),strokeWidthAt(b.widths,position,false),t),
+      corner:[...a.widths,...b.widths].some(m=>Math.abs(m.position-position)<1e-10 && m.corner)
+    }))};
+  }
+
+  function strokeOutline(shape) {
+    if (strokeCache.has(shape)) return strokeCache.get(shape);
+    const style = shape.strokeStyle;
+    if (!style || shape.nodes.length < 2 || shape.width <= 0) return [];
+    const matrix = style.matrix;
+    if (Math.abs(matrix.a*matrix.d-matrix.b*matrix.c) < 1e-12) return [];
+    const det = matrix.a*matrix.d-matrix.b*matrix.c;
+    const inv = {a:matrix.d/det,b:-matrix.b/det,c:-matrix.c/det,d:matrix.a/det,e:(matrix.c*matrix.f-matrix.d*matrix.e)/det,f:(matrix.b*matrix.e-matrix.a*matrix.f)/det};
+    const add = (a,b) => ({x:a.x+b.x,y:a.y+b.y});
+    const sub = (a,b) => ({x:a.x-b.x,y:a.y-b.y});
+    const mul = (a,t) => ({x:a.x*t,y:a.y*t});
+    const cross = (a,b) => a.x*b.y-a.y*b.x;
+    const length = (a) => Math.hypot(a.x,a.y);
+    const lerp = (a,b,t) => add(a,mul(sub(b,a),t));
+    const normal = (a) => ({x:-a.y,y:a.x});
+    const local = shape.nodes.map(n => ({point:applyAffine(inv,n.point),handle_in:n.handle_in&&applyAffine(inv,n.handle_in),handle_out:n.handle_out&&applyAffine(inv,n.handle_out)}));
+    let samples = [local[0].point];
+    const sample = (p,depth) => {
+      const world = p.map(p => applyAffine(matrix,p));
+      const span = sub(world[3],world[0]);
+      const flat = length(span)>1e-9 ? Math.max(Math.abs(cross(sub(world[1],world[0]),span)),Math.abs(cross(sub(world[2],world[0]),span)))/length(span) : Math.max(length(sub(world[1],world[0])),length(sub(world[2],world[0])));
+      const excess = length(sub(world[1],world[0]))+length(sub(world[2],world[1]))+length(sub(world[3],world[2]))-length(span);
+      if (depth>=10 || Math.max(flat,excess)<=1/64) { samples.push(p[3]); return; }
+      const a=lerp(p[0],p[1],.5), b=lerp(p[1],p[2],.5), c=lerp(p[2],p[3],.5);
+      const d=lerp(a,b,.5), e=lerp(b,c,.5), f=lerp(d,e,.5);
+      sample([p[0],a,d,f],depth+1);
+      sample([f,e,c,p[3]],depth+1);
+    };
+    for (let i=0;i<local.length-(shape.closed?0:1);i++) {
+      const a=local[i], b=local[(i+1)%local.length];
+      sample([a.point,a.handle_out||a.point,b.handle_in||b.point,b.point],0);
+    }
+    samples=samples.filter((p,i)=>i===0 || length(sub(p,samples[i-1]))>=1e-10);
+    if (samples.length<2) return [];
+    const distances=[0];
+    for (let i=1;i<samples.length;i++) distances.push(distances[i-1]+length(sub(samples[i],samples[i-1])));
+    const total=distances[distances.length-1];
+    if (total<1e-9) return [];
+    const mapped=style.scaleMode==="normal";
+    const frame=mapped?matrix:IDENTITY_MATRIX;
+    const worldScale=mapped?Math.hypot(matrix.a,matrix.b)+Math.hypot(matrix.c,matrix.d):1;
+    let positions=distances.map(d=>d/total);
+    if (style.widths.length) {
+      const steps=clamp(Math.ceil(Math.sqrt(shape.width*worldScale*64)),8,512);
+      const knots=[0,...style.widths.map(m=>m.position),1];
+      for (let j=1;j<knots.length;j++) for (let i=0;i<=steps;i++) positions.push(knots[j-1]+(knots[j]-knots[j-1])*i/steps);
+    }
+    positions.sort((a,b)=>a-b);
+    positions=positions.filter((p,i)=>i===0 || p-positions[i-1]>=1e-10);
+    const points=[], widths=[];
+    const mirrored=!mapped && matrix.a*matrix.d-matrix.b*matrix.c<0;
+    let cursor=0;
+    for (const position of positions) {
+      const distance=position*total;
+      while (cursor+2<samples.length && distances[cursor+1]<distance) cursor++;
+      const t=clamp((distance-distances[cursor])/(distances[cursor+1]-distances[cursor]),0,1);
+      const point=lerp(samples[cursor],samples[cursor+1],t);
+      points.push(mapped?point:applyAffine(matrix,point));
+      widths.push([shape.width*strokeWidthAt(style.widths,position,!mirrored),shape.width*strokeWidthAt(style.widths,position,mirrored)]);
+    }
+    const directions=points.slice(1).map((p,i)=>{const v=sub(p,points[i]);return mul(v,1/Math.max(length(v),1e-12));});
+    const arc=(center,radius,start,sweep)=>{
+      const steps=clamp(Math.ceil(Math.sqrt(radius*worldScale*64)*Math.abs(sweep)),2,256);
+      return Array.from({length:steps+1},(_,i)=>{const a=start+sweep*i/steps;return add(center,{x:radius*Math.cos(a),y:radius*Math.sin(a)});});
+    };
+    const last=points.length-1;
+    const edge=side=>{
+      const channel=side<0?1:0, vertices=[];
+      for(let i=0;i<(shape.closed?last:points.length);i++) {
+        const reach=widths[i][channel];
+        if(!shape.closed && (i===0 || i===last)) {
+          const direction=directions[i===0?0:last-1];
+          let point=add(points[i],mul(normal(direction),side*reach));
+          if(style.cap==="square") point=add(point,mul(direction,(widths[i][0]+widths[i][1])/2*(i===0?-1:1)));
+          vertices.push(point);
+          continue;
+        }
+        const before=directions[i===0?directions.length-1:i-1], after=directions[i];
+        const turn=cross(before,after), dot=before.x*after.x+before.y*after.y;
+        const a=mul(normal(before),side*reach), b=mul(normal(after),side*reach);
+        if(Math.abs(turn)<1e-9) {
+          if(dot<0 && style.join==="round") vertices.push(...arc(points[i],reach,Math.atan2(a.y,a.x),-Math.PI));
+          else vertices.push(add(points[i],b));
+          continue;
+        }
+        const intersection=add(a,mul(before,cross(sub(b,a),after)/turn));
+        const outer=turn*side<0;
+        if(outer && style.join==="round") vertices.push(...arc(points[i],reach,Math.atan2(a.y,a.x),Math.atan2(turn,dot)));
+        else if(!outer || (style.join==="miter" && length(intersection)<=style.miterLimit*reach)) vertices.push(add(points[i],intersection));
+        else vertices.push(add(points[i],a),add(points[i],b));
+      }
+      return vertices;
+    };
+    const left=edge(1), right=edge(-1).reverse();
+    let contours;
+    if(shape.closed) contours=[left,right];
+    else {
+      if(style.cap==="round") {
+        const n=normal(directions[last-1]), radius=(widths[last][0]+widths[last][1])/2;
+        const center=add(points[last],mul(n,(widths[last][0]-widths[last][1])/2));
+        left.push(...arc(center,radius,Math.atan2(n.y,n.x),-Math.PI));
+      }
+      for(const point of right) left.push(point);
+      if(style.cap==="round") {
+        const n=normal(directions[0]), radius=(widths[0][0]+widths[0][1])/2;
+        const center=add(points[0],mul(n,(widths[0][0]-widths[0][1])/2));
+        left.push(...arc(center,radius,Math.atan2(-n.y,-n.x),-Math.PI));
+      }
+      contours=[left];
+    }
+    const out=contours.map(vertices=>vertices.map(p=>applyAffine(frame,p)));
+    strokeCache.set(shape,out);
+    return out;
+  }
+
   function clamp(value, low, high) {
     return Math.min(high, Math.max(low, value));
   }
@@ -653,6 +810,7 @@
           };
         }),
         closed: a.closed,
+        strokeStyle: mixStrokeStyle(a.strokeStyle, b.strokeStyle, t),
         fill: mixColor(a.fill, b.fill, t),
         stroke: mixColor(a.stroke, b.stroke, t),
         width: mix(a.width, b.width, t),
@@ -819,6 +977,7 @@
     if (shape.kind === "Path") {
       return {
         ...shape,
+        strokeStyle: shape.strokeStyle ? { ...shape.strokeStyle, matrix: composeAffine(matrix, shape.strokeStyle.matrix) } : shape.strokeStyle,
         gradient: transformedGradient(shape.gradient, matrix, 0),
         nodes: shape.nodes.map(function (node) {
           return {
@@ -1410,10 +1569,12 @@
 
   function boundsOfPoints(points, padding = 0) {
     if (!points.length) return null;
-    const left = Math.min(...points.map((point) => point.x)) - padding;
-    const top = Math.min(...points.map((point) => point.y)) - padding;
-    return { x: left, y: top, w: Math.max(...points.map((point) => point.x)) + padding - left,
-      h: Math.max(...points.map((point) => point.y)) + padding - top };
+    let left=Infinity, top=Infinity, right=-Infinity, bottom=-Infinity;
+    for (const point of points) {
+      left=Math.min(left,point.x); top=Math.min(top,point.y);
+      right=Math.max(right,point.x); bottom=Math.max(bottom,point.y);
+    }
+    return { x:left-padding, y:top-padding, w:right-left+padding*2, h:bottom-top+padding*2 };
   }
 
   function transformBounds(box, matrix) {
@@ -1432,6 +1593,10 @@
 
   function paintBounds(shape, ctx) {
     if (shape.kind === "Instance") return null;
+    if (shape.kind === "Path" && shape.strokeStyle && shape.stroke !== "none" && shape.width > 0) {
+      const stroke = boundsOfPoints(strokeOutline(shape).flat());
+      return shape.closed && (shape.fill !== "none" || shape.gradient) ? unionPaintBounds([stroke, gradientBox(shape)]) : stroke;
+    }
     if (shape.kind === "Stroke") return boundsOfPoints(shape.points, shape.width / 2);
     if (shape.kind === "Text") {
       ctx.save();
@@ -1815,7 +1980,18 @@
         ctx.closePath();
         ctx.fill();
       }
-      ctx.stroke();
+      if (shape.strokeStyle) {
+        if (shape.stroke !== "none" && shape.width > 0) {
+          ctx.fillStyle = ink(shape.stroke);
+          ctx.beginPath();
+          for (const polygon of strokeOutline(shape)) {
+            ctx.moveTo(polygon[0].x, polygon[0].y);
+            for (let i = 1; i < polygon.length; i++) ctx.lineTo(polygon[i].x, polygon[i].y);
+            ctx.closePath();
+          }
+          ctx.fill();
+        }
+      } else ctx.stroke();
       return;
     }
     if (shape.kind === "Bitmap") {
@@ -2280,7 +2456,7 @@
     return player;
   }
 
-  const api = { load, audioPlan, createAudio };
+  const api = { load, audioPlan, createAudio, strokeOutline, strokeWidthAt, mixStrokeStyle };
   root.StickMate = api;
   if (typeof module === "object" && module.exports) {
     module.exports = api;

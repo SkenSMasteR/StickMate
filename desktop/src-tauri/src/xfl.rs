@@ -28,6 +28,8 @@ pub struct XflShape {
     pub fill: Option<(String, f64)>,
     pub gradient: Option<Gradient>,
     pub stroke: Option<(String, f64, f64)>,
+    pub stroke_style: Option<crate::stroke::StrokeStyle>,
+    pub matrix: Option<Affine>,
     pub contours: Vec<Contour>,
 }
 
@@ -756,6 +758,8 @@ fn push_elements(
                     if bone.length > 0.0 {
                         let (hex, channel) = color_alpha(&bone.color);
                         out.push(Element::Shape(XflShape {
+                            stroke_style: Some(crate::stroke::StrokeStyle::default()),
+                            matrix: None,
                             fill: None,
                             gradient: None,
                             stroke: Some((
@@ -832,11 +836,14 @@ fn push_elements(
                 }));
             }
             other => {
-                let Some(contour) = shape_contour(other, &matrix) else {
+                let stroke_style = if let Shape::Path { stroke_style, .. } = other { stroke_style.clone() } else { None };
+                let stroke_frame = stroke_style.as_ref().map(|style| compose(matrix, &style.matrix));
+                let contour_matrix = stroke_style.as_ref().and_then(|style| crate::stroke::inverse(&style.matrix)).unwrap_or(*matrix);
+                let Some(contour) = shape_contour(other, &contour_matrix) else {
                     continue;
                 };
-                let (fill, stroke) = ink_of(other, transform.scale, transform.opacity);
-                let gradient = if matches!(other, Shape::Path { closed: false, .. }) {
+                let (fill, stroke) = ink_of(other, if stroke_style.is_some() { 1.0 } else { transform.scale }, transform.opacity);
+                let mut gradient = if matches!(other, Shape::Path { closed: false, .. }) {
                     None
                 } else {
                     shape_gradient(other).map(|gradient| {
@@ -845,13 +852,19 @@ fn push_elements(
                         tinted(&placed, transform.opacity)
                     })
                 };
+                if let Some(inv) = stroke_frame.as_ref().and_then(crate::stroke::inverse) {
+                    gradient = crate::document::transformed_gradient(&gradient, &inv, 0.0);
+                }
                 if fill.is_none() && gradient.is_none() && stroke.is_none() {
                     continue;
                 }
+                let stroke_style = stroke_style.or_else(|| if matches!(other, Shape::Rect { .. }) { None } else { Some(crate::stroke::StrokeStyle::default()) });
                 out.push(Element::Shape(XflShape {
                     fill,
                     gradient,
                     stroke,
+                    stroke_style,
+                    matrix: stroke_frame,
                     contours: vec![contour],
                 }));
             }
@@ -942,23 +955,31 @@ pub fn export_frames(layer: &Layer, library: &mut Library) -> Vec<XflFrame> {
             .get(position + 1)
             .map(|next| next.frame)
             .unwrap_or_else(|| layer.length.max(key.frame + 1));
+        let elements = frame_elements(key, &key.transform, library);
         frames.push(XflFrame {
             morph: key.morph.as_ref().map(|morph| {
                 let mut source = crate::morph::export_source(morph);
                 let next = layer.keys.get(position + 1).unwrap_or(key);
+                let next_elements = frame_elements(next, &next.transform, library);
+                let inverse_frame = |elements: &[Element]| {
+                    let shapes: Vec<_> = elements.iter().filter_map(|element| if let Element::Shape(shape) = element { Some(shape) } else { None }).collect();
+                    if shapes.len() == 1 { shapes[0].matrix.as_ref().and_then(crate::stroke::inverse).unwrap_or_default() } else { Affine::default() }
+                };
+                let a = inverse_frame(&elements);
+                let b = inverse_frame(&next_elements);
                 for segment in &mut source.segments {
-                    segment.start_a = place(&key.transform, &segment.start_a);
-                    segment.start_b = place(&next.transform, &segment.start_b);
+                    segment.start_a = apply(&a,&place(&key.transform, &segment.start_a));
+                    segment.start_b = apply(&b,&place(&next.transform, &segment.start_b));
                     for curve in &mut segment.curves {
-                        curve.control_a = place(&key.transform, &curve.control_a);
-                        curve.anchor_a = place(&key.transform, &curve.anchor_a);
-                        curve.control_b = place(&next.transform, &curve.control_b);
-                        curve.anchor_b = place(&next.transform, &curve.anchor_b);
+                        curve.control_a = apply(&a,&place(&key.transform, &curve.control_a));
+                        curve.anchor_a = apply(&a,&place(&key.transform, &curve.anchor_a));
+                        curve.control_b = apply(&b,&place(&next.transform, &curve.control_b));
+                        curve.anchor_b = apply(&b,&place(&next.transform, &curve.anchor_b));
                     }
                 }
                 for hint in &mut source.hints {
-                    hint.start = place(&key.transform, &hint.start);
-                    hint.end = place(&next.transform, &hint.end);
+                    hint.start = apply(&a,&place(&key.transform, &hint.start));
+                    hint.end = apply(&b,&place(&next.transform, &hint.end));
                 }
                 source
             }),
@@ -971,7 +992,7 @@ pub fn export_frames(layer: &Layer, library: &mut Library) -> Vec<XflFrame> {
             tween: key.tween && position + 1 < layer.keys.len(),
             easing: key.easing.clone(),
             label: key.label.clone(),
-            elements: frame_elements(key, &key.transform, library),
+            elements,
         });
     }
     frames
@@ -1266,6 +1287,9 @@ fn morph_xml(source: &crate::morph::MorphSource, indent: &str) -> String {
 
 fn shape_xml(shape: &XflShape, indent: &str) -> String {
     let mut out = format!("{indent}<DOMShape>\n");
+    if let Some(m) = shape.matrix {
+        out.push_str(&format!("{indent}     <matrix><Matrix a=\"{}\" b=\"{}\" c=\"{}\" d=\"{}\" tx=\"{}\" ty=\"{}\"/></matrix>\n",m.a,m.b,m.c,m.d,m.e,m.f));
+    }
     let fill = match (&shape.gradient, &shape.fill) {
         (Some(gradient), _) => Some(gradient_fill(gradient)),
         (None, Some((color, alpha))) => Some(format!(
@@ -1280,9 +1304,17 @@ fn shape_xml(shape: &XflShape, indent: &str) -> String {
         ));
     }
     if let Some((color, alpha, width)) = &shape.stroke {
+        let style = shape.stroke_style.clone().unwrap_or(crate::stroke::StrokeStyle { cap: crate::stroke::StrokeCap::Butt, join: crate::stroke::StrokeJoin::Miter, ..Default::default() });
+        let cap = match style.cap { crate::stroke::StrokeCap::Round => "round", crate::stroke::StrokeCap::Butt => "none", crate::stroke::StrokeCap::Square => "square" };
+        let join = match style.join { crate::stroke::StrokeJoin::Round => "round", crate::stroke::StrokeJoin::Miter => "miter", crate::stroke::StrokeJoin::Bevel => "bevel" };
+        let scale = match style.scale_mode { crate::stroke::StrokeScale::Normal => "normal", crate::stroke::StrokeScale::None => "none" };
+        let markers = if style.widths.is_empty() { String::new() } else {
+            format!("<VariablePointWidth>{}</VariablePointWidth>",style.widths.iter().map(|m| format!("<WidthMarker position=\"{}\" left=\"{}\" right=\"{}\"{}/>",m.position,m.left,m.right,if m.corner { " type=\"corner\"" } else { "" })).collect::<String>())
+        };
         out.push_str(&format!(
-            "{indent}     <strokes>\n{indent}          <StrokeStyle index=\"1\">\n{indent}               <SolidStroke scaleMode=\"none\" caps=\"none\" joints=\"miter\" hAlign=\"center\" w=\"{}\">\n{indent}                    <SolidColor color=\"{}\"{} />\n{indent}               </SolidStroke>\n{indent}          </StrokeStyle>\n{indent}     </strokes>\n",
-            twips(*width),
+            "{indent}     <strokes>\n{indent}          <StrokeStyle index=\"1\">\n{indent}               <SolidStroke scaleMode=\"{scale}\" caps=\"{cap}\" joints=\"{join}\" miterLimit=\"{}\" weight=\"{}\">\n{indent}                    <fill><SolidColor color=\"{}\"{} /></fill>{markers}\n{indent}               </SolidStroke>\n{indent}          </StrokeStyle>\n{indent}     </strokes>\n",
+            style.miter_limit,
+            width,
             color,
             alpha_attr(*alpha)
         ));
@@ -1793,7 +1825,7 @@ mod tests {
         assert!(part.fill.is_some() && part.stroke.is_some());
         let xml = frame_xml(&frames[0], "");
         assert!(xml.contains("<Edge fillStyle1=\"1\" strokeStyle=\"1\""));
-        assert!(xml.contains("w=\"40\""));
+        assert!(xml.contains("weight=\"2\""));
     }
 
     #[test]
