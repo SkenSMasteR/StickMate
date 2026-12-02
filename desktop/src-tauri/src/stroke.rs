@@ -214,7 +214,32 @@ pub fn outline(nodes: &[PathNode], closed: bool, width: f64, style: &StrokeStyle
     let mut left=edge(1.0);
     let mut right=edge(-1.0);
     right.reverse();
-    let contours=if closed { vec![left,right] } else {
+    let contours=if closed {
+        let area: f64 = points.windows(2).map(|p|cross(p[0],p[1])).sum();
+        let orientation=area.signum();
+        let convex=orientation!=0.0 && (0..last).all(|i|cross(directions[if i==0 {last-1} else {i-1}],directions[i])*orientation>=-1e-9);
+        let inward=|i: usize|if orientation>0.0 {left[i]} else {right[last-1-i]};
+        let folded=convex && (if orientation>0.0 {left.len()} else {right.len()})==last && (0..last).any(|i| {let edge=sub(inward((i+1)%last),inward(i));edge.x*directions[i].x+edge.y*directions[i].y< -1e-9});
+        if folded && widths.iter().all(|w|(w[0]-widths[0][0]).abs()<1e-9 && (w[1]-widths[0][1]).abs()<1e-9) {
+            let reach=widths[0][usize::from(orientation<0.0)];
+            let mut inner=points[..last].to_vec();
+            for i in 0..last {
+                if inner.is_empty() { break; }
+                let start=add(points[i],mul(normal(directions[i]),orientation*reach));
+                let distance=|p: Point|cross(directions[i],sub(p,start))*orientation;
+                let mut clipped=Vec::new();
+                for j in 0..inner.len() {
+                    let a=inner[j]; let b=inner[(j+1)%inner.len()];
+                    let da=distance(a); let db=distance(b);
+                    if da>=-1e-9 { clipped.push(a); }
+                    if (da>1e-9 && db< -1e-9) || (da< -1e-9 && db>1e-9) { clipped.push(lerp(a,b,da/(da-db))); }
+                }
+                inner=clipped;
+            }
+            if orientation>0.0 { left=inner; } else { inner.reverse(); right=inner; }
+        }
+        vec![left,right].into_iter().filter(|ring|ring.len()>=3).collect()
+    } else {
         if style.cap == StrokeCap::Round {
             let n=normal(directions[last-1]);
             let radius=(widths[last][0]+widths[last][1])/2.0;
@@ -253,6 +278,27 @@ mod tests {
             let actual = bounds(&outline(&line(),false,10.0,&style));
             for (a,b) in actual.into_iter().zip(expected) { assert!((a-b).abs()<0.02,"{cap:?}: {actual:?}"); }
         }
+    }
+
+    #[test]
+    fn thick_closed_strokes_do_not_leave_inverted_holes() {
+        let covered=|rings: &[Vec<Point>],point: Point| {
+            let mut winding=0;
+            for ring in rings { for i in 0..ring.len() {
+                let a=ring[i]; let b=ring[(i+1)%ring.len()];
+                let side=cross(sub(b,a),sub(point,a));
+                if a.y<=point.y && b.y>point.y && side>0.0 { winding+=1; }
+                if a.y>point.y && b.y<=point.y && side<0.0 { winding-=1; }
+            }}
+            winding!=0
+        };
+        for reverse in [false,true] { for height in [20.0,100.0] {
+            let mut nodes: Vec<_>=[(0.0,0.0),(100.0,0.0),(100.0,height),(0.0,height)].into_iter().map(|(x,y)|PathNode {point: Point {x,y},handle_in:None,handle_out:None}).collect();
+            if reverse { nodes.reverse(); }
+            let point=Point {x:50.0,y:height/2.0};
+            assert!(!covered(&outline(&nodes,true,10.0,&StrokeStyle::default()),point));
+            assert!(covered(&outline(&nodes,true,120.0,&StrokeStyle::default()),point));
+        }}
     }
 
     #[test]

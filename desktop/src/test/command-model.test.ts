@@ -137,7 +137,8 @@ function tick(): Promise<void> {
 describe("command model", () => {
   test("the five argument call keeps only zero argument commands", () => {
     const commands = buildCommands(stubActions(), t, {}, vi.fn(), vi.fn());
-    expect(commands.length).toBe(76);
+    expect(commands.length).toBe(77);
+    expect(commands.find((item) => item.id === "tool.width")?.defaultKeys).toBe("shift+w");
     expect(commands.every((item) => item.args === undefined)).toBe(true);
     expect(commands.find((item) => item.id === "view.palette")?.disabled).toBe(true);
     expect(commands.find((item) => item.id === "project.exportAnimate")?.disabled).toBe(true);
@@ -210,7 +211,7 @@ describe("command model", () => {
     ]) {
       expect(ids, id).toContain(id);
     }
-    expect(commands.length).toBe(110);
+    expect(commands.length).toBe(111);
     expect(commands.find((item) => item.id === "project.importAnimate")?.disabled).toBe(false);
     expect(commands.find((item) => item.id === "project.exportAnimate")?.disabled).toBe(false);
     for (const command of commands) {

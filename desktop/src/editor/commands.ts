@@ -74,6 +74,7 @@ const toolIds: Tool[] = [
   "text",
   "pen",
   "node",
+  "width",
   "figure"
 ];
 
@@ -622,6 +623,7 @@ export function buildCommands(
     { id: "tool.text", label: t("command.text"), keys: "t", run: () => actions.setTool("text") },
     { id: "tool.pen", label: t("command.pen"), keys: "n", run: () => actions.setTool("pen") },
     { id: "tool.node", label: t("command.node"), keys: "a", run: () => actions.setTool("node") },
+    { id: "tool.width", label: t("command.width"), keys: "shift+w", run: () => actions.setTool("width") },
     { id: "tool.figure", label: t("command.figure"), keys: "f", run: () => actions.setTool("figure") },
     {
       id: "figure.attach",

@@ -108,6 +108,7 @@ export type Tool =
   | "text"
   | "pen"
   | "node"
+  | "width"
   | "figure";
 
 export interface TabState {
@@ -299,7 +300,7 @@ export interface Actions {
   detachArt: () => void;
   erase: (path: Point[]) => void;
   paintShape: (index: number, color: string) => void;
-  replaceShape: (index: number, shape: Shape) => void;
+  replaceShape: (index: number, shape: Shape) => Promise<boolean>;
   deleteSelected: () => void;
   setTransform: (patch: Partial<Transform>) => void;
   insertFrame: () => void;

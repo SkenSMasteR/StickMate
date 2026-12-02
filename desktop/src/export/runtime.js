@@ -45,12 +45,15 @@
     }))};
   }
 
-  function strokeOutline(shape) {
-    if (strokeCache.has(shape)) return strokeCache.get(shape);
-    const style = shape.strokeStyle;
-    if (!style || shape.nodes.length < 2 || shape.width <= 0) return [];
-    const matrix = style.matrix;
-    if (Math.abs(matrix.a*matrix.d-matrix.b*matrix.c) < 1e-12) return [];
+  const strokeMeasureCache = new WeakMap();
+
+  function strokeMeasure(shape) {
+    if (shape.nodes.length<2) return null;
+    const matrix = shape.strokeStyle?.matrix || IDENTITY_MATRIX;
+    let frames=strokeMeasureCache.get(shape.nodes);
+    if (!frames) { frames=new WeakMap(); strokeMeasureCache.set(shape.nodes,frames); }
+    if (frames.has(matrix)) return frames.get(matrix);
+    if (Math.abs(matrix.a*matrix.d-matrix.b*matrix.c) < 1e-12) return null;
     const det = matrix.a*matrix.d-matrix.b*matrix.c;
     const inv = {a:matrix.d/det,b:-matrix.b/det,c:-matrix.c/det,d:matrix.a/det,e:(matrix.c*matrix.f-matrix.d*matrix.e)/det,f:(matrix.b*matrix.e-matrix.a*matrix.f)/det};
     const add = (a,b) => ({x:a.x+b.x,y:a.y+b.y});
@@ -78,11 +81,66 @@
       sample([a.point,a.handle_out||a.point,b.handle_in||b.point,b.point],0);
     }
     samples=samples.filter((p,i)=>i===0 || length(sub(p,samples[i-1]))>=1e-10);
-    if (samples.length<2) return [];
+    if (samples.length<2) return null;
     const distances=[0];
     for (let i=1;i<samples.length;i++) distances.push(distances[i-1]+length(sub(samples[i],samples[i-1])));
     const total=distances[distances.length-1];
-    if (total<1e-9) return [];
+    if (total<1e-9) return null;
+    const measured={matrix,samples,distances,total,world:samples.map(p=>applyAffine(matrix,p))};
+    frames.set(matrix,measured);
+    return measured;
+  }
+
+  function strokeFrame(shape, position) {
+    const measured=strokeMeasure(shape);
+    if(!measured) return null;
+    const {matrix,samples,distances,total,world}=measured;
+    const distance=clamp(position,0,1)*total;
+    let low=0, high=samples.length-2;
+    while(low<high) { const middle=Math.floor((low+high)/2); if(distances[middle+1]<distance) low=middle+1; else high=middle; }
+    const i=low;
+    const t=clamp((distance-distances[i])/(distances[i+1]-distances[i]),0,1);
+    const point={x:world[i].x+(world[i+1].x-world[i].x)*t,y:world[i].y+(world[i+1].y-world[i].y)*t};
+    let left;
+    if(shape.strokeStyle?.scaleMode==="normal") {
+      const dx=samples[i+1].x-samples[i].x, dy=samples[i+1].y-samples[i].y, length=Math.hypot(dx,dy);
+      left={x:(-matrix.a*dy+matrix.c*dx)/length,y:(-matrix.b*dy+matrix.d*dx)/length};
+    } else {
+      const dx=world[i+1].x-world[i].x, dy=world[i+1].y-world[i].y, length=Math.hypot(dx,dy);
+      const side=matrix.a*matrix.d-matrix.b*matrix.c<0?-1:1;
+      left={x:-dy/length*side,y:dx/length*side};
+    }
+    return {point,left};
+  }
+
+  function strokeNearest(shape, point) {
+    const measured=strokeMeasure(shape);
+    if(!measured) return null;
+    const {world,distances,total}=measured;
+    let closest={position:0,distance:Infinity};
+    for(let i=0;i<world.length-1;i++) {
+      const a=world[i], b=world[i+1], dx=b.x-a.x, dy=b.y-a.y;
+      const t=clamp(((point.x-a.x)*dx+(point.y-a.y)*dy)/(dx*dx+dy*dy),0,1);
+      const distance=Math.hypot(point.x-a.x-dx*t,point.y-a.y-dy*t);
+      if(distance<closest.distance) closest={position:(distances[i]+(distances[i+1]-distances[i])*t)/total,distance};
+    }
+    return closest;
+  }
+
+  function strokeOutline(shape) {
+    if (strokeCache.has(shape)) return strokeCache.get(shape);
+    const style = shape.strokeStyle;
+    if (!style || shape.nodes.length < 2 || shape.width <= 0) return [];
+    const measured=strokeMeasure(shape);
+    if(!measured) return [];
+    const {matrix,samples,distances,total}=measured;
+    const add = (a,b) => ({x:a.x+b.x,y:a.y+b.y});
+    const sub = (a,b) => ({x:a.x-b.x,y:a.y-b.y});
+    const mul = (a,t) => ({x:a.x*t,y:a.y*t});
+    const cross = (a,b) => a.x*b.y-a.y*b.x;
+    const length = (a) => Math.hypot(a.x,a.y);
+    const lerp = (a,b,t) => add(a,mul(sub(b,a),t));
+    const normal = (a) => ({x:-a.y,y:a.x});
     const mapped=style.scaleMode==="normal";
     const frame=mapped?matrix:IDENTITY_MATRIX;
     const worldScale=mapped?Math.hypot(matrix.a,matrix.b)+Math.hypot(matrix.c,matrix.d):1;
@@ -140,7 +198,29 @@
     };
     const left=edge(1), right=edge(-1).reverse();
     let contours;
-    if(shape.closed) contours=[left,right];
+    if(shape.closed) {
+      const area=points.slice(1).reduce((sum,p,i)=>sum+cross(points[i],p),0), orientation=Math.sign(area);
+      const convex=orientation!==0 && directions.every((d,i)=>cross(directions[i===0?last-1:i-1],d)*orientation>=-1e-9);
+      const inward=i=>orientation>0?left[i]:right[last-1-i];
+      const folded=convex && (orientation>0?left.length:right.length)===last && directions.some((d,i)=>{const edge=sub(inward((i+1)%last),inward(i));return edge.x*d.x+edge.y*d.y< -1e-9;});
+      if(folded && widths.every(w=>Math.abs(w[0]-widths[0][0])<1e-9 && Math.abs(w[1]-widths[0][1])<1e-9)) {
+        const reach=widths[0][orientation<0?1:0];
+        let inner=points.slice(0,last);
+        for(let i=0;i<last && inner.length;i++) {
+          const start=add(points[i],mul(normal(directions[i]),orientation*reach));
+          const distance=p=>cross(directions[i],sub(p,start))*orientation;
+          const clipped=[];
+          for(let j=0;j<inner.length;j++) {
+            const a=inner[j], b=inner[(j+1)%inner.length], da=distance(a), db=distance(b);
+            if(da>=-1e-9) clipped.push(a);
+            if((da>1e-9 && db< -1e-9)||(da< -1e-9 && db>1e-9)) clipped.push(lerp(a,b,da/(da-db)));
+          }
+          inner=clipped;
+        }
+        contours=orientation>0?[inner,right]:[left,inner.reverse()];
+      } else contours=[left,right];
+      contours=contours.filter(ring=>ring.length>=3);
+    }
     else {
       if(style.cap==="round") {
         const n=normal(directions[last-1]), radius=(widths[last][0]+widths[last][1])/2;
@@ -2456,7 +2536,7 @@
     return player;
   }
 
-  const api = { load, audioPlan, createAudio, strokeOutline, strokeWidthAt, mixStrokeStyle };
+  const api = { load, audioPlan, createAudio, strokeOutline, strokeWidthAt, mixStrokeStyle, strokeFrame, strokeNearest, polygonVertices, gradientGeometry };
   root.StickMate = api;
   if (typeof module === "object" && module.exports) {
     module.exports = api;

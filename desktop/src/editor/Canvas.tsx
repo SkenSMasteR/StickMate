@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { Frame, ZoomIn, ZoomOut } from "lucide-react";
 import { toast } from "sonner";
 import { useI18n } from "@/i18n";
@@ -39,8 +39,9 @@ import type {
   Transform
 } from "@/lib/document";
 import { symbolFilterPadding } from "@/lib/symbol-filters";
-import { strokeData } from "@/lib/stroke";
+import { defaultStrokeStyle, editableStroke, insertWidthMarker, replaceWidthMarker, strokeData, strokeFrame, strokeNearest, strokeWidthAt } from "@/lib/stroke";
 import SymbolFilterDefs from "./SymbolFilterDefs";
+import StrokeWidthHandles from "./StrokeWidthHandles";
 import { usePrefs } from "@/lib/prefs";
 import { collectTargets, mapBounds, snapDelta, snapPoint } from "@/lib/snapping";
 import type { SnapLines, SnapTargets } from "@/lib/snapping";
@@ -61,6 +62,8 @@ interface Drag {
     | "pen"
     | "anchor"
     | "handle"
+    | "width"
+    | "width-position"
     | "marquee"
     | "selmove"
     | "scale"
@@ -74,6 +77,11 @@ interface Drag {
   nodeIndex?: number;
   handle?: "in" | "out";
   path?: PathShape;
+  widthIndex?: number;
+  widthSide?: "left" | "right";
+  originalShape?: Shape;
+  pointerId?: number;
+  lastClient?: Point;
   indices?: number[];
   pivot?: Point;
   axis?: "x" | "y";
@@ -94,7 +102,7 @@ interface SelPreview {
   rotation: number;
 }
 
-const PICK_TOOLS: Tool[] = ["select", "node", "fill", "eyedropper", "text", "figure"];
+const PICK_TOOLS: Tool[] = ["select", "node", "width", "fill", "eyedropper", "text", "figure"];
 
 function pathData(nodes: PathNode[], closed: boolean): string {
   const first = nodes[0];
@@ -824,6 +832,8 @@ export default function Canvas() {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const inkPointer = useRef<number | null>(null);
   const dragRef = useRef<Drag | null>(null);
+  const widthPreviewRef = useRef<PathShape | null>(null);
+  const pendingWidthRef = useRef<{ index: number; path: PathShape } | null>(null);
   const eraseRef = useRef<Point[]>([]);
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
@@ -837,6 +847,7 @@ export default function Canvas() {
   const [penNodes, setPenNodes] = useState<PathNode[]>([]);
   const [penHover, setPenHover] = useState<Point | null>(null);
   const [nodePreview, setNodePreview] = useState<PathShape | null>(null);
+  const [widthSelection, setWidthSelection] = useState<number | null>(null);
   const [posePreview, setPosePreview] = useState<{ index: number; figure: Figure } | null>(null);
   const penRef = useRef<PathNode[]>([]);
   const commitRef = useRef<(closed: boolean) => void>(() => undefined);
@@ -876,6 +887,9 @@ export default function Canvas() {
     setPenNodes([]);
     setPenHover(null);
     setNodePreview(null);
+    setWidthSelection(null);
+    widthPreviewRef.current = null;
+    pendingWidthRef.current = null;
     setPosePreview(null);
     setMarquee(null);
     setSelPreview(null);
@@ -888,9 +902,37 @@ export default function Canvas() {
   useEffect(() => () => commitRef.current(false), [tab?.tool]);
 
   useEffect(() => {
+    if (dragRef.current?.mode === "width" || dragRef.current?.mode === "width-position") dragRef.current = null;
+    setNodePreview(null);
+    setWidthSelection(null);
+    widthPreviewRef.current = null;
+    pendingWidthRef.current = null;
+  }, [tab?.tool]);
+
+  useLayoutEffect(() => {
+    const pending = pendingWidthRef.current;
+    if (!pending || !layer) return;
+    const evaluated = frames.find(item => item.frame === frame);
+    const shape = findLayer(evaluated?.layers ?? [], layer.id)?.shapes[pending.index];
+    const expected = pending.path.strokeStyle?.widths ?? [];
+    if (shape?.kind === "Path" && shape.strokeStyle?.widths.length === expected.length && expected.every((marker, i) => {
+      const actual = shape.strokeStyle!.widths[i];
+      return actual.position === marker.position && actual.left === marker.left && actual.right === marker.right && actual.corner === marker.corner;
+    })) {
+      pendingWidthRef.current = null;
+      if (!dragRef.current) { widthPreviewRef.current = null; setNodePreview(null); }
+    }
+  }, [frames, frame, layer]);
+
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+        return;
+      }
+      if (event.key === "Escape" && (dragRef.current?.mode === "width" || dragRef.current?.mode === "width-position")) {
+        event.preventDefault();
+        dragRef.current = null; widthPreviewRef.current = null; setNodePreview(null);
         return;
       }
       if (event.key === "Enter" || event.key === "Escape") {
@@ -1046,6 +1088,8 @@ export default function Canvas() {
     nodePath && tab.selectedNode !== null
       ? nodePath.nodes[tab.selectedNode] ?? null
       : null;
+  const widthPath = tab.tool === "width" ? nodePreview ?? editableStroke(selectedShape) : null;
+  const widthMarkers = widthPath?.strokeStyle?.widths.length ? widthPath.strokeStyle.widths : [0, .5, 1].map(position => ({ position, left: .5, right: .5, corner: false }));
   const rigIndex =
     tab.tool === "figure"
       ? tab.selected.find((index) => activeShapes[index]?.kind === "Figure") ?? null
@@ -1168,7 +1212,87 @@ export default function Canvas() {
     svgRef.current?.setPointerCapture(event.pointerId);
   };
 
+  const commitWidth = (index: number, path: PathShape) => {
+    const pending = { index, path };
+    pendingWidthRef.current = pending;
+    widthPreviewRef.current = path;
+    setNodePreview(path);
+    void actions.replaceShape(index, path).then(ok => {
+      if (!ok && pendingWidthRef.current === pending) {
+        pendingWidthRef.current = null; widthPreviewRef.current = null; setNodePreview(null);
+      }
+    });
+  };
+
+  const startWidth = (index: number, shape: Shape, event: ReactPointerEvent, position?: number, side?: "left" | "right" | "center") => {
+    event.stopPropagation();
+    if (event.button !== 0 || pendingWidthRef.current) return;
+    actions.select(index);
+    if (layer.locked) { toast.error(t("editor.layerLocked")); return; }
+    const path = editableStroke(shape);
+    if (!path) return;
+    const point = toShape(toDoc(event.clientX, event.clientY));
+    const nearest = position === undefined ? strokeNearest(path, point) : { position };
+    if (!nearest) return;
+    if ("distance" in nearest) {
+      const frame = strokeFrame(path, nearest.position);
+      const style = path.strokeStyle ?? defaultStrokeStyle();
+      const reach = path.width * Math.max(strokeWidthAt(style.widths, nearest.position, true), strokeWidthAt(style.widths, nearest.position, false));
+      const join = style.join === "miter" ? style.miterLimit : style.cap === "square" ? Math.SQRT2 : 1;
+      if (!frame || nearest.distance > reach * Math.hypot(frame.left.x, frame.left.y) * join + 8 / Math.max(.001, scale * Math.abs(transform.scale))) return;
+    }
+    const inserted = insertWidthMarker(path, nearest.position);
+    if (!inserted) { toast.error(t("editor.widthMarkerLimit")); return; }
+    setTab({ playing: false });
+    (event.currentTarget as SVGElement).focus?.();
+    setWidthSelection(inserted.index);
+    setNodePreview(inserted.path);
+    widthPreviewRef.current = inserted.path;
+    dragRef.current = {
+      mode: side === "center" ? "width-position" : "width", path: inserted.path, originalShape: shape,
+      widthIndex: inserted.index, widthSide: side === "center" ? undefined : side, shape: index,
+      pointerId: event.pointerId,
+      lastClient: { x: event.clientX, y: event.clientY },
+      start: point, clientStart: { x: event.clientX, y: event.clientY }, panStart: pan, origin: transform
+    };
+    svgRef.current?.setPointerCapture(event.pointerId);
+  };
+
+  const onWidthKey = (index: number, side: "left" | "right" | "center", event: ReactKeyboardEvent) => {
+    if (!widthPath || tab.selected.length !== 1) return;
+    if (!["Delete", "Backspace", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+    event.preventDefault(); event.stopPropagation();
+    if (event.key === "Escape") { dragRef.current = null; if (!pendingWidthRef.current) { widthPreviewRef.current = null; setNodePreview(null); } return; }
+    if (pendingWidthRef.current) return;
+    if (dragRef.current?.mode === "width" || dragRef.current?.mode === "width-position") {
+      if (event.key === "Delete" || event.key === "Backspace") { dragRef.current = null; widthPreviewRef.current = null; setNodePreview(null); }
+      return;
+    }
+    if (layer.locked) { toast.error(t("editor.layerLocked")); return; }
+    const inserted = insertWidthMarker(widthPath, widthMarkers[index].position);
+    if (!inserted) return;
+    const style = inserted.path.strokeStyle ?? defaultStrokeStyle();
+    const widths = style.widths.map(marker => ({ ...marker }));
+    if (event.key === "Delete" || event.key === "Backspace") {
+      if (!widthPath.strokeStyle?.widths.length) return;
+      widths.splice(inserted.index, 1); setWidthSelection(null);
+    } else {
+      const marker = widths[inserted.index];
+      const direction = event.key === "ArrowUp" || event.key === "ArrowRight" ? 1 : -1;
+      if (side === "center") marker.position = Math.max(inserted.index ? widths[inserted.index - 1].position + .000001 : 0, Math.min(inserted.index + 1 < widths.length ? widths[inserted.index + 1].position - .000001 : 1, marker.position + direction * .01));
+      else {
+        const value = Math.max(0, Math.min(32, marker[side] + direction * .05));
+        marker[side] = value;
+        if (!event.altKey) marker[side === "left" ? "right" : "left"] = value;
+      }
+      setWidthSelection(inserted.index);
+    }
+    const removing = event.key === "Delete" || event.key === "Backspace";
+    commitWidth(tab.selected[0], removing ? { ...inserted.path, strokeStyle: { ...style, widths } } : replaceWidthMarker(inserted.path, inserted.index, widths[inserted.index]));
+  };
+
   const onShapeDown = (index: number, shape: Shape, event: ReactPointerEvent) => {
+    if (tab.tool === "width") { startWidth(index, shape, event); return; }
     if (tab.tool === "node") {
       actions.select(index);
       if (layer.locked) {
@@ -1366,8 +1490,12 @@ export default function Canvas() {
       event.currentTarget.setPointerCapture(event.pointerId);
       return;
     }
-    if (tab.tool === "node") {
+    if (tab.tool === "node" || tab.tool === "width") {
       actions.select(null);
+      setNodePreview(null);
+      setWidthSelection(null);
+      widthPreviewRef.current = null;
+      pendingWidthRef.current = null;
       return;
     }
     if (tab.tool === "fill" || tab.tool === "eyedropper") {
@@ -1463,6 +1591,33 @@ export default function Canvas() {
     }
     const drag = dragRef.current;
     if (!drag) {
+      return;
+    }
+    if ((drag.mode === "width" || drag.mode === "width-position") && drag.path && drag.widthIndex !== undefined) {
+      if (drag.pointerId !== event.pointerId) return;
+      drag.lastClient = { x: event.clientX, y: event.clientY };
+      const path = drag.path;
+      const style = path.strokeStyle ?? defaultStrokeStyle();
+      const marker = style.widths[drag.widthIndex];
+      if (!marker) return;
+      const local = toShape(point);
+      let updated = { ...marker };
+      if (drag.mode === "width-position") {
+        const nearest = strokeNearest(path, local);
+        if (!nearest) return;
+        updated.position = Math.max(drag.widthIndex ? style.widths[drag.widthIndex - 1].position + .000001 : 0, Math.min(drag.widthIndex + 1 < style.widths.length ? style.widths[drag.widthIndex + 1].position - .000001 : 1, nearest.position));
+      } else {
+        const frame = strokeFrame(path, marker.position);
+        if (!frame) return;
+        const projected = ((local.x - frame.point.x) * frame.left.x + (local.y - frame.point.y) * frame.left.y) / (frame.left.x * frame.left.x + frame.left.y * frame.left.y);
+        const side = drag.widthSide ?? (projected >= 0 ? "left" : "right");
+        const value = Math.max(0, Math.min(32, (side === "left" ? projected : -projected) / path.width));
+        updated = { ...updated, [side]: value };
+        if (!event.altKey) updated[side === "left" ? "right" : "left"] = value;
+      }
+      const preview = replaceWidthMarker(path, drag.widthIndex, updated);
+      widthPreviewRef.current = preview;
+      setNodePreview(preview);
       return;
     }
     if (drag.mode === "pan") {
@@ -1628,11 +1783,20 @@ export default function Canvas() {
 
   const onPointerUp = (event: ReactPointerEvent<SVGSVGElement>) => {
     if (inkPointer.current !== null && inkPointer.current !== event.pointerId) return;
+    if ((dragRef.current?.mode === "width" || dragRef.current?.mode === "width-position") && dragRef.current.pointerId !== event.pointerId) return;
+    if ((dragRef.current?.mode === "width" || dragRef.current?.mode === "width-position") && event.type === "pointerup" &&
+      Math.hypot(event.clientX - (dragRef.current.lastClient ?? dragRef.current.clientStart).x, event.clientY - (dragRef.current.lastClient ?? dragRef.current.clientStart).y) > .001) onPointerMove(event);
     inkPointer.current = null;
     const drag = dragRef.current;
     dragRef.current = null;
     setSnapLines(NO_SNAP_LINES);
     if (!drag) {
+      return;
+    }
+    if (drag.mode === "width" || drag.mode === "width-position") {
+      const next = widthPreviewRef.current;
+      if (next && drag.shape !== undefined && JSON.stringify(next) !== JSON.stringify(drag.originalShape)) commitWidth(drag.shape, next);
+      else { widthPreviewRef.current = null; setNodePreview(null); }
       return;
     }
     if (drag.mode === "erase") {
@@ -1908,14 +2072,18 @@ export default function Canvas() {
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
           onLostPointerCapture={(event) => {
-            if (inkPointer.current === event.pointerId) {
+            if ((dragRef.current?.mode === "width" || dragRef.current?.mode === "width-position") && dragRef.current.pointerId === event.pointerId) {
+              dragRef.current = null; widthPreviewRef.current = null; setNodePreview(null);
+            } else if (inkPointer.current === event.pointerId) {
               inkPointer.current = null;
               dragRef.current = null;
               setDraft(null);
             }
           }}
           onPointerCancel={(event) => {
-            if (inkPointer.current === event.pointerId) {
+            if (dragRef.current?.mode === "width" || dragRef.current?.mode === "width-position") {
+              if (dragRef.current.pointerId === event.pointerId) { dragRef.current = null; widthPreviewRef.current = null; setNodePreview(null); }
+            } else if (inkPointer.current === event.pointerId) {
               inkPointer.current = null;
               dragRef.current = null;
               setDraft(null);
@@ -2175,6 +2343,15 @@ export default function Canvas() {
               )}
             </g>
           )}
+          {widthPath && (
+            <g transform={`translate(${transform.x} ${transform.y}) rotate(${transform.rotation}) scale(${transform.scale})`}>
+              <path d={pathData(widthPath.nodes, widthPath.closed)} stroke="#3b82f6" fill="none" strokeWidth={1} strokeDasharray="3 3" vectorEffect="non-scaling-stroke" pointerEvents="none" />
+              <StrokeWidthHandles shape={widthPath} selected={widthSelection} radius={4 / Math.max(.001, scale * Math.abs(transform.scale))}
+                focusSide={dragRef.current?.mode === "width" ? dragRef.current.widthSide ?? "left" : dragRef.current?.mode === "width-position" ? "center" : null}
+                onDown={(position, side, event) => { if (selectedShape && tab.selected.length === 1) startWidth(tab.selected[0], widthPath, event, position, side); }}
+                onKey={onWidthKey} onFocus={setWidthSelection} />
+            </g>
+          )}
           {nodePath && (
             <g
               transform={`translate(${transform.x} ${transform.y}) rotate(${transform.rotation}) scale(${transform.scale})`}
@@ -2265,6 +2442,7 @@ export default function Canvas() {
           )}
         </svg>
       </div>
+      {tab.tool === "width" && <div className="pointer-events-none absolute left-2 top-2 max-w-sm border border-border bg-background px-2 py-1 text-xs text-muted-foreground">{t("editor.widthHint")}</div>}
       <div className="pointer-events-none absolute bottom-2 left-2 flex items-center gap-2 border border-border bg-background px-2 py-1 text-xs text-muted-foreground">
         <span>
           {doc.width} × {doc.height}

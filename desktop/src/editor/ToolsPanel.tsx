@@ -18,7 +18,8 @@ import {
   Slash,
   Square,
   Type,
-  Waypoints
+  Waypoints,
+  MoveHorizontal
 } from "lucide-react";
 import { useI18n } from "@/i18n";
 import { usePrefs } from "@/lib/prefs";
@@ -44,6 +45,7 @@ const tools: Array<{ id: Tool; icon: typeof Pencil }> = [
   { id: "text", icon: Type },
   { id: "pen", icon: PenTool },
   { id: "node", icon: Waypoints },
+  { id: "width", icon: MoveHorizontal },
   { id: "figure", icon: PersonStanding }
 ];
 
