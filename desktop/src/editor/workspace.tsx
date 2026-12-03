@@ -11,6 +11,7 @@ import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { createTimelineAudio } from "@/lib/timeline-audio";
 import type { TimelineAudio } from "@/lib/timeline-audio";
+import { FrameBuffer, PlaybackClock } from "@/lib/playback";
 import { useI18n } from "@/i18n";
 import { useConfirm } from "@/lib/confirm";
 import { usePrefs } from "@/lib/prefs";
@@ -391,6 +392,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     setPendingInk(inkRef.current);
   }, []);
   const [evaluation, setEvaluation] = useState<{ docId: string; sceneId: string; frames: EvalFrame[] } | null>(null);
+  const evaluationBuffer = useRef<{ doc: Document; sceneId: string; buffer: FrameBuffer } | null>(null);
+  const playbackClock = useRef<{ doc: Document; sceneId: string; clock: PlaybackClock } | null>(null);
   const shapeClipboard = useRef<Promise<ShapeClip | null>>(Promise.resolve(null));
 
   const doc = activeId ? docs[activeId] ?? null : null;
@@ -604,17 +607,31 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!doc || !scene) {
       setEvaluation(null);
+      evaluationBuffer.current = null;
       return;
     }
     let cancelled = false;
     const finished = new Set(inkRef.current.filter((entry) =>
       entry.docId === doc.id && acceptedInk.current.has(entry)
     ));
-    docEvaluate(doc.id, scene.id, start, end)
-      .then((next) => {
-        if (!cancelled) {
-          setEvaluation({ docId: doc.id, sceneId: scene.id, frames: next });
-          if (finished.size) removeInk(finished);
+    if (evaluationBuffer.current?.doc !== doc || evaluationBuffer.current.sceneId !== scene.id) {
+      evaluationBuffer.current = { doc, sceneId: scene.id, buffer: new FrameBuffer((from, to) => docEvaluate(doc.id, scene.id, from, to)) };
+    }
+    const buffer = evaluationBuffer.current.buffer;
+    const ahead = playing ? Math.min(total - 1, end + 12) : end;
+    buffer.retain(playing ? Math.max(0, start - 12) : start, ahead);
+    const publish = () => {
+      buffer.retain(playing ? Math.max(0, start - 12) : start, ahead);
+      setEvaluation({ docId: doc.id, sceneId: scene.id, frames: buffer.read(playing ? Math.max(0, start - 12) : start, ahead) });
+    };
+    buffer.load(start, end)
+      .then(async () => {
+        if (cancelled) return;
+        publish();
+        if (finished.size) removeInk(finished);
+        if (playing && ahead > end) {
+          await buffer.load(end + 1, ahead);
+          if (!cancelled) publish();
         }
       })
       .catch((error) => {
@@ -625,20 +642,31 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [doc, scene, start, end, removeInk]);
+  }, [doc, scene, start, end, playing, total, removeInk]);
 
   useEffect(() => {
-    if (!doc || !tab?.playing || !currentFrame) {
+    if (!doc || !scene || !tab?.playing) {
+      playbackClock.current = null;
       return;
     }
+    if (!currentFrame) return;
+    const now = performance.now();
+    if (playbackClock.current?.doc !== doc || playbackClock.current.sceneId !== scene.id) {
+      playbackClock.current = { doc, sceneId: scene.id, clock: new PlaybackClock(frame, now, doc.fps) };
+    }
+    const clock = playbackClock.current.clock;
+    const { loopStart: rangeStart, loopEnd: rangeEnd } = tab;
+    const ranged = rangeStart !== null && rangeEnd !== null;
+    const loopEnd = ranged ? Math.min(rangeEnd, total - 1) : total - 1;
+    const loopStart = ranged ? Math.min(rangeStart, loopEnd) : 0;
+    clock.observe(frame, now, tab.loop ? loopStart : undefined, tab.loop ? loopEnd : undefined);
     const timer = window.setTimeout(() => {
+      const next = clock.next(frame, performance.now(), audioRef.current?.position());
       setTabs((prev) => {
         const current = prev[doc.id];
-        if (!current) {
+        if (!current?.playing || current.sceneId !== scene.id || clamp(current.frame, 0, total - 1) !== frame) {
           return prev;
         }
-        const position = audioRef.current?.position();
-        const next = position === null || position === undefined ? current.frame + 1 : Math.max(current.frame + 1, Math.floor(position * doc.fps));
         const loopStart = current.loopStart;
         const loopEnd = current.loopEnd;
         const ranged = loopStart !== null && loopEnd !== null;
@@ -648,7 +676,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           return { ...prev, [doc.id]: { ...current, frame: next } };
         }
         if (current.loop) {
-          return { ...prev, [doc.id]: { ...current, frame: resume } };
+          return { ...prev, [doc.id]: { ...current, frame: resume + (next - end - 1) % (end - resume + 1) } };
         }
         if (ranged) {
           return { ...prev, [doc.id]: { ...current, frame: end, playing: false } };
@@ -671,9 +699,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           }
         };
       });
-    }, 1000 / doc.fps);
+    }, clock.delay(frame, now));
     return () => window.clearTimeout(timer);
-  }, [doc, tab?.playing, total, currentFrame]);
+  }, [doc, scene, tab?.playing, tab?.loop, tab?.loopStart, tab?.loopEnd, total, currentFrame, frame]);
 
   const selectionStart = (): number => {
     const selected = tab?.selectedFrames ?? [];

@@ -527,7 +527,7 @@ describe("loop range", () => {
     await setNumber("Loop start", "3");
     await setNumber("Loop end", "6");
     await clickCell(2);
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
     try {
       await press("space");
       for (const expected of ["4", "5", "6", "3", "4"]) {
@@ -542,7 +542,74 @@ describe("loop range", () => {
     }
   });
 
-  it("keeps artwork visible and waits when the playback buffer is delayed", async () => {
+  it("catches up to a missed rendering deadline", async () => {
+    const { doc } = await renderEditor();
+    await build(doc, 26);
+    await clickCell(0);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      await press("space");
+      now = 450;
+      await act(async () => { vi.advanceTimersByTime(1000 / 24); });
+      await flush();
+      expect(frameValue()).toBe("11");
+    } finally {
+      clock.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("loads the next playback batch before reaching its boundary", async () => {
+    const { doc } = await renderEditor();
+    await build(doc, 40);
+    await clickCell(0);
+    const evaluate = vi.spyOn(documentApi, "docEvaluate");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+    try {
+      await press("space");
+      await flush();
+      expect(frameValue()).toBe("1");
+      expect(evaluate).toHaveBeenCalledWith(doc.id, doc.scenes[0].id, 12, 23);
+      for (let i = 0; i < 12; i++) {
+        await act(async () => { vi.advanceTimersByTime(1000 / 24); });
+        await flush();
+      }
+      expect(frameValue()).toBe("13");
+      expect(evaluate.mock.calls.filter((args) => args[2] === 12 && args[3] === 23)).toHaveLength(1);
+    } finally {
+      evaluate.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves the loop position after missing several frames", async () => {
+    const { doc } = await renderEditor();
+    await build(doc, 26);
+    await setNumber("Loop start", "3");
+    await setNumber("Loop end", "6");
+    await clickCell(2);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      await press("space");
+      now = 450;
+      await act(async () => { vi.advanceTimersByTime(1000 / 24); });
+      await flush();
+      expect(frameValue()).toBe("5");
+      now = 500;
+      await act(async () => { vi.advanceTimersByTime(50); });
+      await flush();
+      expect(frameValue()).toBe("3");
+    } finally {
+      clock.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps artwork visible and catches up after the playback buffer is delayed", async () => {
     const { doc } = await renderEditor();
     await build(doc, 26);
     await docDraw(doc.id, doc.scenes[0].id, doc.scenes[0].layers[0].id, 0, stroke(10));
@@ -556,7 +623,7 @@ describe("loop range", () => {
       await delayed;
       return evaluate(...args);
     });
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
     try {
       await press("space");
       await act(async () => { vi.advanceTimersByTime(1000 / 24); });
@@ -568,7 +635,9 @@ describe("loop range", () => {
       await flush();
       await act(async () => { vi.advanceTimersByTime(1000 / 24); });
       await flush();
-      expect(frameValue()).toBe("3");
+      await act(async () => { vi.advanceTimersByTime(0); });
+      await flush();
+      expect(frameValue()).toBe("15");
     } finally {
       resume();
       spy.mockRestore();
@@ -583,7 +652,7 @@ describe("loop range", () => {
     await setNumber("Loop start", "3");
     await setNumber("Loop end", "6");
     await clickCell(4);
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
     try {
       await press("space");
       await act(async () => {
