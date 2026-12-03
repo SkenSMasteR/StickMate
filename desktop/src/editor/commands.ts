@@ -178,6 +178,8 @@ function parameterCommands(
     scenes.findIndex((item) => item.id === scene?.id) + 1
   );
   return [
+    prompt("selection.rotate", t("transform.rotate"), null, [intArg("degrees", t("transform.rotateBy"), -360, 360, 15)],
+      (values) => actions.rotateSelected(Number(values.degrees)), !ready || !tab?.selected.length || Boolean(tab.playing || layer?.locked)),
     prompt("symbol.convert", t("library.convert"), "f8", [nameArg(t("library.symbol"))],
       (values) => { void actions.createSymbol(String(values.name), "graphic", true); }, !ready || !tab?.selected.length),
     prompt("symbol.create", t("library.new"), null, [nameArg(t("library.symbol"))],
@@ -678,6 +680,8 @@ export function buildCommands(
     { id: "edit.deselect", label: t("command.deselect"), keys: "escape", run: () => actions.select(null) },
     { id: "edit.copy", label: t("command.copyShape"), keys: "ctrl+c", run: actions.copySelected },
     { id: "edit.paste", label: t("command.pasteShape"), keys: "ctrl+v", run: actions.pasteSelected },
+    { id: "edit.flipHorizontal", label: t("transform.flipHorizontal"), keys: null, run: () => actions.flipSelected(true), disabled: !selected.length || Boolean(context?.state.tab?.playing || context?.state.layer?.locked) },
+    { id: "edit.flipVertical", label: t("transform.flipVertical"), keys: null, run: () => actions.flipSelected(false), disabled: !selected.length || Boolean(context?.state.tab?.playing || context?.state.layer?.locked) },
     { id: "edit.group", label: t("command.group"), keys: "ctrl+g", run: actions.groupSelected, disabled: selected.length < 2 },
     { id: "edit.ungroup", label: t("command.ungroup"), keys: "ctrl+shift+g", run: actions.ungroupSelected, disabled: singleShape?.kind !== "Group" },
     { id: "edit.combine", label: t("command.combine"), keys: "ctrl+alt+u", run: () => actions.shapeBool("union"), disabled: selected.length < 2 },

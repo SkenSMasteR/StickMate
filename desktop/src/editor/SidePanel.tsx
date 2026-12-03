@@ -41,7 +41,6 @@ import {
   easingMethods,
   shapeGradient,
   textLayout,
-  unionBounds,
   visibleRows
 } from "@/lib/document";
 import type {
@@ -1125,10 +1124,11 @@ function ShapeFields({
 }
 
 export default function SidePanel() {
-  const { doc, scene, layer, tab, frame, transform, actions, setTab } = useWorkspace();
+  const { doc, scene, layer, tab, frame, transform, selectedBounds, actions, setTab } = useWorkspace();
   const { t } = useI18n();
   const [renaming, setRenaming] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [rotationBy, setRotationBy] = useState(15);
 
   if (!doc || !scene || !layer || !tab) {
     return null;
@@ -1144,7 +1144,7 @@ export default function SidePanel() {
   const selectedIndex = tab.selected.length === 1 ? tab.selected[0] : null;
   const selectedShape =
     selectedIndex === null ? null : key?.shapes[selectedIndex] ?? null;
-  const selBounds = unionBounds(key?.shapes ?? [], tab.selected);
+  const selBounds = selectedBounds;
   const pivot: Point =
     tab.pivot ??
     (selBounds
@@ -1525,6 +1525,15 @@ export default function SidePanel() {
             step={1}
             onCommit={(y) => setTab({ pivot: { x: pivot.x, y } })}
           />
+          <NumberField label={t("transform.rotateBy")} value={rotationBy} min={-360} max={360} step={1} onCommit={setRotationBy} />
+          <button type="button" disabled={tab.playing || layer.locked} onClick={() => actions.rotateSelected(rotationBy)}
+            className="h-7 border border-border px-2 text-xs hover:bg-accent disabled:opacity-40">{t("transform.rotate")}</button>
+          <div className="flex items-center gap-2">
+            <button type="button" disabled={tab.playing || layer.locked} onClick={() => actions.flipSelected(true)}
+              className="h-7 flex-1 border border-border px-2 text-xs hover:bg-accent disabled:opacity-40">{t("transform.flipHorizontal")}</button>
+            <button type="button" disabled={tab.playing || layer.locked} onClick={() => actions.flipSelected(false)}
+              className="h-7 flex-1 border border-border px-2 text-xs hover:bg-accent disabled:opacity-40">{t("transform.flipVertical")}</button>
+          </div>
           <div className="flex items-center gap-2">
             <button
               type="button"

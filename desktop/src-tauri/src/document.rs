@@ -1164,12 +1164,20 @@ impl AlignReference {
     }
 }
 
+fn has_geometry(shape: &Shape) -> bool {
+    match shape {
+        Shape::Group { children, .. } => children.iter().any(has_geometry),
+        _ => true,
+    }
+}
+
 fn union_of(source: &[Shape], indices: &[usize]) -> Bounds {
     let mut union: Option<Bounds> = None;
     for &index in indices {
         let Some(shape) = source.get(index) else {
             continue;
         };
+        if !has_geometry(shape) { continue; }
         let item = shape_bounds(shape);
         union = Some(match union {
             None => item,
@@ -1228,20 +1236,24 @@ fn figure_of(shape: &Shape) -> Result<&crate::rig::Figure, String> {
 
 fn align_offsets(
     stage: Bounds,
-    source: &[Shape],
+    source: &[Bounds],
     indices: &[usize],
     mode: AlignMode,
     reference: AlignReference,
 ) -> Vec<(usize, f64, f64)> {
     let reference_box = match reference {
         AlignReference::Stage => stage,
-        AlignReference::Selection => union_of(source, indices),
+        AlignReference::Selection => indices.iter().map(|index| source[*index]).reduce(|a, b| {
+            let x = a.x.min(b.x);
+            let y = a.y.min(b.y);
+            Bounds { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
+        }).unwrap_or(stage),
     };
     let mut offsets: Vec<(usize, f64, f64)> = Vec::new();
     match mode {
         AlignMode::Left | AlignMode::CenterH | AlignMode::Right => {
             for &index in indices {
-                let item = shape_bounds(&source[index]);
+                let item = source[index];
                 let dx = match mode {
                     AlignMode::Left => reference_box.x - item.x,
                     AlignMode::Right => reference_box.x + reference_box.w - (item.x + item.w),
@@ -1252,7 +1264,7 @@ fn align_offsets(
         }
         AlignMode::Top | AlignMode::CenterV | AlignMode::Bottom => {
             for &index in indices {
-                let item = shape_bounds(&source[index]);
+                let item = source[index];
                 let dy = match mode {
                     AlignMode::Top => reference_box.y - item.y,
                     AlignMode::Bottom => reference_box.y + reference_box.h - (item.y + item.h),
@@ -1267,7 +1279,7 @@ fn align_offsets(
                 let mut placed: Vec<(f64, f64, usize)> = indices
                     .iter()
                     .map(|&index| {
-                        let item = shape_bounds(&source[index]);
+                        let item = source[index];
                         if horizontal {
                             (item.x, item.w, index)
                         } else {
@@ -1307,6 +1319,61 @@ fn align_offsets(
     }
     offsets.retain(|(_, dx, dy)| *dx != 0.0 || *dy != 0.0);
     offsets
+}
+
+fn prepared_transform(shape: &Shape, rotation: f64) -> Shape {
+    let mut ready = shape.clone();
+    let mapped = shape_gradient(shape).map(|gradient| crate::xfl::mapped_gradient(gradient, shape));
+    match &mut ready {
+        Shape::Rect { gradient, .. } | Shape::Ellipse { gradient, .. } | Shape::Polygon { gradient, .. } | Shape::Path { gradient, .. } => *gradient = mapped,
+        Shape::Group { children, clip, .. } => {
+            *children = children.iter().map(|shape| prepared_transform(shape, rotation)).collect();
+            if let Some(clip) = clip { *clip = clip.iter().map(|shape| prepared_transform(shape, rotation)).collect(); }
+        }
+        _ => {}
+    }
+    curved_ellipse(&ready, rotation)
+}
+
+fn reflected_shape(shape: &Shape, matrix: &Affine, horizontal: bool) -> Result<Shape, String> {
+    let gradient = shape_gradient(shape).map(|gradient| crate::xfl::mapped_gradient(gradient, shape));
+    let mut prepared = shape.clone();
+    match &mut prepared {
+        Shape::Group { children, clip, .. } => {
+            *children = children.iter().map(|shape| reflected_shape(shape, matrix, horizontal)).collect::<Result<_, _>>()?;
+            if let Some(clip) = clip { *clip = clip.iter().map(|shape| reflected_shape(shape, matrix, horizontal)).collect::<Result<_, _>>()?; }
+            return Ok(prepared);
+        }
+        Shape::Figure { figure } => {
+            let origin = apply_affine(matrix, &Point { x: figure.x, y: figure.y });
+            figure.x = origin.x; figure.y = origin.y;
+            figure.rotation = if horizontal { 180.0 - figure.rotation } else { -figure.rotation };
+            let local = Affine { d: -1.0, ..Affine::default() };
+            for bone in &mut figure.bones {
+                bone.anchor.y = -bone.anchor.y;
+                bone.twist = -bone.twist;
+                bone.art = bone.art.iter().map(|shape| reflected_shape(shape, &local, false)).collect::<Result<_, _>>()?;
+            }
+            return Ok(prepared);
+        }
+        Shape::Rect { x, y, w, h, gradient: fill, .. } | Shape::Ellipse { x, y, w, h, gradient: fill, .. } => {
+            let p = apply_affine(matrix, &Point { x: *x, y: *y });
+            *x = p.x - if horizontal { *w } else { 0.0 };
+            *y = p.y - if horizontal { 0.0 } else { *h };
+            *fill = transformed_gradient(&gradient, matrix, 0.0);
+            return Ok(prepared);
+        }
+        Shape::Polygon { x, y, w, h, sides, fill, stroke, width, .. } => {
+            return Ok(corners_path(&polygon_vertices(*x, *y, *w, *h, *sides), matrix, fill, stroke, *width, transformed_gradient(&gradient, matrix, 0.0)));
+        }
+        Shape::Path { gradient: fill, .. } => *fill = gradient,
+        Shape::Text { matrix: local, .. } | Shape::Bitmap { matrix: local, .. } => {
+            *local = Some(compose_affine(matrix, &local.unwrap_or_default()));
+            return Ok(prepared);
+        }
+        _ => {}
+    }
+    transform_shape(&prepared, matrix, 1.0, 1.0, 0.0)
 }
 
 fn within(a: &Point, b: &Point, radius: f64) -> bool {
@@ -2449,6 +2516,22 @@ impl Document {
         Ok(layer)
     }
 
+    pub fn measure_shapes(&self, scene_id: &str, layer_id: &str, frame: u32, indices: &[usize]) -> Result<Vec<Bounds>, String> {
+        let layer = find_layer(self.timeline_layers(scene_id)?, layer_id).filter(|layer| !layer.folder)
+            .ok_or_else(|| "unknown layer".to_string())?;
+        let snapshot = editable_layer(layer, frame)?;
+        let mut source = indices.iter().filter_map(|index| snapshot.shapes.get(*index).cloned()).collect::<Vec<_>>();
+        self.resolve_bounds(&mut source, frame.saturating_sub(held_frame(layer, frame)));
+        Ok(source.iter().map(shape_bounds).collect())
+    }
+
+    fn resolve_bounds(&self, shapes: &mut Vec<Shape>, elapsed: u32) {
+        for shape in shapes.iter_mut() {
+            if let Shape::Instance { visible, .. } = shape { *visible = true; }
+        }
+        expand_shapes(shapes, elapsed, &self.symbols, &mut Placements::default());
+    }
+
     pub fn evaluate(&self, scene_id: &str, frame: u32) -> Result<EvalFrame, String> {
         let layers = self.timeline_layers(scene_id)?;
         Ok(EvalFrame {
@@ -2461,6 +2544,12 @@ impl Document {
             ),
         })
     }
+}
+
+fn editable_layer(layer: &Layer, frame: u32) -> Result<EvalLayer, String> {
+    let mut visible = layer.clone();
+    visible.visible = true;
+    evaluate_layer(&visible, frame).ok_or_else(|| "frame is out of range".to_string())
 }
 
 fn evaluate_layers(
@@ -3131,14 +3220,6 @@ fn local_frame(length: u32, looping: LoopMode, first: u32, elapsed: u32) -> u32 
     }
 }
 
-fn decompose(matrix: &Affine) -> (f64, f64, f64) {
-    (
-        (matrix.a * matrix.a + matrix.b * matrix.b).sqrt(),
-        (matrix.c * matrix.c + matrix.d * matrix.d).sqrt(),
-        matrix.b.atan2(matrix.a) * 180.0 / std::f64::consts::PI,
-    )
-}
-
 fn curved_ellipse(shape: &Shape, rotation: f64) -> Shape {
     match shape {
         Shape::Ellipse {
@@ -3172,12 +3253,81 @@ fn curved_ellipse(shape: &Shape, rotation: f64) -> Shape {
 }
 
 fn bake(shape: &Shape, matrix: &Affine) -> Option<Shape> {
-    let (sx, sy, rotation) = decompose(matrix);
-    if rotation % 90.0 == 0.0 {
-        return transform_shape(shape, matrix, sx, sy, rotation).ok();
+    if let Shape::Path { width, stroke, .. } = shape {
+        if *width <= 0.0 && stroke != "none" {
+            let mut ready = shape.clone();
+            if let Shape::Path { stroke, .. } = &mut ready { *stroke = "none".into(); }
+            return bake(&ready, matrix);
+        }
     }
-    let ready = curved_ellipse(shape, rotation);
-    transform_shape(&ready, matrix, sx, sy, rotation).ok()
+    if let Shape::Group { children, clip, color, filters } = shape {
+        return Some(Shape::Group { children: children.iter().filter_map(|shape| bake(shape, matrix)).collect(),
+            clip: clip.as_ref().map(|clip| clip.iter().filter_map(|shape| bake(shape, matrix)).collect()), color: color.clone(), filters: filters.clone() });
+    }
+    let outlined = match shape {
+        Shape::Rect { stroke, width, .. } | Shape::Ellipse { stroke, width, .. } | Shape::Polygon { stroke, width, .. } => stroke != "none" && *width > 0.0,
+        _ => false,
+    };
+    let canonical = outlined || matches!(shape, Shape::Figure { .. } | Shape::Stroke { .. } | Shape::Path { stroke_style: None, .. });
+    if matrix.a == 1.0 && matrix.b == 0.0 && matrix.c == 0.0 && matrix.d == 1.0 && !canonical {
+        return transform_shape(shape, matrix, 1.0, 1.0, 0.0).ok();
+    }
+    if matches!(shape, Shape::Path { stroke_style: Some(_), gradient, .. } if gradient.as_ref().map_or(true, |paint| paint.space().is_some())) {
+        return transform_shape(shape, matrix, 1.0, 1.0, 0.0).ok();
+    }
+    if !outlined && matrix.b == 0.0 && matrix.c == 0.0 && matrix.a > 0.0 && matrix.d > 0.0 && matches!(shape, Shape::Rect { .. } | Shape::Ellipse { .. } | Shape::Polygon { .. }) {
+        let mut ready = shape.clone();
+        let paint = shape_gradient(shape).map(|gradient| crate::xfl::mapped_gradient(gradient, shape));
+        match &mut ready { Shape::Rect { gradient, .. } | Shape::Ellipse { gradient, .. } | Shape::Polygon { gradient, .. } => *gradient = paint, _ => {} }
+        return transform_shape(&ready, matrix, matrix.a, matrix.d, 0.0).ok();
+    }
+    let mut ready = shape.clone();
+    let paint = shape_gradient(shape).map(|gradient| crate::xfl::mapped_gradient(gradient, shape));
+    let mut style = crate::stroke::StrokeStyle { scale_mode: crate::stroke::StrokeScale::Normal, ..crate::stroke::StrokeStyle::default() };
+    match &mut ready {
+        Shape::Group { children, clip, .. } => {
+            *children = children.iter().filter_map(|shape| bake(shape, matrix)).collect();
+            if let Some(clip) = clip { *clip = clip.iter().filter_map(|shape| bake(shape, matrix)).collect(); }
+            return Some(ready);
+        }
+        Shape::Figure { figure } => {
+            let mut children = Vec::new();
+            for (bone, place) in figure.bones.iter().zip(crate::rig::places(figure)) {
+                let place = compose_affine(matrix, &crate::rig::bone_matrix(&place));
+                if bone.width > 0.0 {
+                    let limb = Shape::Stroke { points: vec![Point::default(), Point { x: bone.length, y: 0.0 }], color: bone.color.clone(), width: bone.width.max(1.0) };
+                    if let Some(limb) = bake(&limb, &place) { children.push(limb); }
+                }
+                children.extend(bone.art.iter().filter_map(|shape| bake(shape, &place)));
+            }
+            return Some(Shape::Group { children, clip: None, color: None, filters: Vec::new() });
+        }
+        Shape::Text { matrix: local, .. } | Shape::Bitmap { matrix: local, .. } | Shape::Instance { matrix: local, .. } => {
+            *local = Some(compose_affine(matrix, &local.unwrap_or_default()));
+            return Some(ready);
+        }
+        Shape::Stroke { points, color, width } => {
+            ready = Shape::Path { nodes: points.iter().map(|point| PathNode { point: *point, handle_in: None, handle_out: None }).collect(),
+                closed: false, fill: "none".into(), stroke: color.clone(), width: *width, gradient: None, stroke_style: Some(style) };
+        }
+        Shape::Path { gradient, stroke_style, stroke, width, .. } => {
+            *gradient = paint;
+            if stroke_style.is_none() && stroke != "none" && *width > 0.0 { *stroke_style = Some(style); }
+        }
+        Shape::Rect { x, y, w, h, fill, stroke, width, .. } | Shape::Ellipse { x, y, w, h, fill, stroke, width, .. } | Shape::Polygon { x, y, w, h, fill, stroke, width, .. } => {
+            let nodes = match shape {
+                Shape::Ellipse { .. } => crate::xfl::ellipse_nodes(*x, *y, *w, *h),
+                Shape::Polygon { sides, .. } => polygon_vertices(*x, *y, *w, *h, *sides).into_iter().map(|point| PathNode { point, handle_in: None, handle_out: None }).collect(),
+                _ => {
+                    style.cap = crate::stroke::StrokeCap::Butt;
+                    style.join = crate::stroke::StrokeJoin::Miter;
+                    corners_of_box(*x, *y, *w, *h, &None).into_iter().map(|point| PathNode { point, handle_in: None, handle_out: None }).collect()
+                }
+            };
+            ready = Shape::Path { nodes, closed: true, fill: fill.clone(), stroke: if *width > 0.0 { stroke.clone() } else { "none".into() }, width: *width, gradient: paint, stroke_style: Some(style) };
+        }
+    }
+    transform_shape(&ready, matrix, 1.0, 1.0, 0.0).ok()
 }
 
 fn layer_matrix(place: &Transform) -> Affine {
@@ -3277,7 +3427,8 @@ fn expand_shapes(
             ..
         } => {
             if !*visible {
-                return false;
+                *shape = Shape::Group { children: Vec::new(), clip: None, color: None, filters: Vec::new() };
+                return true;
             }
             let Some(index) = symbols.iter().position(|item| item.id == *symbol) else {
                 return true;
@@ -3297,6 +3448,10 @@ fn expand_shapes(
                     .map(|item| bake(item, &place).unwrap_or_else(|| item.clone()))
                     .collect(),
             };
+            true
+        }
+        Shape::Figure { figure } => {
+            for bone in &mut figure.bones { expand_shapes(&mut bone.art, elapsed, symbols, book); }
             true
         }
         Shape::Group { children, clip, .. } => {
@@ -4259,24 +4414,51 @@ impl DocStore {
         self.edit_named(id, step, |doc| {
             let layer = doc.leaf_mut(scene_id, layer_id)?;
             layer.writable()?;
-            let source = layer
-                .held_index(frame)
-                .map(|index| layer.keys[index].shapes.clone())
-                .unwrap_or_default();
+            let snapshot = editable_layer(layer, frame)?;
+            let source = &snapshot.shapes;
+            let fresh = layer.key_index(frame).is_none();
             let mut updated = Vec::new();
             for &shape_index in &indices {
                 let shape = source
                     .get(shape_index)
                     .ok_or_else(|| "unknown shape".to_string())?;
-                let next = transform_shape(shape, &matrix, sx, sy, rotation)?;
+                let ready = prepared_transform(shape, rotation);
+                let next = transform_shape(&ready, &matrix, sx, sy, rotation)?;
                 validate(&next)?;
                 updated.push((shape_index, next));
             }
             let index = layer.key_at(frame);
             let key = &mut layer.keys[index];
+            if fresh { key.shapes = snapshot.shapes; key.transform = snapshot.transform; }
             for (shape_index, next) in updated {
                 key.shapes[shape_index] = next;
             }
+            Ok(())
+        })
+    }
+
+    pub fn flip_shapes(&self, id: &str, scene_id: &str, layer_id: &str, frame: u32, indices: Vec<usize>, pivot: Point, horizontal: bool) -> Result<Document, String> {
+        if indices.is_empty() { return Err("no shapes selected".into()); }
+        if !pivot.x.is_finite() || !pivot.y.is_finite() { return Err("transform values must be finite".into()); }
+        let matrix = affine_from(&pivot, 0.0, 0.0, if horizontal { -1.0 } else { 1.0 }, if horizontal { 1.0 } else { -1.0 }, 0.0);
+        self.edit_named(id, "flip_shapes", |doc| {
+            let layer = doc.leaf_mut(scene_id, layer_id)?;
+            layer.writable()?;
+            let snapshot = editable_layer(layer, frame)?;
+            let mut indices = indices;
+            indices.sort_unstable(); indices.dedup();
+            let mut updated = Vec::new();
+            for index in indices {
+                let shape = snapshot.shapes.get(index).ok_or("unknown shape")?;
+                let shape = reflected_shape(shape, &matrix, horizontal)?;
+                validate(&shape)?;
+                updated.push((index, shape));
+            }
+            let fresh = layer.key_index(frame).is_none();
+            let index = layer.key_at(frame);
+            let key = &mut layer.keys[index];
+            if fresh { key.shapes = snapshot.shapes; key.transform = snapshot.transform; }
+            for (index, shape) in updated { key.shapes[index] = shape; }
             Ok(())
         })
     }
@@ -4304,31 +4486,41 @@ impl DocStore {
                 w: f64::from(doc.width),
                 h: f64::from(doc.height),
             };
-            let layer = doc.leaf_mut(scene_id, layer_id)?;
-            layer.writable()?;
-            let source = layer
-                .held_index(frame)
-                .map(|index| layer.keys[index].shapes.clone())
-                .unwrap_or_default();
+            let (snapshot, elapsed, fresh) = {
+                let layer = doc.leaf_mut(scene_id, layer_id)?;
+                layer.writable()?;
+                (editable_layer(layer, frame)?, frame.saturating_sub(held_frame(layer, frame)), layer.key_index(frame).is_none())
+            };
+            let source = &snapshot.shapes;
             for &shape_index in &sorted {
-                if shape_index >= source.len() {
-                    return Err("unknown shape".to_string());
-                }
+                if shape_index >= source.len() { return Err("unknown shape".to_string()); }
             }
-            let offsets = align_offsets(stage, &source, &sorted, mode, reference);
+            let mut resolved = source.clone();
+            doc.resolve_bounds(&mut resolved, elapsed);
+            let place = layer_matrix(&snapshot.transform);
+            let bounds = resolved.iter().map(|shape| {
+                let bounds = shape_bounds(shape);
+                points_bounds(&corners_of_box(bounds.x, bounds.y, bounds.w, bounds.h, &Some(place)), 0.0)
+            }).collect::<Vec<_>>();
+            let offsets = align_offsets(stage, &bounds, &sorted, mode, reference);
             if offsets.is_empty() {
                 return Ok(());
             }
             let pivot = Point { x: 0.0, y: 0.0 };
             let mut updated = Vec::new();
             for (shape_index, dx, dy) in offsets {
+                let angle = -snapshot.transform.rotation.to_radians();
+                let (dx, dy) = ((dx * angle.cos() - dy * angle.sin()) / snapshot.transform.scale,
+                    (dx * angle.sin() + dy * angle.cos()) / snapshot.transform.scale);
                 let matrix = affine_from(&pivot, dx, dy, 1.0, 1.0, 0.0);
                 let next = transform_shape(&source[shape_index], &matrix, 1.0, 1.0, 0.0)?;
                 validate(&next)?;
                 updated.push((shape_index, next));
             }
+            let layer = doc.leaf_mut(scene_id, layer_id)?;
             let index = layer.key_at(frame);
             let key = &mut layer.keys[index];
+            if fresh { key.shapes = snapshot.shapes; key.transform = snapshot.transform; }
             for (shape_index, next) in updated {
                 key.shapes[shape_index] = next;
             }
@@ -4918,6 +5110,12 @@ impl DocStore {
         fs::remove_file(&path).map_err(|error| error.to_string())
     }
 
+    pub fn measure_shapes(&self, id: &str, scene_id: &str, layer_id: &str, frame: u32, indices: &[usize]) -> Result<Vec<Bounds>, String> {
+        let docs = self.docs.lock().map_err(locked)?;
+        let state = docs.get(id).ok_or_else(|| "unknown document".to_string())?;
+        state.doc.measure_shapes(scene_id, layer_id, frame, indices)
+    }
+
     pub fn evaluate_range(
         &self,
         id: &str,
@@ -5496,6 +5694,16 @@ pub fn doc_undo(store: State<'_, DocStore>, id: String) -> Result<Document, Stri
 #[tauri::command]
 pub fn doc_redo(store: State<'_, DocStore>, id: String) -> Result<Document, String> {
     store.redo(&id)
+}
+
+#[tauri::command]
+pub fn doc_flip_shapes(store: State<'_, DocStore>, id: String, scene_id: String, layer_id: String, frame: u32, indices: Vec<usize>, pivot: Point, horizontal: bool) -> Result<Document, String> {
+    store.flip_shapes(&id, &scene_id, &layer_id, frame, indices, pivot, horizontal)
+}
+
+#[tauri::command]
+pub fn doc_measure_shapes(store: State<'_, DocStore>, id: String, scene_id: String, layer_id: String, frame: u32, indices: Vec<usize>) -> Result<Vec<Bounds>, String> {
+    store.measure_shapes(&id, &scene_id, &layer_id, frame, &indices)
 }
 
 #[tauri::command]
@@ -8557,20 +8765,6 @@ mod tests {
         assert_eq!(
             fixture
                 .store
-                .transform_shapes(id, &fixture.scene, &fixture.layer, 0, vec![1], pivot.clone(), 0.0, 0.0, 1.0, 1.0, 30.0)
-                .expect_err("ellipse rotation"),
-            "ellipse cannot be rotated"
-        );
-        assert_eq!(
-            fixture
-                .store
-                .transform_shapes(id, &fixture.scene, &fixture.layer, 0, vec![0, 1], pivot.clone(), 5.0, 5.0, 1.0, 1.0, 30.0)
-                .expect_err("mixed batch"),
-            "ellipse cannot be rotated"
-        );
-        assert_eq!(
-            fixture
-                .store
                 .transform_shapes(id, &fixture.scene, &fixture.layer, 0, vec![0], pivot.clone(), 0.0, 0.0, -1.0, 1.0, 0.0)
                 .expect_err("negative scale"),
             "scale must be positive"
@@ -8754,9 +8948,9 @@ mod tests {
         assert_eq!(
             fixture
                 .store
-                .transform_shapes(id, &fixture.scene, &fixture.layer, 5, vec![0], pivot, 0.0, 0.0, 1.0, 1.0, 45.0)
-                .expect_err("ellipse rotation"),
-            "ellipse cannot be rotated"
+                .transform_shapes(id, &fixture.scene, &fixture.layer, 5, vec![99], pivot, 0.0, 0.0, 1.0, 1.0, 45.0)
+                .expect_err("unknown shape"),
+            "unknown shape"
         );
         assert_eq!(fixture.store.get(id).expect("get"), before);
         assert_eq!(fixture.target(&before).keys.len(), 1);
@@ -10155,7 +10349,7 @@ mod tests {
     }
 
     #[test]
-    fn group_rotation_recurses_and_keeps_the_ellipse_guard() {
+    fn group_rotation_recurses_and_converts_curved_artwork() {
         let fixture = Fixture::new("group-rotate");
         let store = &fixture.store;
         let id = &fixture.doc.id;
@@ -10183,24 +10377,8 @@ mod tests {
         store
             .group_shapes(id, &fixture.scene, &fixture.layer, 0, vec![0, 1])
             .expect("group");
-        assert_eq!(
-            store
-                .transform_shapes(
-                    id,
-                    &fixture.scene,
-                    &fixture.layer,
-                    0,
-                    vec![0],
-                    Point { x: 0.0, y: 0.0 },
-                    0.0,
-                    0.0,
-                    1.0,
-                    1.0,
-                    45.0,
-                )
-                .expect_err("ellipse"),
-            "ellipse cannot be rotated"
-        );
+        let rotated = store.transform_shapes(id, &fixture.scene, &fixture.layer, 0, vec![0], Point::default(), 0.0, 0.0, 1.0, 1.0, 45.0).expect("rotate group");
+        assert!(matches!(&rotated.scenes[0].layers[0].keys[0].shapes[0], Shape::Group { children, .. } if children.iter().all(|shape| matches!(shape, Shape::Path { .. }))));
         store.delete_shape(id, &fixture.scene, &fixture.layer, 0, 0).expect("drop group");
         store
             .draw(id, &fixture.scene, &fixture.layer, 0, box_shape(0.0, 0.0))
@@ -12293,7 +12471,9 @@ mod tests {
         doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(5.0)])])])];
         doc.scenes[0].layers[0].keys[0].shapes = vec![placed("y1", LoopMode::Loop, 0, false)];
         let scene = doc.scenes[0].id.clone();
-        assert!(drawn(&doc.evaluate(&scene, 0).expect("evaluate").layers).is_empty());
+        let frame = doc.evaluate(&scene, 0).expect("evaluate");
+        assert!(boxes(&drawn(&frame.layers)).is_empty());
+        assert_eq!(frame.layers[0].shapes.len(), 1);
     }
 
     #[test]

@@ -690,5 +690,10 @@
   "history.step.duplicate_symbol": "Duplicate symbol",
   "history.step.delete_symbol": "Delete symbol and instances",
   "history.step.place_symbol": "Place symbol instance",
-  "history.step.convert_symbol": "Convert artwork to symbol"
+  "history.step.convert_symbol": "Convert artwork to symbol",
+  "transform.flipHorizontal": "Flip horizontally",
+  "transform.flipVertical": "Flip vertically",
+  "transform.rotateBy": "Rotate by (degrees)",
+  "transform.rotate": "Apply rotation",
+  "history.step.flip_shapes": "Flip selection"
 }

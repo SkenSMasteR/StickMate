@@ -2,6 +2,7 @@ import { runInThisContext } from "node:vm";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { act, render, waitFor } from "@testing-library/react";
 import { emit } from "@tauri-apps/api/event";
+import { strokeData } from "@/lib/stroke";
 import App from "@/App";
 import {
   affineFrom,
@@ -904,7 +905,25 @@ function normalShape(shape: Exclude<Shape, { kind: "Group" | "Figure" | "Instanc
   };
 }
 
+function fillGeometry(shapes: NormalShape[]): NormalShape[] {
+  return shapes.filter(shape => !("paint" in shape && shape.paint.stroke === "" && shape.paint.width === 0));
+}
+
+function geometryBox(shape: NormalShape): number[] {
+  if ("box" in shape) return shape.box;
+  if (shape.kind !== "Path") throw Error("shape has no box");
+  const values = shape.commands.filter((value): value is number => typeof value === "number");
+  const xs = values.filter((_, index) => index % 2 === 0), ys = values.filter((_, index) => index % 2 === 1);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)];
+}
+
 function normalShapes(shape: Shape): NormalShape[] {
+  if (shape.kind === "Path" && shape.strokeStyle && shape.stroke !== "none" && shape.width > 0) {
+    const outline = strokeData(shape).match(/[MCLZ]|[-+]?(?:\d*\.?\d+)(?:e[-+]?\d+)?/gi) ?? [];
+    return [normalShape({ ...shape, stroke: "none" })!, { kind: "Path", closed: true,
+      commands: outline.map(token => /^[MCLZ]$/i.test(token) ? token.toUpperCase() : Number(token)),
+      paint: { fill: shape.stroke, stroke: "", width: 0 } }];
+  }
   if (shape.kind === "Group") {
     return shape.children.flatMap(normalShapes);
   }
@@ -1000,7 +1019,10 @@ function fromSvgGroup(wrapper: SVGGElement): NormalLayer {
       }
       return;
     }
-    const painted = group.querySelector("polyline, text, polygon, path, rect, ellipse, image");
+    const paintSelector = "polyline, text, polygon, path, rect, ellipse, image";
+    const direct = Array.from(group.children).filter(child => child.matches(paintSelector));
+    if (direct.length > 1) { direct.forEach(readShape); return; }
+    const painted = group.matches(paintSelector) ? group : group.querySelector(paintSelector);
     if (!painted) {
       return;
     }
@@ -1056,9 +1078,9 @@ function fromSvgGroup(wrapper: SVGGElement): NormalLayer {
       return;
     }
     if (tag === "path") {
-      const tokens = (painted.getAttribute("d") ?? "").match(/[MCZ]|-?\d+(?:\.\d+)?/gi) ?? [];
+      const tokens = (painted.getAttribute("d") ?? "").match(/[MCLZ]|[-+]?(?:\d*\.?\d+)(?:e[-+]?\d+)?/gi) ?? [];
       const commands = tokens.map((token) =>
-        /^[MCZ]$/i.test(token) ? token.toUpperCase() : Number(token)
+        /^[MCLZ]$/i.test(token) ? token.toUpperCase() : Number(token)
       );
       shapes.push({ kind: "Path", commands, closed: commands.includes("Z"), paint });
       return;
@@ -1183,6 +1205,8 @@ function fromTrace(log: Entry[]): { background: string | null; layers: NormalLay
   let width = 0;
   let font = "";
   let ops: Array<{ name: string; args: number[] }> = [];
+  let filled = false;
+  let outlined = false;
   let current: NormalLayer | NormalMask | null = null;
   let active: NormalLayer | null = null;
   let cleared: "layer" | "mask" | null = null;
@@ -1198,12 +1222,15 @@ function fromTrace(log: Entry[]): { background: string | null; layers: NormalLay
       ops = [];
       return;
     }
-    const paint: Paint = { fill: tracePaintFill(fill), stroke, width };
+    const paint: Paint = { fill: tracePaintFill(fill), stroke: outlined ? "" : filled ? "none" : stroke, width: outlined ? 0 : width };
     const first = ops[0];
     const closed = ops.some((op) => op.name === "closePath");
     const curves = ops.filter((op) => op.name === "bezierCurveTo");
     const lines = ops.filter((op) => op.name === "lineTo");
-    if (first.name === "rect") {
+    if (outlined) {
+      const commands = ops.flatMap(op => op.name === "closePath" ? ["Z"] : [op.name === "moveTo" ? "M" : "L", ...op.args]);
+      current.shapes.push({ kind: "Path", commands, closed, paint });
+    } else if (first.name === "rect") {
       current.shapes.push({ kind: "Rect", box: first.args, paint });
     } else if (first.name === "ellipse") {
       current.shapes.push({ kind: "Ellipse", box: first.args.slice(0, 4), paint });
@@ -1234,6 +1261,8 @@ function fromTrace(log: Entry[]): { background: string | null; layers: NormalLay
       }
     }
     ops = [];
+    filled = false;
+    outlined = false;
   };
 
   for (const entry of log) {
@@ -1352,6 +1381,7 @@ function fromTrace(log: Entry[]): { background: string | null; layers: NormalLay
       continue;
     }
     if (name === "set:fillStyle") {
+      if (filled) finish();
       fill = entry[2];
       continue;
     }
@@ -1414,10 +1444,12 @@ function fromTrace(log: Entry[]): { background: string | null; layers: NormalLay
       continue;
     }
     if (name === "stroke") {
+      filled = false;
       finish();
       continue;
     }
-    if (name === "fill" || name === "set:lineCap" || name === "set:lineJoin" || name === "set:textBaseline") {
+    if (name === "fill") { filled = true; outlined = entry[2] === "nonzero"; continue; }
+    if (name === "set:lineCap" || name === "set:lineJoin" || name === "set:textBaseline") {
       continue;
     }
     ops.push({ name, args });
@@ -1683,32 +1715,32 @@ describe("editor and export renderer conformance", () => {
     }
     const [grow, provider, clipped, turn, loop, gone, missing] =
       fromEvaluation(evaluated[0].layers);
-    expect(grow.shapes.map((shape) => shape.kind)).toEqual([
-      "Rect",
+    expect(fillGeometry(grow.shapes).map((shape) => shape.kind)).toEqual([
+      "Path",
       "Ellipse",
       "Ellipse",
-      "Rect"
+      "Path"
     ]);
-    expect(grow.shapes.map((shape) => (shape as { box: number[] }).box)).toEqual([
+    expect(fillGeometry(grow.shapes).map(geometryBox)).toEqual([
       [10, 16, 16, 8],
       [24, 28, 10, 6],
       [24, 16, 10, 6],
       [10, 4, 16, 8]
     ]);
-    expect(grow.shapes[2]).toMatchObject({ paint: { fill: "#22c55e80" } });
-    expect(grow.shapes[0]).toMatchObject({ paint: { fill: "#ef4444bf" } });
-    expect(clipped.shapes).toHaveLength(4);
+    expect(fillGeometry(grow.shapes)[2]).toMatchObject({ paint: { fill: "#22c55e80" } });
+    expect(fillGeometry(grow.shapes)[0]).toMatchObject({ paint: { fill: "#ef4444bf" } });
+    expect(fillGeometry(clipped.shapes)).toHaveLength(4);
     expect(clipped.mask?.shapes).toEqual(provider.shapes);
-    expect(turn.shapes.map((shape) => shape.kind)).toEqual(["Path", "Path", "Path", "Path"]);
+    expect(fillGeometry(turn.shapes).map((shape) => shape.kind)).toEqual(["Path", "Path", "Path", "Path"]);
     expect(gone.shapes).toHaveLength(0);
     expect(missing.shapes).toHaveLength(0);
-    expect(loop.shapes.map((shape) => (shape as { box: number[] }).box)).toEqual([
+    expect(fillGeometry(loop.shapes).map(geometryBox)).toEqual([
       [5, 0, 8, 4],
       [12, 6, 5, 3]
     ]);
     const walked = evaluated.map(
       (frame) =>
-        fromEvaluation(frame.layers)[4].shapes.map((shape) => (shape as { box: number[] }).box[0]) ??
+        fillGeometry(fromEvaluation(frame.layers)[4].shapes).map(shape => geometryBox(shape)[0]) ??
         []
     );
     expect(walked).toEqual([

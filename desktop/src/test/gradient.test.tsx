@@ -264,7 +264,12 @@ describe("gradient engine", () => {
       90
     );
     expect(shapes(0)[0].kind).toBe("Path");
-    expect(gradient(shapes(0)[0])).toEqual(linear(135, [[0, "#ff0000"], [1, "#000000"]]));
+    const rotated = gradient(shapes(0)[0]);
+    expect(rotated).toMatchObject(linear(135, [[0, "#ff0000"], [1, "#000000"]]));
+    expect(rotated?.space?.matrix.a).toBeCloseTo(-17.5);
+    expect(rotated?.space?.matrix.b).toBeCloseTo(17.5);
+    expect(rotated?.space?.matrix.e).toBeCloseTo(120);
+    expect(rotated?.space?.matrix.f).toBeCloseTo(135);
   });
 });
 

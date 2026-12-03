@@ -25,11 +25,13 @@ export default function ColorField({
   square?: boolean;
   className?: string;
 }) {
-  const [draft, setDraft] = useState(value);
+  const empty = value === "none" || value === "";
+  const color = empty ? "#000000" : value;
+  const [draft, setDraft] = useState(color);
 
   useEffect(() => {
-    setDraft(value);
-  }, [value]);
+    setDraft(color);
+  }, [color]);
 
   return (
     <ColorPicker
@@ -50,6 +52,8 @@ export default function ColorField({
           )}
         >
           <ColorPickerValueSwatch
+            data-empty-paint={empty || undefined}
+            style={empty ? { backgroundImage: "linear-gradient(135deg, transparent 45%, #ef4444 46%, #ef4444 54%, transparent 55%)" } : undefined}
             className={cn("size-full", square ? "rounded-none" : "rounded-sm")}
           />
         </Button>

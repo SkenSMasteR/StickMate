@@ -592,6 +592,7 @@ function ShapeNode({
   }
 
   if (shape.kind === "Group") {
+    if (!shape.children.length) return null;
     const color = shape.color;
     const filters = shape.filters ?? [];
     const styled = color || filters.some((filter) => filter.enabled !== false);
@@ -831,7 +832,7 @@ export function LayerContent({
 }
 
 export default function Canvas() {
-  const { doc, layer, tab, frame, frames, pendingInk, transform, actions, setTab } = useWorkspace();
+  const { doc, layer, tab, frame, frames, pendingInk, transform, selectedBounds, actions, setTab } = useWorkspace();
   const { t } = useI18n();
   const prefs = usePrefs();
   const view = prefs.prefs.view;
@@ -1086,7 +1087,7 @@ export default function Canvas() {
     findLayer(current?.layers ?? [], layer.id)?.shapes ?? [];
   const selectedShape =
     tab.selected.length === 1 ? activeShapes[tab.selected[0]] : undefined;
-  const selectionBounds = unionBounds(activeShapes, tab.selected);
+  const selectionBounds = selectedBounds ?? unionBounds(activeShapes, tab.selected);
   const pivotPoint: Point =
     tab.pivot ??
     (selectionBounds

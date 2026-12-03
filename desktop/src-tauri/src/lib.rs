@@ -12,6 +12,8 @@ mod path;
 mod prefs;
 mod rig;
 mod shapes;
+#[cfg(test)]
+mod selection_tests;
 mod symbols;
 pub mod sound;
 pub mod stroke;
@@ -118,6 +120,7 @@ pub fn run() {
             document::doc_attach_art,
             document::doc_detach_art,
             document::doc_transform_shapes,
+            document::doc_flip_shapes,
             document::doc_align_shapes,
             document::doc_reorder_shapes,
             document::doc_delete_shapes,
@@ -128,6 +131,7 @@ pub fn run() {
             document::doc_undo,
             document::doc_redo,
             document::doc_evaluate,
+            document::doc_measure_shapes,
             document::doc_history,
             document::doc_history_jump,
             document::doc_checkpoint_save,

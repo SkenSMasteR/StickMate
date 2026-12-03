@@ -435,7 +435,7 @@ describe("selection and transforms", () => {
     expect(shapes(doc.id)[0]).toMatchObject({ kind: "Rect", w: 40 });
   }, 20000);
 
-  test("ellipse quarter turns swap axes and other angles are rejected", async () => {
+  test("ellipse quarter turns swap axes and other angles become editable paths", async () => {
     const { doc } = await renderEditor();
     await press("o");
     await drag(getCanvas(), [
@@ -444,9 +444,9 @@ describe("selection and transforms", () => {
     ]);
     const { sceneId, layerId } = ids(doc.id);
     const pivot: Point = { x: 0, y: 0 };
-    await expect(
-      docTransformShapes(doc.id, sceneId, layerId, 0, [0], pivot, 0, 0, 1, 1, 30)
-    ).rejects.toThrow("ellipse cannot be rotated");
+    const curved = await docTransformShapes(doc.id, sceneId, layerId, 0, [0], pivot, 0, 0, 1, 1, 30);
+    expect(curved.scenes[0].layers[0].keys[0].shapes[0].kind).toBe("Path");
+    await docUndo(doc.id);
     const turned = await docTransformShapes(
       doc.id,
       sceneId,

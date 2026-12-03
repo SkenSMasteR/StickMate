@@ -547,11 +547,32 @@ export function gradientPlacement(box: Bounds, gradient: Gradient): GradientSpac
   return { matrix: { a, b, c: -b, d: a, e: (x1 + x2) / 2, f: (y1 + y2) / 2 }, spread: "pad", focal: 0 };
 }
 
+export function unionBoxes(boxes: Bounds[]): Bounds | null {
+  return boxes.reduce<Bounds | null>((box, item) => {
+    if (!box) return item;
+    const x = Math.min(box.x, item.x);
+    const y = Math.min(box.y, item.y);
+    return { x, y, w: Math.max(box.x + box.w, item.x + item.w) - x, h: Math.max(box.y + box.h, item.y + item.h) - y };
+  }, null);
+}
+
+function hasGeometry(shape: Shape): boolean {
+  return shape.kind !== "Group" || shape.children.some(hasGeometry);
+}
+
+export function docFlipShapes(id: string, sceneId: string, layerId: string, frame: number, indices: number[], pivot: Point, horizontal: boolean): Promise<Document> {
+  return invoke("doc_flip_shapes", { id, sceneId, layerId, frame, indices, pivot, horizontal });
+}
+
+export function docMeasureShapes(id: string, sceneId: string, layerId: string, frame: number, indices: number[]): Promise<Bounds[]> {
+  return invoke("doc_measure_shapes", { id, sceneId, layerId, frame, indices });
+}
+
 export function unionBounds(shapes: Shape[], indices: number[]): Bounds | null {
   let box: Bounds | null = null;
   for (const index of indices) {
     const shape = shapes[index];
-    if (!shape) {
+    if (!shape || !hasGeometry(shape)) {
       continue;
     }
     const item = shapeBounds(shape);

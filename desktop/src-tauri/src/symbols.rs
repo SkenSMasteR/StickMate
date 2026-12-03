@@ -290,7 +290,11 @@ mod tests {
         let doc = f.store.convert_symbol(&f.doc.id, &scene.id, &layer.id, 0, vec![0, 1], "Head".into(), SymbolKind::Graphic, Point { x: 60.0, y: 0.0 }).unwrap();
         assert_eq!(doc.symbols[0].layers[0].keys[0].shapes, vec![rect(-40.0), rect(20.0)]);
         let evaluated = doc.evaluate(&scene.id, 0).unwrap();
-        assert!(matches!(&evaluated.layers[0].shapes[0], Shape::Group { children, .. } if children == &vec![rect(20.0), rect(80.0)]));
+        let Shape::Group { children, .. } = &evaluated.layers[0].shapes[0] else { panic!("missing instance artwork"); };
+        for (shape, x) in children.iter().zip([20.0, 80.0]) {
+            assert!(matches!(shape, Shape::Path { nodes, .. } if nodes[0].point.x == x && nodes[0].point.y == -20.0));
+        }
+        assert_eq!(children.len(), 2);
         assert_eq!(evaluated.layers[0].shapes[1], rect(140.0));
         assert_eq!(f.store.undo(&f.doc.id).unwrap().scenes[0].layers[0].keys[0].shapes.len(), 3);
     }

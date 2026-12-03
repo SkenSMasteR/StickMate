@@ -32,6 +32,8 @@ import {
   docDuplicateScene,
   docErase,
   docEvaluate,
+  docMeasureShapes,
+  docFlipShapes,
   docGet,
   docGroupShapes,
   docInsertFrame,
@@ -65,13 +67,15 @@ import {
   heldKey,
   identityTransform,
   sceneLength,
-  unionBounds
+  unionBounds,
+  unionBoxes
 } from "@/lib/document";
 import type {
   AlignMode,
   AlignReference,
   Blend,
   BoolOp,
+  Bounds,
   Document,
   Effect,
   Easing,
@@ -259,6 +263,7 @@ interface WorkspaceValue {
   frames: EvalFrame[];
   pendingInk: PendingInk[];
   transform: Transform;
+  selectedBounds: Bounds | null;
   create: (input: NewDocument) => Promise<string | null>;
   open: (id: string) => Promise<boolean>;
   close: (id: string) => Promise<void>;
@@ -288,6 +293,8 @@ export interface Actions {
     sy: number,
     rotation: number
   ) => void;
+  flipSelected: (horizontal: boolean) => void;
+  rotateSelected: (degrees: number) => void;
   reorderSelected: (toFront: boolean) => void;
   nudgeSelected: (dx: number, dy: number) => void;
   alignSelected: (mode: AlignMode) => void;
@@ -404,6 +411,23 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     (layer
       ? heldKey(layer, frame)?.transform ?? identityTransform
       : identityTransform);
+
+  const [measurement, setMeasurement] = useState<{ doc: Document; sceneId: string; layerId: string; frame: number; indices: string; bounds: Bounds | null } | null>(null);
+  const selectionKey = (tab?.selected ?? []).join(",");
+  const selectedBounds = measurement?.doc === doc && measurement?.sceneId === scene?.id
+    && measurement?.layerId === layer?.id && measurement?.frame === frame && measurement?.indices === selectionKey
+    ? measurement.bounds : unionBounds(evaluated?.shapes ?? (layer && frame < layer.length ? heldKey(layer, frame)?.shapes : []) ?? [], tab?.selected ?? []);
+  useEffect(() => {
+    if (!doc || !scene || !layer || layer.folder || frame >= layer.length || !tab?.selected.length || tab.playing) {
+      setMeasurement(null);
+      return;
+    }
+    let cancelled = false;
+    docMeasureShapes(doc.id, scene.id, layer.id, frame, tab.selected).then((bounds) => {
+      if (!cancelled) setMeasurement({ doc, sceneId: scene.id, layerId: layer.id, frame, indices: selectionKey, bounds: unionBoxes(bounds) });
+    }).catch((error) => { if (!cancelled) toast.error(String(error)); });
+    return () => { cancelled = true; };
+  }, [doc, scene?.id, layer?.id, frame, selectionKey, tab?.playing]);
 
   const setTab = useCallback(
     (patch: Partial<TabState>) => {
@@ -733,6 +757,16 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       edit((d, s, l) =>
         docTransformShapes(d.id, s.id, l.id, frame, indices, pivot, dx, dy, sx, sy, rotation)
       );
+    },
+    flipSelected: (horizontal) => {
+      if (!tab?.selected.length || !selectedBounds || tab.playing) return;
+      const pivot = tab.pivot ?? { x: selectedBounds.x + selectedBounds.w / 2, y: selectedBounds.y + selectedBounds.h / 2 };
+      void edit((d, s, l) => docFlipShapes(d.id, s.id, l.id, frame, tab.selected, pivot, horizontal));
+    },
+    rotateSelected: (degrees) => {
+      if (!tab?.selected.length || !selectedBounds || tab.playing || !Number.isFinite(degrees)) return;
+      const pivot = tab.pivot ?? { x: selectedBounds.x + selectedBounds.w / 2, y: selectedBounds.y + selectedBounds.h / 2 };
+      actions.transformShapes(pivot, 0, 0, 1, 1, degrees);
     },
     reorderSelected: (toFront) => {
       const indices = tab?.selected ?? [];
@@ -1298,6 +1332,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         frames,
         pendingInk,
         transform,
+        selectedBounds,
         create,
         open,
         close,

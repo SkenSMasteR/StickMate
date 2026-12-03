@@ -1,5 +1,7 @@
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { mapBounds } from "@/lib/snapping";
 import { resolveTimeline } from "@/lib/symbols";
+import { preparedTransform } from "./backend/transforms";
 import { validateSymbolEdit } from "./backend/symbols";
 import { combineShapes } from "@/lib/boolean";
 import { mixStrokeStyle } from "@/lib/stroke";
@@ -26,7 +28,7 @@ import {
   shapeGradient,
   TEXT_LEADING,
   textCorners,
-  unionBounds
+  unionBoxes
 } from "@/lib/document";
 import type {
   Affine,
@@ -55,6 +57,7 @@ import type {
   Shape,
   SymbolDef,
   SymbolFilter,
+  StrokeStyle,
   Transform
 } from "@/lib/document";
 
@@ -879,7 +882,7 @@ function parseAlignReference(value: unknown): AlignReference {
 
 function alignOffsets(
   stage: Bounds,
-  source: Shape[],
+  source: Bounds[],
   indices: number[],
   mode: AlignMode,
   reference: AlignReference
@@ -887,11 +890,11 @@ function alignOffsets(
   const referenceBox =
     reference === "stage"
       ? stage
-      : unionBounds(source, indices) ?? { x: 0, y: 0, w: 0, h: 0 };
+      : unionBoxes(indices.map((index) => source[index])) ?? { x: 0, y: 0, w: 0, h: 0 };
   const offsets: Array<[number, number, number]> = [];
   if (mode === "left" || mode === "center_h" || mode === "right") {
     for (const index of indices) {
-      const item = shapeBounds(source[index]);
+      const item = source[index];
       const dx =
         mode === "left"
           ? referenceBox.x - item.x
@@ -902,7 +905,7 @@ function alignOffsets(
     }
   } else if (mode === "top" || mode === "center_v" || mode === "bottom") {
     for (const index of indices) {
-      const item = shapeBounds(source[index]);
+      const item = source[index];
       const dy =
         mode === "top"
           ? referenceBox.y - item.y
@@ -915,7 +918,7 @@ function alignOffsets(
     const horizontal = mode === "distribute_h";
     const placed = indices
       .map((index) => {
-        const item = shapeBounds(source[index]);
+        const item = source[index];
         return {
           edge: horizontal ? item.x : item.y,
           size: horizontal ? item.w : item.h,
@@ -1623,7 +1626,7 @@ function ellipseNodes(x: number, y: number, w: number, h: number): PathNode[] {
   return nodes;
 }
 
-function curvedEllipse(shape: Shape, rotation: number): Shape {
+export function curvedEllipse(shape: Shape, rotation: number): Shape {
   if (shape.kind === "Group") {
     return {
       kind: "Group",
@@ -1647,16 +1650,49 @@ function curvedEllipse(shape: Shape, rotation: number): Shape {
   return structuredClone(shape);
 }
 
+function mappedPaint(shape: Shape): Gradient | null {
+  const gradient = shapeGradient(shape);
+  return gradient ? { ...gradient, space: gradientPlacement(gradientBox(shape), gradient) } : null;
+}
+
 function bakeShape(shape: Shape, matrix: Affine): Shape | null {
-  const sx = Math.sqrt(matrix.a * matrix.a + matrix.b * matrix.b);
-  const sy = Math.sqrt(matrix.c * matrix.c + matrix.d * matrix.d);
-  const rotation = (Math.atan2(matrix.b, matrix.a) * 180) / Math.PI;
-  const source = curvedEllipse(shape, rotation);
-  try {
-    return transformShape(source, matrix, sx, sy, rotation);
-  } catch {
-    return null;
+  if (shape.kind === "Path" && shape.width <= 0 && shape.stroke !== "none") return bakeShape({ ...shape, stroke: "none" }, matrix);
+  if (shape.kind === "Group") return { ...shape, children: shape.children.map(child => bakeShape(child, matrix)!), clip: shape.clip?.map(child => bakeShape(child, matrix)!) };
+  const outlined = (shape.kind === "Rect" || shape.kind === "Ellipse" || shape.kind === "Polygon") && shape.stroke !== "none" && shape.width > 0;
+  const canonical = outlined || ["Figure", "Stroke"].includes(shape.kind) || shape.kind === "Path" && !shape.strokeStyle;
+  if (matrix.a === 1 && matrix.b === 0 && matrix.c === 0 && matrix.d === 1 && !canonical) return transformShape(shape, matrix, 1, 1, 0);
+  if (shape.kind === "Figure") {
+    const children: Shape[] = [];
+    const places = figurePlaces(shape.figure);
+    shape.figure.bones.forEach((bone, index) => {
+      const p = places[index], cos = Math.cos(p.angle), sin = Math.sin(p.angle);
+      const place = composeAffine(matrix, { a: cos, b: sin, c: -sin, d: cos, e: p.base.x, f: p.base.y });
+      if (bone.width > 0) children.push(bakeShape({ kind: "Stroke", points: [{ x: 0, y: 0 }, { x: bone.length, y: 0 }], color: bone.color, width: Math.max(1, bone.width) }, place)!);
+      children.push(...bone.art.map(child => bakeShape(child, place)!));
+    });
+    return { kind: "Group", children };
   }
+  if (shape.kind === "Text" || shape.kind === "Bitmap" || shape.kind === "Instance") return { ...shape, matrix: composeAffine(matrix, shape.matrix || { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }) };
+  if (!outlined && matrix.b === 0 && matrix.c === 0 && matrix.a > 0 && matrix.d > 0 && (shape.kind === "Rect" || shape.kind === "Ellipse" || shape.kind === "Polygon")) return transformShape({ ...shape, gradient: mappedPaint(shape) }, matrix, matrix.a, matrix.d, 0);
+  const style: StrokeStyle = { cap: "round", join: "round", miterLimit: 3, scaleMode: "normal", matrix: { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }, widths: [] };
+  let ready: Shape = shape;
+  const paint = mappedPaint(shape);
+  if (shape.kind === "Stroke") {
+    ready = { kind: "Path", nodes: shape.points.map(point => ({ point, handle_in: null, handle_out: null })), closed: false, fill: "none", stroke: shape.color, width: shape.width, strokeStyle: style };
+  } else if (shape.kind === "Path") {
+    ready = { ...shape, gradient: paint, strokeStyle: shape.strokeStyle || (shape.stroke !== "none" && shape.width > 0 ? style : undefined) };
+  } else {
+    let points: PathNode[];
+    if (shape.kind === "Ellipse") points = ellipseNodes(shape.x, shape.y, shape.w, shape.h);
+    else {
+      if (shape.kind === "Rect") { style.cap = "butt"; style.join = "miter"; }
+      const vertices = shape.kind === "Polygon" ? polygonVertices(shape.x, shape.y, shape.w, shape.h, shape.sides)
+        : [{ x: shape.x, y: shape.y }, { x: shape.x + shape.w, y: shape.y }, { x: shape.x + shape.w, y: shape.y + shape.h }, { x: shape.x, y: shape.y + shape.h }];
+      points = vertices.map(point => ({ point, handle_in: null, handle_out: null }));
+    }
+    ready = { kind: "Path", nodes: points, closed: true, fill: shape.fill, stroke: shape.width > 0 ? shape.stroke : "none", width: shape.width, gradient: paint, strokeStyle: style };
+  }
+  return transformShape(ready, matrix, 1, 1, 0);
 }
 
 function layerMatrix(place: Transform): Affine {
@@ -1741,11 +1777,14 @@ function expandShape(
   if (shape.kind === "Group") {
     return [{ ...shape, clip: shape.clip?.length ? expandShapes(shape.clip, elapsed, symbols, book) : shape.clip, children: expandShapes(shape.children, elapsed, symbols, book) }];
   }
+  if (shape.kind === "Figure") {
+    return [{ ...shape, figure: { ...shape.figure, bones: shape.figure.bones.map((bone) => ({ ...bone, art: expandShapes(bone.art, elapsed, symbols, book) })) } }];
+  }
   if (shape.kind !== "Instance") {
     return [structuredClone(shape)];
   }
   if (!shape.visible) {
-    return [];
+    return [{ kind: "Group", children: [] }];
   }
   const index = symbols.findIndex((item) => item.id === shape.symbol);
   if (index < 0) {
@@ -2642,19 +2681,22 @@ mockIPC(
           const target = layer(doc, a.sceneId as string, a.layerId as string);
           writable(target);
           const frame = a.frame as number;
-          const held = heldIndex(target, frame);
-          const source = held >= 0 ? structuredClone(target.keys[held].shapes) : [];
+          const snapshot = evaluateLayer({ ...target, visible: true }, frame);
+          if (!snapshot) throw new Error("frame is out of range");
+          const source = snapshot.shapes;
+          const fresh = keyIndex(target, frame) < 0;
           const updated: Array<[number, Shape]> = [];
           for (const shapeIndex of indices) {
             const shape = source[shapeIndex];
             if (!shape) {
               throw new Error("unknown shape");
             }
-            const next = transformShape(shape, matrix, sx, sy, rotation);
+            const next = transformShape(preparedTransform(shape, rotation), matrix, sx, sy, rotation);
             validateShape(next);
             updated.push([shapeIndex, next]);
           }
           const key = target.keys[keyAt(target, frame)];
+          if (fresh) { key.shapes = structuredClone(snapshot.shapes); key.transform = snapshot.transform; }
           for (const [shapeIndex, next] of updated) {
             key.shapes[shapeIndex] = next;
           }
@@ -2675,25 +2717,38 @@ mockIPC(
           writable(target);
           const frame = a.frame as number;
           const held = heldIndex(target, frame);
-          const source = held >= 0 ? structuredClone(target.keys[held].shapes) : [];
+          const snapshot = evaluateLayer({ ...target, visible: true }, frame);
+          if (!snapshot) throw new Error("frame is out of range");
+          const source = snapshot.shapes;
+          const fresh = keyIndex(target, frame) < 0;
+          const elapsed = frame - (target.keys[held]?.frame ?? frame);
           for (const shapeIndex of sorted) {
             if (shapeIndex >= source.length) {
               throw new Error("unknown shape");
             }
           }
-          const offsets = alignOffsets(stage, source, sorted, mode, reference);
+          const bounds = source.map((shape) => {
+            const visible = shape.kind === "Instance" ? { ...shape, visible: true } : shape;
+            const resolved = expandShape(visible, elapsed, doc.symbols ?? [], new Map())[0];
+            return mapBounds(shapeBounds(resolved), snapshot.transform);
+          });
+          const offsets = alignOffsets(stage, bounds, sorted, mode, reference);
           if (offsets.length === 0) {
             return;
           }
           const pivot: Point = { x: 0, y: 0 };
           const updated: Array<[number, Shape]> = [];
-          for (const [shapeIndex, dx, dy] of offsets) {
+          for (const [shapeIndex, worldX, worldY] of offsets) {
+            const angle = -snapshot.transform.rotation * Math.PI / 180;
+            const dx = (worldX * Math.cos(angle) - worldY * Math.sin(angle)) / snapshot.transform.scale;
+            const dy = (worldX * Math.sin(angle) + worldY * Math.cos(angle)) / snapshot.transform.scale;
             const matrix = affineFrom(pivot, dx, dy, 1, 1, 0);
             const next = transformShape(source[shapeIndex], matrix, 1, 1, 0);
             validateShape(next);
             updated.push([shapeIndex, next]);
           }
           const key = target.keys[keyAt(target, frame)];
+          if (fresh) { key.shapes = structuredClone(snapshot.shapes); key.transform = snapshot.transform; }
           for (const [shapeIndex, next] of updated) {
             key.shapes[shapeIndex] = next;
           }
@@ -2864,6 +2919,21 @@ mockIPC(
         current.doc = next;
         current.updated_at = Date.now();
         return structuredClone(next);
+      }
+      case "doc_measure_shapes": {
+        const doc = state(a.id as string).doc;
+        const target = anyLayer(doc, a.sceneId as string, a.layerId as string);
+        const frame = a.frame as number;
+        const snapshot = evaluateLayer({ ...target, visible: true }, frame);
+        if (!snapshot) throw new Error("frame is out of range");
+        const held = heldIndex(target, frame);
+        const elapsed = frame - (target.keys[held]?.frame ?? frame);
+        return (a.indices as number[]).flatMap((index) => {
+          const shape = snapshot.shapes[index];
+          if (!shape) return [];
+          const visible = shape.kind === "Instance" ? { ...shape, visible: true } : shape;
+          return [shapeBounds(expandShape(visible, elapsed, doc.symbols ?? [], new Map())[0])];
+        });
       }
       case "doc_evaluate": {
         const current = state(a.id as string);

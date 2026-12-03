@@ -1165,41 +1165,53 @@
     return nodes;
   }
 
-  function curvedEllipse(shape, rotation) {
-    if (shape.kind === "Group") {
-      return {
-        kind: "Group",
-        color: shape.color,
-        clip: shape.clip?.map((child) => curvedEllipse(child, rotation)),
-        filters: shape.filters,
-        children: shape.children.map(function (child) {
-          return curvedEllipse(child, rotation);
-        })
-      };
-    }
-    if (shape.kind === "Ellipse" && rotation % 90 !== 0) {
-      return {
-        kind: "Path",
-        nodes: ellipseNodes(shape.x, shape.y, shape.w, shape.h),
-        closed: true,
-        fill: shape.fill,
-        stroke: shape.stroke,
-        width: shape.width,
-        gradient: rotatedGradient(shape.gradient, rotation)
-      };
-    }
-    return JSON.parse(JSON.stringify(shape));
+  function mappedPaint(shape) {
+    const gradient = gradientOf(shape);
+    if (!gradient || gradient.space) return gradient;
+    const [x1, y1, x2, y2, radius] = gradientGeometry(gradientBox(shape), gradient);
+    const a = gradient.kind === "radial" ? Math.max(radius, 0.001) : (x2 - x1) / 2;
+    const b = gradient.kind === "radial" ? 0 : (y2 - y1) / 2;
+    return { ...gradient, space: { matrix: { a, b, c: -b, d: a, e: (x1 + x2) / 2, f: (y1 + y2) / 2 }, spread: "pad", focal: 0 } };
   }
 
   function bakeShape(shape, matrix) {
-    const sx = Math.sqrt(matrix.a * matrix.a + matrix.b * matrix.b);
-    const sy = Math.sqrt(matrix.c * matrix.c + matrix.d * matrix.d);
-    const rotation = (Math.atan2(matrix.b, matrix.a) * 180) / Math.PI;
-    try {
-      return transformShape(curvedEllipse(shape, rotation), matrix, sx, sy, rotation);
-    } catch (error) {
-      return null;
+  if (shape.kind === "Path" && shape.width <= 0 && shape.stroke !== "none") return bakeShape({ ...shape, stroke: "none" }, matrix);
+    if (shape.kind === "Group") return { ...shape, children: shape.children.map(child => bakeShape(child, matrix)), clip: shape.clip?.map(child => bakeShape(child, matrix)) };
+    const outlined = ["Rect", "Ellipse", "Polygon"].includes(shape.kind) && shape.stroke !== "none" && shape.width > 0;
+    const canonical = outlined || ["Figure", "Stroke"].includes(shape.kind) || shape.kind === "Path" && !shape.strokeStyle;
+    if (matrix.a === 1 && matrix.b === 0 && matrix.c === 0 && matrix.d === 1 && !canonical) return transformShape(shape, matrix, 1, 1, 0);
+    if (shape.kind === "Figure") {
+      const children = [];
+      const places = figurePlaces(shape.figure);
+      shape.figure.bones.forEach((bone, index) => {
+        const p = places[index], cos = Math.cos(p.angle), sin = Math.sin(p.angle);
+        const place = composeAffine(matrix, { a: cos, b: sin, c: -sin, d: cos, e: p.base.x, f: p.base.y });
+        if (bone.width > 0) children.push(bakeShape({ kind: "Stroke", points: [{ x: 0, y: 0 }, { x: bone.length, y: 0 }], color: bone.color, width: Math.max(1, bone.width) }, place));
+        children.push(...bone.art.map(child => bakeShape(child, place)));
+      });
+      return { kind: "Group", children };
     }
+    if (shape.kind === "Text" || shape.kind === "Bitmap" || shape.kind === "Instance") return { ...shape, matrix: composeAffine(matrix, shape.matrix || { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }) };
+    if (!outlined && matrix.b === 0 && matrix.c === 0 && matrix.a > 0 && matrix.d > 0 && ["Rect", "Ellipse", "Polygon"].includes(shape.kind)) return transformShape({ ...shape, gradient: mappedPaint(shape) }, matrix, matrix.a, matrix.d, 0);
+    const style = { cap: "round", join: "round", miterLimit: 3, scaleMode: "normal", matrix: { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }, widths: [] };
+    let ready = shape;
+    const paint = mappedPaint(shape);
+    if (shape.kind === "Stroke") {
+      ready = { kind: "Path", nodes: shape.points.map(point => ({ point, handle_in: null, handle_out: null })), closed: false, fill: "none", stroke: shape.color, width: shape.width, strokeStyle: style };
+    } else if (shape.kind === "Path") {
+      ready = { ...shape, gradient: paint, strokeStyle: shape.strokeStyle || (shape.stroke !== "none" && shape.width > 0 ? style : undefined) };
+    } else {
+      let points;
+      if (shape.kind === "Ellipse") points = ellipseNodes(shape.x, shape.y, shape.w, shape.h);
+      else {
+        if (shape.kind === "Rect") { style.cap = "butt"; style.join = "miter"; }
+        const vertices = shape.kind === "Polygon" ? polygonVertices(shape.x, shape.y, shape.w, shape.h, shape.sides)
+          : [{ x: shape.x, y: shape.y }, { x: shape.x + shape.w, y: shape.y }, { x: shape.x + shape.w, y: shape.y + shape.h }, { x: shape.x, y: shape.y + shape.h }];
+        points = vertices.map(point => ({ point, handle_in: null, handle_out: null }));
+      }
+      ready = { kind: "Path", nodes: points, closed: true, fill: shape.fill, stroke: shape.width > 0 ? shape.stroke : "none", width: shape.width, gradient: paint, strokeStyle: style };
+    }
+    return transformShape(ready, matrix, 1, 1, 0);
   }
 
   function layerMatrix(place) {
@@ -1302,6 +1314,9 @@
       return [
         { kind: "Group", color: shape.color, clip: shape.clip ? expandShapes(shape.clip, elapsed, symbols, book) : shape.clip, filters: shape.filters, children: expandShapes(shape.children, elapsed, symbols, book) }
       ];
+    }
+    if (shape.kind === "Figure") {
+      return [{ ...shape, figure: { ...shape.figure, bones: shape.figure.bones.map((bone) => ({ ...bone, art: expandShapes(bone.art, elapsed, symbols, book) })) } }];
     }
     if (shape.kind !== "Instance") {
       return [JSON.parse(JSON.stringify(shape))];
@@ -2069,7 +2084,7 @@
             for (let i = 1; i < polygon.length; i++) ctx.lineTo(polygon[i].x, polygon[i].y);
             ctx.closePath();
           }
-          ctx.fill();
+          ctx.fill("nonzero");
         }
       } else ctx.stroke();
       return;
