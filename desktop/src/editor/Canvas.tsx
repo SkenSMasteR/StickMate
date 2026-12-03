@@ -427,7 +427,8 @@ function ShapeNode({
     setColorBounds((previous) => previous && (Object.keys(next) as Array<keyof Bounds>).every(
       (key) => Math.abs(previous[key] - next[key]) < 1e-6) ? previous : next);
   });
-  const box = shapeBounds(shape);
+  const box = selected || (interactive && (shape.kind === "Group" || shape.kind === "Figure")) || (shape.kind === "Group" && shape.clip)
+    ? shapeBounds(shape) : { x: 0, y: 0, w: 0, h: 0 };
   const gradient = shapeGradient(shape);
   const gradientId = `stickmate-${uid}`;
   const defs = gradient ? (
