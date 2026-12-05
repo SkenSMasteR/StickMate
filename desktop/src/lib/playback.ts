@@ -1,5 +1,26 @@
 import type { EvalFrame } from "./document";
 
+export interface FrameRange { start: number; end: number }
+
+export function playbackWindow(frame: number, total: number, loopStart: number | null, loopEnd: number | null, loop: boolean) {
+  const last = Math.max(0, total - 1);
+  const ranged = loopStart !== null && loopEnd !== null;
+  const stop = ranged ? Math.max(0, Math.min(last, loopEnd)) : last;
+  const resume = ranged ? Math.max(0, Math.min(stop, loopStart)) : 0;
+  const origin = frame >= resume && frame <= stop ? resume : 0;
+  const start = origin + Math.floor((frame - origin) / 12) * 12;
+  const end = Math.min(last, start + 11, frame <= stop ? stop : last);
+  const prefetch: FrameRange[] = [];
+  let remaining = 12;
+  if (end < stop) {
+    const to = Math.min(stop, end + remaining);
+    prefetch.push({ start: end + 1, end: to });
+    remaining -= to - end;
+  }
+  if (loop && remaining > 0) prefetch.push({ start: resume, end: Math.min(stop, resume + remaining - 1) });
+  return { start, end, prefetch, retained: [{ start: Math.max(0, start - 12), end }, ...prefetch] };
+}
+
 export class PlaybackClock {
   private originFrame: number;
   private originTime: number;
@@ -38,8 +59,7 @@ export class PlaybackClock {
 export class FrameBuffer {
   private frames = new Map<number, EvalFrame>();
   private requests = new Map<string, Promise<void>>();
-  private start = 0;
-  private end = Infinity;
+  private ranges: FrameRange[] = [{ start: 0, end: Infinity }];
 
   constructor(private evaluate: (start: number, end: number) => Promise<EvalFrame[]>) {}
 
@@ -51,21 +71,24 @@ export class FrameBuffer {
     let request = this.requests.get(key);
     if (!request) {
       request = this.evaluate(start, end).then((frames) => {
-        for (const frame of frames) if (frame.frame >= this.start && frame.frame <= this.end) this.frames.set(frame.frame, frame);
+        for (const frame of frames) if (this.contains(frame.frame)) this.frames.set(frame.frame, frame);
       }).finally(() => { this.requests.delete(key); });
       this.requests.set(key, request);
     }
     await request;
   }
 
-  read(start: number, end: number): EvalFrame[] {
+  read(start = 0, end = Infinity): EvalFrame[] {
     return [...this.frames.values()].filter((frame) => frame.frame >= start && frame.frame <= end)
       .sort((a, b) => a.frame - b.frame);
   }
 
-  retain(start: number, end: number): void {
-    this.start = start;
-    this.end = end;
-    for (const frame of this.frames.keys()) if (frame < start || frame > end) this.frames.delete(frame);
+  retain(ranges: FrameRange[]): void {
+    this.ranges = ranges;
+    for (const frame of this.frames.keys()) if (!this.contains(frame)) this.frames.delete(frame);
+  }
+
+  private contains(frame: number): boolean {
+    return this.ranges.some(({ start, end }) => frame >= start && frame <= end);
   }
 }

@@ -974,7 +974,7 @@ export default function Canvas() {
   const originY = symbolEditing ? -doc.height / 2 : 0;
   const current = frames.find((item) => item.frame === frame) ?? frames.reduce<EvalFrame | undefined>((closest, item) =>
     !closest || Math.abs(item.frame - frame) < Math.abs(closest.frame - frame) ? item : closest, undefined);
-  const onion = tab.onion && !tab.playing ? frames.filter((item) => item.frame !== frame && (item.frame < frame || tab.futureOnion)) : [];
+  const onion = tab.onion && !tab.playing ? frames.filter((item) => item.frame !== frame && Math.abs(item.frame - frame) <= tab.onionRange && (item.frame < frame || tab.futureOnion)) : [];
   const erasing = tab.tool === "eraser";
   const cursor = erasing
     ? "none"

@@ -11,7 +11,7 @@ import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { createTimelineAudio } from "@/lib/timeline-audio";
 import type { TimelineAudio } from "@/lib/timeline-audio";
-import { FrameBuffer, PlaybackClock } from "@/lib/playback";
+import { FrameBuffer, PlaybackClock, playbackWindow } from "@/lib/playback";
 import { useI18n } from "@/i18n";
 import { useConfirm } from "@/lib/confirm";
 import { usePrefs } from "@/lib/prefs";
@@ -601,8 +601,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
     }
   }, [playing, tab?.muted, frame, doc, scene]);
-  const start = playing ? Math.floor(frame / 12) * 12 : onion ? Math.max(0, frame - onionRange) : frame;
-  const end = playing ? Math.min(total - 1, start + 11) : onion && futureOnion ? Math.min(total - 1, frame + onionRange) : frame;
+  const playback = playing ? playbackWindow(frame, total, tab?.loopStart ?? null, tab?.loopEnd ?? null, tab?.loop ?? false) : null;
+  const start = playback?.start ?? (onion ? Math.max(0, frame - onionRange) : frame);
+  const end = playback?.end ?? (onion && futureOnion ? Math.min(total - 1, frame + onionRange) : frame);
 
   useEffect(() => {
     if (!doc || !scene) {
@@ -618,19 +619,19 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       evaluationBuffer.current = { doc, sceneId: scene.id, buffer: new FrameBuffer((from, to) => docEvaluate(doc.id, scene.id, from, to)) };
     }
     const buffer = evaluationBuffer.current.buffer;
-    const ahead = playing ? Math.min(total - 1, end + 12) : end;
-    buffer.retain(playing ? Math.max(0, start - 12) : start, ahead);
+    const retained = playback?.retained ?? [{ start, end }];
+    buffer.retain(retained);
     const publish = () => {
-      buffer.retain(playing ? Math.max(0, start - 12) : start, ahead);
-      setEvaluation({ docId: doc.id, sceneId: scene.id, frames: buffer.read(playing ? Math.max(0, start - 12) : start, ahead) });
+      setEvaluation({ docId: doc.id, sceneId: scene.id, frames: buffer.read() });
     };
     buffer.load(start, end)
       .then(async () => {
         if (cancelled) return;
         publish();
         if (finished.size) removeInk(finished);
-        if (playing && ahead > end) {
-          await buffer.load(end + 1, ahead);
+        for (const range of playback?.prefetch ?? []) {
+          if (cancelled) break;
+          await buffer.load(range.start, range.end);
           if (!cancelled) publish();
         }
       })
@@ -642,7 +643,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [doc, scene, start, end, playing, total, removeInk]);
+  }, [doc, scene, start, end, playing, tab?.loop, tab?.loopStart, tab?.loopEnd, total, removeInk]);
 
   useEffect(() => {
     if (!doc || !scene || !tab?.playing) {

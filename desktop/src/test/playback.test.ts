@@ -1,6 +1,48 @@
 import { describe, expect, it, vi } from "vitest";
-import { FrameBuffer, PlaybackClock } from "@/lib/playback";
+import { FrameBuffer, PlaybackClock, playbackWindow } from "@/lib/playback";
 import type { EvalFrame } from "@/lib/document";
+
+describe("playback windows", () => {
+  it("prefetches across the scene end", () => {
+    const window = playbackWindow(48, 60, null, null, true);
+    expect(window.start).toBe(48);
+    expect(window.end).toBe(59);
+    expect(window.prefetch).toEqual([{ start: 0, end: 11 }]);
+  });
+
+  it("aligns batches to a custom loop and splits the prefetch at its end", () => {
+    const window = playbackWindow(34, 90, 10, 50, true);
+    expect(window.start).toBe(34);
+    expect(window.end).toBe(45);
+    expect(window.prefetch).toEqual([{ start: 46, end: 50 }, { start: 10, end: 16 }]);
+    expect(playbackWindow(46, 90, 10, 50, true).prefetch).toEqual([{ start: 10, end: 21 }]);
+    expect(playbackWindow(10, 90, 10, 50, true).start).toBe(10);
+  });
+
+  it("does not wrap a disabled loop or request beyond its stop", () => {
+    expect(playbackWindow(46, 90, 10, 50, false).prefetch).toEqual([]);
+    expect(playbackWindow(34, 90, 10, 50, false).prefetch).toEqual([{ start: 46, end: 50 }]);
+    expect(playbackWindow(59, 60, null, null, false).prefetch).toEqual([]);
+  });
+
+  it("bounds retained frames and prefetch work for short and long loops", () => {
+    for (const [total, start, end] of [[1, 0, 0], [60, 2, 54], [200, 17, 132]]) {
+      for (let frame = 0; frame < total; frame++) {
+        const window = playbackWindow(frame, total, start, end, true);
+        expect(window.start).toBeLessThanOrEqual(frame);
+        expect(window.end).toBeGreaterThanOrEqual(frame);
+        const retained = new Set<number>();
+        for (const range of window.retained) {
+          expect(range.start).toBeGreaterThanOrEqual(0);
+          expect(range.end).toBeLessThan(total);
+          for (let i = range.start; i <= range.end; i++) retained.add(i);
+        }
+        expect(retained.size).toBeLessThanOrEqual(36);
+        expect(window.prefetch.reduce((sum, range) => sum + range.end - range.start + 1, 0)).toBeLessThanOrEqual(12);
+      }
+    }
+  });
+});
 
 describe("playback clock", () => {
   it("keeps frame deadlines despite render work between ticks", () => {
@@ -79,9 +121,9 @@ describe("evaluated frame buffer", () => {
     const evaluate = vi.fn(async (start: number, end: number) => frames(start, end));
     const buffer = new FrameBuffer(evaluate);
     await buffer.load(0, 35);
-    buffer.retain(12, 35);
+    buffer.retain([{ start: 12, end: 35 }]);
     expect(buffer.read(0, 35)).toHaveLength(24);
-    buffer.retain(12, 47);
+    buffer.retain([{ start: 12, end: 47 }]);
     evaluate.mockRejectedValueOnce(new Error("busy"));
     await expect(buffer.load(36, 47)).rejects.toThrow("busy");
     await buffer.load(36, 47);
@@ -92,9 +134,24 @@ describe("evaluated frame buffer", () => {
     let resolve!: (value: EvalFrame[]) => void;
     const buffer = new FrameBuffer(() => new Promise<EvalFrame[]>((done) => { resolve = done; }));
     const pending = buffer.load(0, 11);
-    buffer.retain(96, 119);
+    buffer.retain([{ start: 96, end: 119 }]);
     resolve(frames(0, 11));
     await pending;
     expect(buffer.read(0, 119)).toEqual([]);
+  });
+
+  it("retains a disjoint loop head and reuses it after wrapping", async () => {
+    const evaluate = vi.fn(async (start: number, end: number) => frames(start, end));
+    const buffer = new FrameBuffer(evaluate);
+    const tail = playbackWindow(50, 60, 2, 54, true);
+    buffer.retain(tail.retained);
+    await buffer.load(tail.start, tail.end);
+    for (const range of tail.prefetch) await buffer.load(range.start, range.end);
+    expect(buffer.read().map((f) => f.frame)).toEqual([...Array.from({ length: 12 }, (_, i) => i + 2), 50, 51, 52, 53, 54]);
+    const head = playbackWindow(2, 60, 2, 54, true);
+    buffer.retain(head.retained);
+    await buffer.load(head.start, head.end);
+    expect(evaluate).toHaveBeenCalledTimes(2);
+    expect(buffer.read(2, 13)).toHaveLength(12);
   });
 });

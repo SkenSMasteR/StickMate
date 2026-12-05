@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { store } from "./backend";
 import * as documentApi from "@/lib/document";
+import * as workspace from "@/editor/workspace";
 import { flush, getCanvas, press, renderEditor } from "./utils";
 import {
   docDraw,
@@ -606,6 +607,58 @@ describe("loop range", () => {
     } finally {
       clock.mockRestore();
       vi.useRealTimers();
+    }
+  });
+
+  it("prefetches a custom loop head before wrapping from its last batch", async () => {
+    const { doc } = await renderEditor();
+    await build(doc, 60);
+    await setNumber("Loop start", "3");
+    await setNumber("Loop end", "55");
+    await clickCell(50);
+    const evaluate = vi.spyOn(documentApi, "docEvaluate");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+    try {
+      await press("space");
+      await flush();
+      expect(frameValue()).toBe("51");
+      expect(evaluate).toHaveBeenCalledWith(doc.id, doc.scenes[0].id, 2, 13);
+      for (let i = 0; i < 5; i++) {
+        await act(async () => { vi.advanceTimersByTime(1000 / 24); });
+        await flush();
+      }
+      expect(frameValue()).toBe("3");
+      await act(async () => { vi.advanceTimersByTime(1000 / 24); });
+      await flush();
+      expect(frameValue()).toBe("4");
+      expect(evaluate.mock.calls.filter((args) => args[2] === 2 && args[3] === 13)).toHaveLength(1);
+    } finally {
+      evaluate.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("limits onion skins even when the playback buffer has extra frames", async () => {
+    const { doc } = await renderEditor();
+    await build(doc, 40);
+    const original = workspace.useWorkspace;
+    let future = true;
+    const hook = vi.spyOn(workspace, "useWorkspace").mockImplementation(() => {
+      const value = original();
+      return { ...value, tab: value.tab ? { ...value.tab, onion: true, onionRange: 2, futureOnion: future, playing: false } : null,
+        frames: Array.from({ length: 36 }, (_, frame) => ({ frame, layers: value.frames[0]?.layers ?? [] })) };
+    });
+    try {
+      await clickCell(20);
+      expect(document.querySelectorAll("[data-onion-mode]")).toHaveLength(4);
+      expect(document.querySelectorAll('[data-onion-direction="past"]')).toHaveLength(2);
+      expect(document.querySelectorAll('[data-onion-direction="future"]')).toHaveLength(2);
+      future = false;
+      await clickCell(21);
+      expect(document.querySelectorAll("[data-onion-mode]")).toHaveLength(2);
+      expect(document.querySelectorAll('[data-onion-direction="future"]')).toHaveLength(0);
+    } finally {
+      hook.mockRestore();
     }
   });
 
