@@ -5,7 +5,7 @@ import StrokeFields from "@/editor/StrokeFields";
 import { I18nProvider } from "@/i18n";
 import { gradientBox, gradientPlacement, shapeBounds } from "@/lib/document";
 import type { Shape, StrokeStyle } from "@/lib/document";
-import { editableStroke, insertWidthMarker, mixStrokeStyle, replaceWidthMarker, strokeData, strokeFrame, strokeNearest, strokeOutline } from "@/lib/stroke";
+import { editableStroke, insertWidthMarker, mixStrokeStyle, nativeStroke, replaceWidthMarker, strokeData, strokeFrame, strokeNearest, strokeOutline } from "@/lib/stroke";
 import { transformShape } from "./backend";
 
 function style(patch: Partial<StrokeStyle> = {}): StrokeStyle {
@@ -17,6 +17,56 @@ function path(strokeStyle = style()): Extract<Shape, {kind:"Path"}> {
 }
 
 describe("stroke profiles", () => {
+  test("native uniform strokes preserve source curves under affine transforms", () => {
+    const original = path(style({ scaleMode: "normal" }));
+    original.nodes[0].handle_out = { x: 20, y: -30 };
+    original.nodes[1].handle_in = { x: 80, y: 50 };
+    for (const matrix of [
+      { a: 2, b: .3, c: -.4, d: .8, e: 80, f: 120 },
+      { a: -1.5, b: .2, c: .5, d: 2, e: -50, f: 30 },
+      { a: 0, b: 2, c: -3, d: 0, e: 20, f: -10 }
+    ]) {
+      const placed = transformShape(original, matrix, 1, 1, 0) as typeof original;
+      const before = JSON.stringify(placed);
+      const native = nativeStroke(placed)!;
+      expect(native.matrix).toEqual(matrix);
+      for (let i = 0; i < native.nodes.length; i++) {
+        for (const key of ["point", "handle_in", "handle_out"] as const) {
+          const actual = native.nodes[i][key], expected = original.nodes[i][key];
+          if (!expected) expect(actual).toBeNull();
+          else {
+            expect(actual!.x).toBeCloseTo(expected.x, 9);
+            expect(actual!.y).toBeCloseTo(expected.y, 9);
+          }
+        }
+      }
+      expect(nativeStroke(placed)).toBe(native);
+      expect(JSON.stringify(placed)).toBe(before);
+    }
+  });
+
+  test("native non-scaling strokes use world coordinates", () => {
+    const shape = path(style({ matrix: { a: 2, b: .4, c: -.2, d: 3, e: 10, f: 20 } }));
+    const native = nativeStroke(shape)!;
+    expect(native.nodes).toBe(shape.nodes);
+    expect(native.matrix).toBeNull();
+  });
+
+  test("variable widths and degenerate paths retain outline rendering", () => {
+    expect(nativeStroke(path(style({ widths: [{ position: 0, left: .5, right: .5, corner: true }] })))).toBeNull();
+    expect(nativeStroke(path(style({ matrix: { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0 } })))).toBeNull();
+    for (const width of [0, -1, Infinity, NaN]) expect(nativeStroke({ ...path(), width })).toBeNull();
+    const zero = path();
+    zero.nodes[1].point = { ...zero.nodes[0].point };
+    expect(nativeStroke(zero)).toBeNull();
+    const curve = { ...zero, nodes: zero.nodes.map(node => ({ ...node })) };
+    curve.nodes[0].handle_out = { x: 20, y: 10 };
+    expect(nativeStroke(curve)).not.toBeNull();
+    expect(nativeStroke(path(style({ miterLimit: .5 })))).toBeNull();
+    expect(nativeStroke(path(style({ cap: "unknown" as StrokeStyle["cap"] })))).toBeNull();
+    expect(nativeStroke(path(style({ join: "unknown" as StrokeStyle["join"] })))).toBeNull();
+  });
+
   test("closed stroke endpoint handles keep the seam continuous", () => {
     const shape=path(); shape.closed=true; shape.nodes.push({point:{x:50,y:100},handle_in:null,handle_out:null});
     const inserted=insertWidthMarker(shape,0)!;

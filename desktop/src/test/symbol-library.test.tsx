@@ -56,7 +56,7 @@ describe("symbol library", () => {
     if (line.kind === "Stroke") expect(line.points[0]).toEqual({ x: 0, y: 0 });
     fireEvent.click(screen.getByRole("button", { name: en["library.back"] })); await flush();
     expect(getCanvas()).toBeTruthy();
-    await waitFor(() => expect(getCanvas().querySelectorAll('path[fill="#000000"][fill-rule="nonzero"]')).toHaveLength(4));
+    await waitFor(() => expect(getCanvas().querySelectorAll('path[data-native-stroke][stroke="#000000"]')).toHaveLength(4));
     expect(store.get(doc.id)!.doc.scenes).toHaveLength(1);
     await press("v");
     fireEvent.doubleClick(getCanvas().querySelector("[data-group]")!); await flush();

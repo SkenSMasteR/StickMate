@@ -127,6 +127,26 @@
     return closest;
   }
 
+  const nativeStrokeCache = new WeakMap();
+
+  function nativeStroke(shape) {
+    if (nativeStrokeCache.has(shape)) return nativeStrokeCache.get(shape);
+    const style = shape.strokeStyle;
+    if (!style || style.widths.length || shape.nodes.length < 2 || !Number.isFinite(shape.width) || shape.width <= 0) return null;
+    if ((style.cap !== "round" && style.cap !== "butt" && style.cap !== "square") ||
+      (style.join !== "round" && style.join !== "miter" && style.join !== "bevel") ||
+      !Number.isFinite(style.miterLimit) || style.miterLimit < 1) return null;
+    const m = style.matrix || IDENTITY_MATRIX, det = m.a * m.d - m.b * m.c;
+    if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
+    const inverse = { a:m.d/det,b:-m.b/det,c:-m.c/det,d:m.a/det,e:(m.c*m.f-m.d*m.e)/det,f:(m.b*m.e-m.a*m.f)/det };
+    const nodes = shape.nodes.map(node => ({ point:applyAffine(inverse,node.point),handle_in:node.handle_in&&applyAffine(inverse,node.handle_in),handle_out:node.handle_out&&applyAffine(inverse,node.handle_out) }));
+    const first = nodes[0].point;
+    if (!nodes.some(node => [node.point,node.handle_in,node.handle_out].some(point => point && Math.hypot(point.x-first.x,point.y-first.y)>1e-8))) return null;
+    const value = style.scaleMode === "normal" ? { nodes, matrix:m } : { nodes:shape.nodes, matrix:null };
+    nativeStrokeCache.set(shape,value);
+    return value;
+  }
+
   function strokeOutline(shape) {
     if (strokeCache.has(shape)) return strokeCache.get(shape);
     const style = shape.strokeStyle;
@@ -1895,7 +1915,7 @@
     target.clearRect(0, 0, width, height);
     const matrix = ctx.getTransform();
     target.setTransform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e - left, matrix.f - top);
-    for (const child of shape.children) drawShape(target, child, images, stageScale);
+    for (const child of shape.children) drawShape(target, child, images, stageScale, true);
     const color = shape.color;
     const alphaOnly = color && color.mult.slice(0, 3).every((value) => value === 1) &&
       color.offset.every((value) => value === 0) && color.mult[3] >= 0 && color.mult[3] <= 1;
@@ -1936,9 +1956,9 @@
 
   const clipSurfaces = new WeakMap();
 
-  function drawClippedGroup(ctx, shape, images, stageScale) {
+  function drawClippedGroup(ctx, shape, images, stageScale, outlineOnly) {
     if (!shape.clip.length) return;
-    const bounds = devicePaintBounds(shape, ctx.getTransform(), ctx, stageScale);
+    const bounds = devicePaintBounds({ kind:"Group",children:shape.clip }, ctx.getTransform(), ctx, stageScale);
     if (!bounds) return;
     const left = Math.max(0, Math.floor(bounds.x));
     const top = Math.max(0, Math.floor(bounds.y));
@@ -1963,8 +1983,8 @@
     }
     const target = surfaces[0].getContext("2d");
     const mask = surfaces[1].getContext("2d");
-    drawShape(target, { ...shape, clip: null }, images, stageScale);
-    for (const item of shape.clip) drawShape(mask, item, images, stageScale);
+    drawShape(target, { ...shape, clip: null }, images, stageScale, outlineOnly);
+    for (const item of shape.clip) drawShape(mask, item, images, stageScale, true);
     target.setTransform(1, 0, 0, 1, 0, 0);
     target.globalCompositeOperation = "destination-in";
     target.drawImage(surfaces[1], 0, 0);
@@ -1975,10 +1995,22 @@
     ctx.restore();
   }
 
-  function drawShape(ctx, shape, images, stageScale = 1) {
+  function drawPathGeometry(ctx, nodes, closed) {
+    ctx.beginPath();
+    ctx.moveTo(nodes[0].point.x, nodes[0].point.y);
+    const segments = closed ? nodes.length : nodes.length - 1;
+    for (let index = 0; index < segments; index++) {
+      const a = nodes[index], b = nodes[(index + 1) % nodes.length];
+      const p1 = a.handle_out || a.point, p2 = b.handle_in || b.point;
+      ctx.bezierCurveTo(p1.x,p1.y,p2.x,p2.y,b.point.x,b.point.y);
+    }
+    if (closed) ctx.closePath();
+  }
+
+  function drawShape(ctx, shape, images, stageScale = 1, outlineOnly = false) {
     if (shape.kind === "Group") {
       if (shape.clip) {
-        drawClippedGroup(ctx, shape, images, stageScale);
+        drawClippedGroup(ctx, shape, images, stageScale, outlineOnly);
         return;
       }
       if (shape.color || shape.filters?.some((filter) => filter.enabled !== false)) {
@@ -1986,7 +2018,7 @@
         return;
       }
       for (const child of shape.children) {
-        drawShape(ctx, child, images, stageScale);
+        drawShape(ctx, child, images, stageScale, outlineOnly);
       }
       return;
     }
@@ -2011,7 +2043,7 @@
           ctx.stroke();
         }
         for (const child of bone.art) {
-          drawShape(ctx, child, images, stageScale);
+          drawShape(ctx, child, images, stageScale, outlineOnly);
         }
         ctx.restore();
       }
@@ -2061,22 +2093,27 @@
       ctx.lineWidth = shape.width;
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
-      ctx.beginPath();
-      ctx.moveTo(nodes[0].point.x, nodes[0].point.y);
-      const segments = shape.closed ? nodes.length : nodes.length - 1;
-      for (let index = 0; index < segments; index += 1) {
-        const a = nodes[index];
-        const b = nodes[(index + 1) % nodes.length];
-        const p1 = a.handle_out || a.point;
-        const p2 = b.handle_in || b.point;
-        ctx.bezierCurveTo(p1.x, p1.y, p2.x, p2.y, b.point.x, b.point.y);
-      }
+      drawPathGeometry(ctx,nodes,shape.closed);
       if (shape.closed) {
-        ctx.closePath();
         ctx.fill();
       }
       if (shape.strokeStyle) {
         if (shape.stroke !== "none" && shape.width > 0) {
+          const native = outlineOnly ? null : nativeStroke(shape);
+          if (native) {
+            ctx.save();
+            if (native.matrix) {
+              const m = native.matrix;
+              ctx.transform(m.a,m.b,m.c,m.d,m.e,m.f);
+            }
+            drawPathGeometry(ctx,native.nodes,shape.closed);
+            ctx.lineCap = shape.strokeStyle.cap;
+            ctx.lineJoin = shape.strokeStyle.join;
+            ctx.miterLimit = shape.strokeStyle.miterLimit;
+            ctx.stroke();
+            ctx.restore();
+            return;
+          }
           ctx.fillStyle = ink(shape.stroke);
           ctx.beginPath();
           for (const polygon of strokeOutline(shape)) {
@@ -2444,7 +2481,7 @@
           sctx.rotate((layer.mask.transform.rotation * Math.PI) / 180);
           sctx.scale(layer.mask.transform.scale, layer.mask.transform.scale);
           for (const shape of layer.mask.shapes) {
-            drawShape(sctx, shape, images, scale);
+            drawShape(sctx, shape, images, scale, true);
           }
           sctx.setTransform(1, 0, 0, 1, 0, 0);
           sctx.globalCompositeOperation = "source-in";
@@ -2551,7 +2588,7 @@
     return player;
   }
 
-  const api = { load, audioPlan, createAudio, strokeOutline, strokeWidthAt, mixStrokeStyle, strokeFrame, strokeNearest, polygonVertices, gradientGeometry };
+  const api = { load, audioPlan, createAudio, strokeOutline, nativeStroke, strokeWidthAt, mixStrokeStyle, strokeFrame, strokeNearest, polygonVertices, gradientGeometry };
   root.StickMate = api;
   if (typeof module === "object" && module.exports) {
     module.exports = api;

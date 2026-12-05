@@ -39,7 +39,7 @@ import type {
   Transform
 } from "@/lib/document";
 import { symbolFilterPadding } from "@/lib/symbol-filters";
-import { defaultStrokeStyle, editableStroke, insertWidthMarker, replaceWidthMarker, strokeData, strokeFrame, strokeNearest, strokeWidthAt } from "@/lib/stroke";
+import { defaultStrokeStyle, editableStroke, insertWidthMarker, nativeStroke, replaceWidthMarker, strokeData, strokeFrame, strokeNearest, strokeWidthAt } from "@/lib/stroke";
 import SymbolFilterDefs from "./SymbolFilterDefs";
 import StrokeWidthHandles from "./StrokeWidthHandles";
 import { usePrefs } from "@/lib/prefs";
@@ -362,6 +362,46 @@ function effectBounds(shape: Shape, includeFilters = true): Bounds {
   return { x: bounds.x - padding, y: bounds.y - padding, w: bounds.w + padding * 2, h: bounds.h + padding * 2 };
 }
 
+function svgPaintBounds(content: SVGGElement, transformedStrokes = false): Bounds {
+  const bounds = content.getBBox();
+  const strokes = Array.from(content.querySelectorAll<SVGGraphicsElement>("[stroke-width]")).filter((item) => item.getAttribute("stroke") !== "none");
+  const padding = strokes.reduce(
+    (largest, item) => Math.max(largest, Number(item.getAttribute("stroke-width")) / 2), 0);
+  let left = bounds.x - padding;
+  let top = bounds.y - padding;
+  let right = bounds.x + bounds.width + padding;
+  let bottom = bounds.y + bounds.height + padding;
+  const parent = transformedStrokes && strokes.length ? content.getCTM?.() : null;
+  if (parent && Math.abs(parent.a * parent.d - parent.b * parent.c) >= 1e-12) {
+    const inverse = parent.inverse();
+    for (const stroke of strokes) {
+      const width = Number(stroke.getAttribute("stroke-width"));
+      const matrix = stroke.getCTM?.();
+      if (!matrix || width <= 0) continue;
+      const frame = inverse.multiply(matrix);
+      const box = stroke.getBBox();
+      for (const x of [box.x - width / 2, box.x + box.width + width / 2]) {
+        for (const y of [box.y - width / 2, box.y + box.height + width / 2]) {
+          const px = frame.a * x + frame.c * y + frame.e;
+          const py = frame.b * x + frame.d * y + frame.f;
+          if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+          left = Math.min(left, px); top = Math.min(top, py);
+          right = Math.max(right, px); bottom = Math.max(bottom, py);
+        }
+      }
+    }
+  }
+  for (const filter of Array.from(content.querySelectorAll("filter[data-symbol-filter]"))) {
+    const x = Number(filter.getAttribute("x"));
+    const y = Number(filter.getAttribute("y"));
+    left = Math.min(left, x);
+    top = Math.min(top, y);
+    right = Math.max(right, x + Number(filter.getAttribute("width")));
+    bottom = Math.max(bottom, y + Number(filter.getAttribute("height")));
+  }
+  return { x: left, y: top, w: right - left, h: bottom - top };
+}
+
 function ShapeNode({
   shape,
   uid,
@@ -369,7 +409,8 @@ function ShapeNode({
   cursor,
   selected,
   onDown,
-  onEdit
+  onEdit,
+  outlineOnly = false
 }: {
   shape: Shape;
   uid: string;
@@ -378,18 +419,21 @@ function ShapeNode({
   selected: boolean;
   onDown: (event: ReactPointerEvent) => void;
   onEdit?: () => void;
+  outlineOnly?: boolean;
 }) {
   const colorId = useId();
   const groupContainer = useRef<SVGGElement>(null);
   const colorContent = useRef<SVGGElement>(null);
+  const clipContent = useRef<SVGGElement>(null);
   const [colorBounds, setColorBounds] = useState<Bounds | null>(null);
+  const [clipBounds, setClipBounds] = useState<Bounds | null>(null);
   const [filterFrame, setFilterFrame] = useState<Affine>(IDENTITY_FILTER_FRAME);
   const [filterScale, setFilterScale] = useState(1);
   useLayoutEffect(() => {
     const content = colorContent.current;
     if (shape.kind !== "Group" || (!shape.color && !shape.filters?.some((filter) => filter.enabled !== false)) ||
       !content || typeof content.getBBox !== "function") return;
-    let bounds: DOMRect;
+    let next: Bounds;
     try {
       const root = content.ownerSVGElement?.getScreenCTM();
       const parent = groupContainer.current?.getScreenCTM();
@@ -405,29 +449,28 @@ function ShapeNode({
             (key) => Math.abs(previous[key] - next[key]) < 1e-9) ? previous : next);
         }
       }
-      bounds = content.getBBox();
+      next = svgPaintBounds(content);
     } catch {
       return;
     }
-    const padding = Array.from(content.querySelectorAll("[stroke-width]")).filter((item) => item.getAttribute("stroke") !== "none").reduce(
-      (largest, item) => Math.max(largest, Number(item.getAttribute("stroke-width")) / 2), 0);
-    let left = bounds.x - padding;
-    let top = bounds.y - padding;
-    let right = bounds.x + bounds.width + padding;
-    let bottom = bounds.y + bounds.height + padding;
-    for (const filter of Array.from(content.querySelectorAll("filter[data-symbol-filter]"))) {
-      const x = Number(filter.getAttribute("x"));
-      const y = Number(filter.getAttribute("y"));
-      left = Math.min(left, x);
-      top = Math.min(top, y);
-      right = Math.max(right, x + Number(filter.getAttribute("width")));
-      bottom = Math.max(bottom, y + Number(filter.getAttribute("height")));
-    }
-    const next = { x: left, y: top, w: right - left, h: bottom - top };
     setColorBounds((previous) => previous && (Object.keys(next) as Array<keyof Bounds>).every(
       (key) => Math.abs(previous[key] - next[key]) < 1e-6) ? previous : next);
   });
-  const box = selected || (interactive && (shape.kind === "Group" || shape.kind === "Figure")) || (shape.kind === "Group" && shape.clip)
+  useLayoutEffect(() => {
+    const content = clipContent.current;
+    if (shape.kind !== "Group" || !shape.clip || !content || typeof content.getBBox !== "function") return;
+    const measure = () => {
+      let next: Bounds;
+      try { next = svgPaintBounds(content, true); } catch { return; }
+      setClipBounds(previous => previous && (Object.keys(next) as Array<keyof Bounds>).every(
+        key => Math.abs(previous[key] - next[key]) < 1e-6) ? previous : next);
+    };
+    measure();
+    const fonts = content.ownerDocument.fonts;
+    fonts?.addEventListener("loadingdone", measure);
+    return () => { fonts?.removeEventListener("loadingdone", measure); };
+  });
+  const box = selected || (interactive && (shape.kind === "Group" || shape.kind === "Figure"))
     ? shapeBounds(shape) : { x: 0, y: 0, w: 0, h: 0 };
   const gradient = shapeGradient(shape);
   const gradientId = `stickmate-${uid}`;
@@ -567,6 +610,7 @@ function ShapeNode({
   if (shape.kind === "Path") {
     const d = pathData(shape.nodes, shape.closed);
     const styled = shape.strokeStyle && shape.stroke !== "none" && shape.width > 0;
+    const native = styled && !outlineOnly ? nativeStroke(shape) : null;
     return (
       <g onPointerDown={down} style={{ cursor: interactive ? cursor : undefined }}>
         {defs}
@@ -586,7 +630,11 @@ function ShapeNode({
           strokeLinecap="round"
           strokeLinejoin="round"
         />
-        {styled && <path d={strokeData(shape)} fill={shape.stroke} fillRule="nonzero" />}
+        {styled && (native ? <path data-native-stroke={shape.strokeStyle!.scaleMode} d={pathData(native.nodes, shape.closed)} fill="none" stroke={shape.stroke}
+          strokeWidth={shape.width} strokeLinecap={shape.strokeStyle!.cap} strokeLinejoin={shape.strokeStyle!.join}
+          strokeMiterlimit={shape.strokeStyle!.miterLimit}
+          transform={native.matrix ? `matrix(${[native.matrix.a,native.matrix.b,native.matrix.c,native.matrix.d,native.matrix.e,native.matrix.f].join(" ")})` : undefined} />
+          : <path d={strokeData(shape)} fill={shape.stroke} fillRule="nonzero" />)}
         {outline}
       </g>
     );
@@ -607,9 +655,10 @@ function ShapeNode({
     };
     const children = shape.children.map((child, index) => (
       <ShapeNode key={index} shape={child} uid={`${uid}-${index}`}
-        interactive={false} cursor={cursor} selected={false} onDown={() => undefined} />
+        interactive={false} cursor={cursor} selected={false} onDown={() => undefined} outlineOnly={outlineOnly || !!styled} />
     ));
     const clipId = `${colorId}-mask`;
+    const clipBox = shape.clip ? clipBounds ?? effectBounds({ kind: "Group", children: shape.clip }) : null;
     const content = <>{styled && <SymbolFilterDefs id={colorId} color={color} filters={filters} bounds={filterBox} stageScale={filterScale} />}
       {styled ? <g ref={colorContent} data-color-content filter={`url(#${colorId})`}
         transform={`matrix(${[inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f].join(" ")})`}>
@@ -636,9 +685,9 @@ function ShapeNode({
         )}
         {shape.clip ? <>
           <defs><mask id={clipId} maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" style={{ maskType: "alpha" }}
-            x={filterBox.x - 1} y={filterBox.y - 1} width={filterBox.w + 2} height={filterBox.h + 2}>
-            {shape.clip.map((child, index) => <ShapeNode key={index} shape={child} uid={`${uid}-mask-${index}`}
-              interactive={false} cursor={cursor} selected={false} onDown={() => undefined} />)}
+            x={clipBox!.x - 1} y={clipBox!.y - 1} width={clipBox!.w + 2} height={clipBox!.h + 2}>
+            <g ref={clipContent}>{shape.clip.map((child, index) => <ShapeNode key={index} shape={child} uid={`${uid}-mask-${index}`}
+              interactive={false} cursor={cursor} selected={false} onDown={() => undefined} outlineOnly />)}</g>
           </mask></defs>
           <g mask={`url(#${clipId})`}>{content}</g>
         </> : content}
@@ -690,6 +739,7 @@ function ShapeNode({
                   key={childIndex}
                   shape={child}
                   uid={`${uid}-${index}-${childIndex}`}
+                  outlineOnly={outlineOnly}
                   interactive={false}
                   cursor={cursor}
                   selected={false}
@@ -819,6 +869,7 @@ export function LayerContent({
                 key={index}
                 shape={shape}
                 uid={`${clipId}-${index}`}
+                outlineOnly
                 interactive={false}
                 cursor={cursor}
                 selected={false}

@@ -1,5 +1,5 @@
 import "@/export/runtime.js";
-import type { Bounds, Gradient, Point, Shape, StrokeStyle, WidthMarker } from "./document";
+import type { Affine, Bounds, Gradient, PathNode, Point, Shape, StrokeStyle, WidthMarker } from "./document";
 
 type PathShape = Extract<Shape, { kind: "Path" }>;
 
@@ -8,6 +8,7 @@ export interface StrokeFrame { point: Point; left: Point }
 const runtime = (globalThis as unknown as {
   StickMate: {
     strokeOutline(shape: Extract<Shape, { kind: "Path" }>): Point[][];
+    nativeStroke(shape: PathShape): { nodes: PathNode[]; matrix: Affine | null } | null;
     mixStrokeStyle(a: StrokeStyle | null | undefined, b: StrokeStyle | null | undefined, t: number): StrokeStyle | null | undefined;
     strokeWidthAt(markers: WidthMarker[], position: number, left: boolean): number;
     strokeFrame(shape: PathShape, position: number): StrokeFrame | null;
@@ -18,6 +19,7 @@ const runtime = (globalThis as unknown as {
 }).StickMate;
 
 export const strokeOutline = runtime.strokeOutline;
+export const nativeStroke = runtime.nativeStroke;
 export const mixStrokeStyle = runtime.mixStrokeStyle;
 export const strokeWidthAt = runtime.strokeWidthAt;
 export const strokeFrame = runtime.strokeFrame;

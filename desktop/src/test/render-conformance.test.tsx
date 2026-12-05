@@ -6,6 +6,7 @@ import { strokeData } from "@/lib/stroke";
 import App from "@/App";
 import {
   affineFrom,
+  applyAffine,
   composeAffine,
   cssEffects,
   docEvaluate,
@@ -20,12 +21,15 @@ import {
 } from "@/lib/document";
 import type {
   Blend,
+  Affine,
   EvalLayer,
   Keyframe,
   Layer,
   Point,
+  PathNode,
   Scene,
   Shape,
+  StrokeStyle,
   SymbolDef,
   Transform
 } from "@/lib/document";
@@ -919,9 +923,8 @@ function geometryBox(shape: NormalShape): number[] {
 
 function normalShapes(shape: Shape): NormalShape[] {
   if (shape.kind === "Path" && shape.strokeStyle && shape.stroke !== "none" && shape.width > 0) {
-    const outline = strokeData(shape).match(/[MCLZ]|[-+]?(?:\d*\.?\d+)(?:e[-+]?\d+)?/gi) ?? [];
     return [normalShape({ ...shape, stroke: "none" })!, { kind: "Path", closed: true,
-      commands: outline.map(token => /^[MCLZ]$/i.test(token) ? token.toUpperCase() : Number(token)),
+      commands: outlineCommands(shape),
       paint: { fill: shape.stroke, stroke: "", width: 0 } }];
   }
   if (shape.kind === "Group") {
@@ -947,6 +950,41 @@ function normalShapes(shape: Shape): NormalShape[] {
   }
   const single = normalShape(shape);
   return single ? [single] : [];
+}
+
+function roundedCommands(commands: Array<string | number>): Array<string | number> {
+  return commands.map(value => typeof value === "number" ? Math.round(value * 1e7) / 1e7 : value);
+}
+
+function outlineCommands(shape: Extract<Shape, { kind: "Path" }>): Array<string | number> {
+  const tokens = strokeData(shape).match(/[MCLZ]|[-+]?(?:\d*\.?\d+)(?:e[-+]?\d+)?/gi) ?? [];
+  return roundedCommands(tokens.map(token => /^[MCLZ]$/i.test(token) ? token.toUpperCase() : Number(token)));
+}
+
+function nativeOutline(commands: Array<string | number>, matrix: number[], width: number, stroke: string,
+  cap: StrokeStyle["cap"], join: StrokeStyle["join"], miterLimit: number, scaleMode: StrokeStyle["scaleMode"]): NormalShape {
+  const [a,b,c,d,e,f] = matrix;
+  const affine: Affine = { a,b,c,d,e,f };
+  const nodes: PathNode[] = [];
+  let cursor = 0;
+  let closed = false;
+  const point = () => applyAffine(affine, { x: Number(commands[cursor++]), y: Number(commands[cursor++]) });
+  while (cursor < commands.length) {
+    const command = commands[cursor++];
+    if (command === "M" || command === "L") nodes.push({ point: point(), handle_in: null, handle_out: null });
+    else if (command === "C") {
+      nodes[nodes.length - 1].handle_out = point();
+      const handle_in = point();
+      nodes.push({ point: point(), handle_in, handle_out: null });
+    } else if (command === "Z") closed = true;
+    else throw new Error(`unsupported stroke command ${command}`);
+  }
+  if (closed && nodes.length > 1 && nodes[0].point.x === nodes[nodes.length - 1].point.x && nodes[0].point.y === nodes[nodes.length - 1].point.y) {
+    nodes[0].handle_in = nodes.pop()!.handle_in;
+  }
+  const shape: Extract<Shape, { kind: "Path" }> = { kind: "Path", nodes, closed, fill: "none", stroke, width,
+    strokeStyle: { cap, join, miterLimit, scaleMode, matrix: affine, widths: [] } };
+  return { kind: "Path", commands: outlineCommands(shape), closed: true, paint: { fill: stroke, stroke: "", width: 0 } };
 }
 
 function radians(transform: Transform): number[] {
@@ -1082,7 +1120,11 @@ function fromSvgGroup(wrapper: SVGGElement): NormalLayer {
       const commands = tokens.map((token) =>
         /^[MCLZ]$/i.test(token) ? token.toUpperCase() : Number(token)
       );
-      shapes.push({ kind: "Path", commands, closed: commands.includes("Z"), paint });
+      if (painted.hasAttribute("data-native-stroke")) {
+        shapes.push(nativeOutline(commands, painted.hasAttribute("transform") ? numbers(painted.getAttribute("transform")) : [1,0,0,1,0,0], width, stroke,
+          painted.getAttribute("stroke-linecap") as StrokeStyle["cap"], painted.getAttribute("stroke-linejoin") as StrokeStyle["join"],
+          Number(painted.getAttribute("stroke-miterlimit")), painted.getAttribute("data-native-stroke") as StrokeStyle["scaleMode"]));
+      } else shapes.push({ kind: "Path", commands: painted.getAttribute("fill-rule") === "nonzero" ? roundedCommands(commands) : commands, closed: commands.includes("Z"), paint });
       return;
     }
     if (tag === "rect") {
@@ -1212,6 +1254,12 @@ function fromTrace(log: Entry[]): { background: string | null; layers: NormalLay
   let cleared: "layer" | "mask" | null = null;
   let depth = 0;
   let shapeMatrix = [1, 0, 0, 1, 0, 0];
+  let transformed = false;
+  let native = false;
+  let cap: StrokeStyle["cap"] = "round";
+  let join: StrokeStyle["join"] = "round";
+  let miterLimit = 10;
+  const transformedStack: boolean[] = [];
   const matrixStack: number[][] = [];
   let textSpacing = 0;
   let pendingLines: Array<{ text: string; at: number[] }> = [];
@@ -1227,9 +1275,12 @@ function fromTrace(log: Entry[]): { background: string | null; layers: NormalLay
     const closed = ops.some((op) => op.name === "closePath");
     const curves = ops.filter((op) => op.name === "bezierCurveTo");
     const lines = ops.filter((op) => op.name === "lineTo");
-    if (outlined) {
+    if (native) {
+      const commands = ops.flatMap(op => op.name === "closePath" ? ["Z"] : [op.name === "moveTo" ? "M" : op.name === "lineTo" ? "L" : "C", ...op.args]);
+      current.shapes.push(nativeOutline(commands, shapeMatrix, width, stroke, cap, join, miterLimit, transformed ? "normal" : "none"));
+    } else if (outlined) {
       const commands = ops.flatMap(op => op.name === "closePath" ? ["Z"] : [op.name === "moveTo" ? "M" : "L", ...op.args]);
-      current.shapes.push({ kind: "Path", commands, closed, paint });
+      current.shapes.push({ kind: "Path", commands: roundedCommands(commands), closed, paint });
     } else if (first.name === "rect") {
       current.shapes.push({ kind: "Rect", box: first.args, paint });
     } else if (first.name === "ellipse") {
@@ -1263,6 +1314,7 @@ function fromTrace(log: Entry[]): { background: string | null; layers: NormalLay
     ops = [];
     filled = false;
     outlined = false;
+    native = false;
   };
 
   for (const entry of log) {
@@ -1404,15 +1456,18 @@ function fromTrace(log: Entry[]): { background: string | null; layers: NormalLay
     if (name === "save") {
       depth += 1;
       matrixStack.push(shapeMatrix);
+      transformedStack.push(transformed);
       continue;
     }
     if (name === "transform") {
       shapeMatrix = args;
+      transformed = true;
       continue;
     }
     if (name === "restore") {
       depth -= 1;
       shapeMatrix = matrixStack.pop()!;
+      transformed = transformedStack.pop()!;
       if (capturedText) {
         current?.shapes.push({
           kind: "Text",
@@ -1449,7 +1504,10 @@ function fromTrace(log: Entry[]): { background: string | null; layers: NormalLay
       continue;
     }
     if (name === "fill") { filled = true; outlined = entry[2] === "nonzero"; continue; }
-    if (name === "set:lineCap" || name === "set:lineJoin" || name === "set:textBaseline") {
+    if (name === "set:lineCap") { cap = String(entry[2]) as StrokeStyle["cap"]; continue; }
+    if (name === "set:lineJoin") { join = String(entry[2]) as StrokeStyle["join"]; continue; }
+    if (name === "set:miterLimit") { miterLimit = args[0]; native = true; continue; }
+    if (name === "set:textBaseline") {
       continue;
     }
     ops.push({ name, args });
@@ -1495,6 +1553,7 @@ function recorder(index: number): CanvasRenderingContext2D {
     "lineWidth",
     "lineCap",
     "lineJoin",
+    "miterLimit",
     "globalAlpha",
     "globalCompositeOperation",
     "filter",
