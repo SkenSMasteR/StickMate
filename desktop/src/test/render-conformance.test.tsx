@@ -155,11 +155,13 @@ type NormalShape =
   | { kind: "Path"; commands: Array<string | number>; closed: boolean; paint: Paint };
 
 interface NormalMask {
+  parentMatrix?: number[];
   transform: number[];
   shapes: NormalShape[];
 }
 
 interface NormalLayer {
+  parentMatrix?: number[];
   opacity: number;
   blend: Blend;
   filter: string;
@@ -1002,8 +1004,9 @@ function fromEvaluation(layers: EvalLayer[]): NormalLayer[] {
     blend: layer.blend,
     filter: cssEffects(layer.effects) || "none",
     transform: radians(layer.transform),
+    ...(layer.parentMatrix ? { parentMatrix: Object.values(layer.parentMatrix) } : {}),
     mask: layer.mask
-      ? { transform: radians(layer.mask.transform), shapes: layer.mask.shapes.flatMap(normalShapes) }
+      ? { ...(layer.mask.parentMatrix ? { parentMatrix: Object.values(layer.mask.parentMatrix) } : {}), transform: radians(layer.mask.transform), shapes: layer.mask.shapes.flatMap(normalShapes) }
       : null,
     shapes: layer.shapes.flatMap(normalShapes),
     children: fromEvaluation(layer.children)
@@ -1027,7 +1030,10 @@ function fromSvgGroup(wrapper: SVGGElement): NormalLayer {
   if (!inner) {
     throw new Error("layer group is missing its transform");
   }
-  const matrix = numbers(inner.getAttribute("transform"));
+  const rawTransform = inner.getAttribute("transform") ?? "";
+  const values = numbers(rawTransform);
+  const parentMatrix = rawTransform.startsWith("matrix(") ? values.slice(0, 6) : undefined;
+  const matrix = parentMatrix ? values.slice(6) : values;
   const opacity =
     Number(wrapper.getAttribute("opacity") ?? 1) * Number(inner.getAttribute("opacity") ?? 1);
   const blend = cssBlend(inner.getAttribute("style"));
@@ -1156,7 +1162,8 @@ function fromSvgGroup(wrapper: SVGGElement): NormalLayer {
       opacity,
       blend,
       filter,
-      transform: [matrix[0], matrix[1], (matrix[2] * Math.PI) / 180, matrix[3]],
+      ...(parentMatrix ? { parentMatrix } : {}),
+    transform: [matrix[0], matrix[1], (matrix[2] * Math.PI) / 180, matrix[3]],
       mask: null,
       shapes: [],
       children: fromSvgGroups(Array.from(inner.children).filter(isGroup))
@@ -1173,12 +1180,16 @@ function fromSvgGroup(wrapper: SVGGElement): NormalLayer {
     if (!clipInner) {
       throw new Error("clip path is missing its transform");
     }
-    const clipMatrix = numbers(clipInner.getAttribute("transform"));
+    const clipTransform = clipInner.getAttribute("transform") ?? "";
+    const clipValues = numbers(clipTransform);
+    const clipParent = clipTransform.startsWith("matrix(") ? clipValues.slice(0, 6) : undefined;
+    const clipMatrix = clipParent ? clipValues.slice(6) : clipValues;
     shapes = [];
     for (const group of Array.from(clipInner.children)) {
       readShape(group);
     }
     mask = {
+      ...(clipParent ? { parentMatrix: clipParent } : {}),
       transform: [clipMatrix[0], clipMatrix[1], (clipMatrix[2] * Math.PI) / 180, clipMatrix[3]],
       shapes
     };
@@ -1187,6 +1198,7 @@ function fromSvgGroup(wrapper: SVGGElement): NormalLayer {
     opacity,
     blend,
     filter,
+    ...(parentMatrix ? { parentMatrix } : {}),
     transform: [matrix[0], matrix[1], (matrix[2] * Math.PI) / 180, matrix[3]],
     mask,
     shapes: painted,
@@ -1224,8 +1236,11 @@ function traceLayerSurfaces(log: Entry[]): Entry[] {
   for (let i = 0; i < log.length; i++) {
     const entry = log[i];
     const index = entry[0];
+    const setup = log[i + 2]?.[1] === "transform"
+      ? ["setTransform", "transform", "translate", "rotate", "scale"]
+      : ["setTransform", "translate", "rotate", "scale"];
     const direct = index !== 1 && index !== 2 && entry[1] === "save" &&
-      ["setTransform", "translate", "rotate", "scale"].every((name, offset) =>
+      setup.every((name, offset) =>
         log[i + offset + 1]?.[0] === index && log[i + offset + 1]?.[1] === name);
     if (!direct) { result.push(entry); continue; }
     if (!buffer) throw new Error("layer buffer is missing");
@@ -1487,6 +1502,10 @@ function fromTrace(log: Entry[]): { background: string | null; layers: NormalLay
       transformedStack.push(transformed);
       continue;
     }
+    if (name === "transform" && current && depth === 0) {
+      current.parentMatrix = args;
+      continue;
+    }
     if (name === "transform") {
       shapeMatrix = args;
       transformed = true;
@@ -1611,9 +1630,21 @@ function recorder(index: number): CanvasRenderingContext2D {
   return target as unknown as CanvasRenderingContext2D;
 }
 
-type Fixture = "shapes" | "direct" | "folders" | "figure" | "placements" | "placementTween";
+type Fixture = "parenting" | "shapes" | "direct" | "folders" | "figure" | "placements" | "placementTween";
 
 function scenesFor(fixture: Fixture): Scene[] {
+  if (fixture === "parenting") {
+    const scenes = fixtureScenes();
+    const layers = scenes[0].layers;
+    const driver = structuredClone(layers[0]);
+    driver.id = "parent-driver";
+    driver.guide = true;
+    driver.visible = false;
+    driver.keys = [key(0, [], { rigMatrix: { a: 1, b: 0.25, c: -0.5, d: 1, e: 30, f: 15 } })];
+    for (const item of layers) for (const frame of item.keys) frame.parentLayer = driver.id;
+    layers.push(driver);
+    return scenes;
+  }
   if (fixture === "direct") {
     const scenes = fixtureScenes();
     for (const layer of scenes[0].layers) {
@@ -1729,6 +1760,12 @@ beforeEach(() => {
 });
 
 describe("editor and export renderer conformance", () => {
+  test("affine guide parents match in SVG, masks and exported Canvas playback", async () => {
+    const { id, svg } = await mountEditor("parenting");
+    const frames = await docEvaluate(id, "s0", 0, 3);
+    expect(fromSvg(svg)).toEqual(fromEvaluation(frames[0].layers));
+    for (const frame of frames) expect(traceAt(frame.frame, 1, "parenting")).toEqual(fromEvaluation(frame.layers));
+  });
   test("nested facial placements tween identically in the editor and player", async () => {
     const { id, svg } = await mountEditor("placementTween");
     const frames = await docEvaluate(id, "s0", 0, 10);

@@ -1,4 +1,5 @@
-import type { Bounds, Point, Transform } from "./document";
+import { applyAffine } from "./document";
+import type { Affine, Bounds, Point, Transform } from "./document";
 
 export interface SnapTargets {
   xs: number[];
@@ -31,7 +32,7 @@ export interface GridSetting {
   size: number;
 }
 
-export function mapBounds(box: Bounds, transform: Transform): Bounds {
+export function mapBounds(box: Bounds, transform: Transform, parent?: Affine | null): Bounds {
   const angle = (transform.rotation * Math.PI) / 180;
   const cos = Math.cos(angle) * transform.scale;
   const sin = Math.sin(angle) * transform.scale;
@@ -43,7 +44,7 @@ export function mapBounds(box: Bounds, transform: Transform): Bounds {
   ].map(([x, y]) => ({
     x: transform.x + x * cos - y * sin,
     y: transform.y + x * sin + y * cos
-  }));
+  })).map(point => parent ? applyAffine(parent, point) : point);
   const xs = points.map((point) => point.x);
   const ys = points.map((point) => point.y);
   const left = Math.min(...xs);

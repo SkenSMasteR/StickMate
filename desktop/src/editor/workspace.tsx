@@ -12,6 +12,7 @@ import { toast } from "sonner";
 import { createTimelineAudio } from "@/lib/timeline-audio";
 import type { TimelineAudio } from "@/lib/timeline-audio";
 import { FrameBuffer, PlaybackClock, playbackWindow } from "@/lib/playback";
+import { parentMatrixForLayer } from "@/lib/layer-parenting";
 import { useI18n } from "@/i18n";
 import { useConfirm } from "@/lib/confirm";
 import { usePrefs } from "@/lib/prefs";
@@ -74,6 +75,7 @@ import {
 import type {
   AlignMode,
   AlignReference,
+  Affine,
   Blend,
   BoolOp,
   Bounds,
@@ -264,6 +266,7 @@ interface WorkspaceValue {
   frames: EvalFrame[];
   pendingInk: PendingInk[];
   transform: Transform;
+  parentMatrix: Affine | null;
   selectedBounds: Bounds | null;
   create: (input: NewDocument) => Promise<string | null>;
   open: (id: string) => Promise<boolean>;
@@ -409,6 +412,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const frames = evaluation?.docId === doc?.id && evaluation?.sceneId === scene?.id ? evaluation?.frames ?? [] : [];
   const currentFrame = frames.find((item) => item.frame === frame);
   const evaluated = currentFrame && layer ? findLayer(currentFrame.layers, layer.id) : undefined;
+  const parentMatrix = evaluated?.parentMatrix ?? (scene && layer && heldKey(layer, frame)?.parentLayer
+    ? parentMatrixForLayer(scene.layers, layer.id, frame) : null);
   const transform =
     evaluated?.transform ??
     (layer
@@ -1361,6 +1366,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         frames,
         pendingInk,
         transform,
+        parentMatrix,
         selectedBounds,
         create,
         open,

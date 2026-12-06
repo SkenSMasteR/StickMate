@@ -83,7 +83,7 @@ export const handlers: MockExtension = (context) => {
       checkClip(clip);
       let indices: number[] = [];
       const document = edit(args.id as string, (doc) => {
-        importLibrary(doc, clip, clip.shapes, [], context.id, context.reseedLayer);
+        importLibrary(doc, clip, clip.shapes, [], context.id, context.reseedLayers);
         const target = layer(doc, args.sceneId as string, args.layerId as string);
         writable(target);
         const current = snapshot(target, args.frame as number);

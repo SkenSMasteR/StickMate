@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use crate::document::{
@@ -214,9 +214,11 @@ pub enum Element {
     Bitmap(XflBitmapInstance),
     Instance(XflInstance),
     Group(Vec<Element>),
+    RigGroup { matrix: Affine, members: Vec<Element> },
 }
 
 pub struct XflFrame {
+    pub parent: Option<usize>,
     pub morph: Option<crate::morph::MorphSource>,
     pub sound: Option<crate::sound::SoundCue>,
     pub index: u32,
@@ -228,6 +230,7 @@ pub struct XflFrame {
 }
 
 pub struct XflLayer {
+    pub rigging: Option<usize>,
     pub name: String,
     pub color: String,
     pub visible: bool,
@@ -689,6 +692,80 @@ fn frame_elements(key: &Keyframe, transform: &Transform, library: &mut Library) 
     out
 }
 
+fn absolute_elements(elements: &mut [Element]) {
+    for element in elements {
+        match element {
+            Element::Shape(shape) if shape.matrix.is_none() => shape.matrix = Some(Affine::default()),
+            Element::Group(members) | Element::RigGroup { members, .. } => absolute_elements(members),
+            _ => {}
+        }
+    }
+}
+
+fn rig_group(matrix: Affine, mut members: Vec<Element>) -> Element {
+    absolute_elements(&mut members);
+    Element::RigGroup { matrix, members }
+}
+
+fn rig_element(element: Element, matrix: Affine) -> Element {
+    match element {
+        Element::Shape(mut shape) => {
+            let previous = shape.matrix.unwrap_or_default();
+            if previous == matrix { return Element::Shape(shape); }
+            if let Some(inverse) = crate::stroke::inverse(&matrix) {
+                let delta = compose(&inverse, &previous);
+                let sx = delta.a.hypot(delta.b);
+                let sy = delta.c.hypot(delta.d);
+                let uniform = (sx - sy).abs() <= 1e-9 * sx.max(sy).max(1.0) &&
+                    (delta.a * delta.c + delta.b * delta.d).abs() <= 1e-9 * (sx * sy).max(1.0);
+                let normal = shape.stroke_style.as_ref().is_some_and(|style| style.scale_mode == crate::stroke::StrokeScale::Normal);
+                let profiled = shape.stroke_style.as_ref().is_some_and(|style| !style.widths.is_empty());
+                if shape.stroke.is_none() || uniform || !normal && !profiled {
+                    for contour in &mut shape.contours {
+                        contour.start = apply(&delta, &contour.start);
+                        for segment in &mut contour.segments {
+                            segment.to = apply(&delta, &segment.to);
+                            segment.control = segment.control.as_ref().map(|point| apply(&delta, point));
+                        }
+                    }
+                    shape.gradient = crate::document::transformed_gradient(&shape.gradient, &delta, 0.0);
+                    if normal {
+                        if let Some((_, _, width)) = &mut shape.stroke { *width *= sx; }
+                    }
+                    if let Some(style) = &mut shape.stroke_style {
+                        style.matrix = matrix;
+                        if delta.a * delta.d - delta.b * delta.c < 0.0 {
+                            for marker in &mut style.widths { std::mem::swap(&mut marker.left, &mut marker.right); }
+                        }
+                    }
+                    shape.matrix = Some(matrix);
+                    return Element::Shape(shape);
+                }
+            }
+            rig_group(matrix, vec![Element::Shape(shape)])
+        }
+        Element::Instance(instance) if instance.matrix == matrix => Element::Instance(instance),
+        Element::Text(text) if text.matrix == matrix => Element::Text(text),
+        Element::Bitmap(bitmap) if bitmap.matrix == matrix => Element::Bitmap(bitmap),
+        Element::Group(members) => rig_group(matrix, members),
+        other => rig_group(matrix, vec![other]),
+    }
+}
+
+fn driver_elements(key: &Keyframe, library: &mut Library, driver: bool) -> Vec<Element> {
+    let mut elements = frame_elements(key, &key.transform, library);
+    if driver && !elements.is_empty() {
+        let local = match key.shapes.first() {
+            Some(Shape::Instance { matrix, .. }) => matrix.unwrap_or_default(),
+            _ => key.rig_matrix.unwrap_or_default(),
+        };
+        let matrix = compose(&transform_matrix(&key.transform), &local);
+        let first = elements.remove(0);
+        elements.insert(0, rig_element(first, matrix));
+    }
+    elements
+}
+
 fn push_elements(
     shapes: &[Shape],
     matrix: &Affine,
@@ -882,12 +959,27 @@ pub fn export_scene(scene: &Scene, library: &mut Library) -> XflScene {
 pub fn export_layers(layers: &[Layer], library: &mut Library) -> Vec<XflLayer> {
     let mut flat: Vec<(&Layer, Option<usize>)> = Vec::new();
     flatten_layers(layers, None, &mut flat);
+    let drivers = flat.iter().flat_map(|(layer, _)| layer.keys.iter().filter_map(|key| key.parent_layer.as_deref())).collect::<HashSet<_>>();
+    let indices = if drivers.is_empty() { HashMap::new() } else {
+        flat.iter().enumerate().map(|(index, (layer, _))| (layer.id.as_str(), index)).collect::<HashMap<_, _>>()
+    };
     flat
         .iter()
         .enumerate()
         .map(|(index, (layer, parent))| {
-            let mut out = export_layer(layer, index, library);
-            if layer.folder {
+            let mut out = export_layer_with_driver(layer, index, library, drivers.contains(layer.id.as_str()));
+            if drivers.contains(layer.id.as_str()) {
+                out.rigging = Some(index);
+            }
+            if !drivers.is_empty() {
+                for frame in &mut out.frames {
+                    frame.parent = layer.keys.binary_search_by_key(&frame.index, |key| key.frame).ok()
+                        .and_then(|index| layer.keys[index].parent_layer.as_deref()).and_then(|id| indices.get(id).copied());
+                }
+            }
+            if layer.guide {
+                out.kind = "guide".to_string();
+            } else if layer.folder {
                 out.kind = "folder".to_string();
             } else if layer.mask_provider || !layer.masked && flat
                 .get(index + 1)
@@ -924,22 +1016,32 @@ fn flatten_layers<'a>(
 }
 
 pub fn export_layer(layer: &Layer, index: usize, library: &mut Library) -> XflLayer {
+    export_layer_with_driver(layer, index, library, layer.keys.iter().any(|key| key.rig_matrix.is_some()))
+}
+
+fn export_layer_with_driver(layer: &Layer, index: usize, library: &mut Library, driver: bool) -> XflLayer {
     XflLayer {
+        rigging: None,
         name: layer.name.clone(),
         color: layer_color(index),
         visible: layer.visible,
         locked: layer.locked,
         kind: "normal".to_string(),
         parent: None,
-        frames: export_frames(layer, library),
+        frames: export_frames_with_driver(layer, library, driver),
     }
 }
 
 pub fn export_frames(layer: &Layer, library: &mut Library) -> Vec<XflFrame> {
+    export_frames_with_driver(layer, library, layer.keys.iter().any(|key| key.rig_matrix.is_some()))
+}
+
+fn export_frames_with_driver(layer: &Layer, library: &mut Library, driver: bool) -> Vec<XflFrame> {
     let mut frames = Vec::new();
     for (position, key) in layer.keys.iter().enumerate() {
         if position == 0 && key.frame > 0 {
             frames.push(XflFrame {
+                parent: None,
                 morph: None,
                 sound: None,
                 index: 0,
@@ -955,12 +1057,13 @@ pub fn export_frames(layer: &Layer, library: &mut Library) -> Vec<XflFrame> {
             .get(position + 1)
             .map(|next| next.frame)
             .unwrap_or_else(|| layer.length.max(key.frame + 1));
-        let elements = frame_elements(key, &key.transform, library);
+        let elements = driver_elements(key, library, driver);
         frames.push(XflFrame {
+            parent: None,
             morph: key.morph.as_ref().map(|morph| {
                 let mut source = crate::morph::export_source(morph);
                 let next = layer.keys.get(position + 1).unwrap_or(key);
-                let next_elements = frame_elements(next, &next.transform, library);
+                let next_elements = driver_elements(next, library, driver);
                 let inverse_frame = |elements: &[Element]| {
                     let shapes: Vec<_> = elements.iter().filter_map(|element| if let Element::Shape(shape) = element { Some(shape) } else { None }).collect();
                     if shapes.len() == 1 { shapes[0].matrix.as_ref().and_then(crate::stroke::inverse).unwrap_or_default() } else { Affine::default() }
@@ -1165,6 +1268,9 @@ fn layer_xml(layer: &XflLayer, indent: &str, current: bool) -> String {
     if let Some(parent) = layer.parent {
         flags.push_str(&format!(" parentLayerIndex=\"{parent}\""));
     }
+    if let Some(rigging) = layer.rigging {
+        flags.push_str(&format!(" layerRiggingIndex=\"{rigging}\""));
+    }
     if current {
         flags.push_str(" current=\"true\" isSelected=\"true\"");
     }
@@ -1206,12 +1312,18 @@ fn write_elements(out: &mut String, container: &str, elements: &[Element], inden
                 write_elements(out, "members", members, &format!("{child_indent}     "));
                 out.push_str(&format!("{child_indent}</DOMGroup>\n"));
             }
+            Element::RigGroup { matrix: m, members } => {
+                out.push_str(&format!("{child_indent}<DOMGroup>\n{child_indent}     <matrix><Matrix a=\"{}\" b=\"{}\" c=\"{}\" d=\"{}\" tx=\"{}\" ty=\"{}\"/></matrix>\n", m.a, m.b, m.c, m.d, m.e, m.f));
+                write_elements(out, "members", members, &format!("{child_indent}     "));
+                out.push_str(&format!("{child_indent}</DOMGroup>\n"));
+            }
         }
     }
     out.push_str(&format!("{indent}</{container}>\n"));
 }
 
 fn frame_xml(frame: &XflFrame, indent: &str) -> String {
+    let parent = frame.parent.map(|index| format!(" parentLayerIndex=\"{index}\"")).unwrap_or_default();
     let (sound_flags, envelope) = frame.sound.as_ref().map(|cue| {
         let sync = match cue.sync { crate::sound::SoundSync::Event => "event", crate::sound::SoundSync::Start => "start", crate::sound::SoundSync::Stop => "stop", crate::sound::SoundSync::Stream => "stream" };
         let mut flags = format!(" soundName=\"{}\" soundSync=\"{sync}\" soundLoop=\"{}\" soundLoopMode=\"{}\" inPoint44=\"{}\" soundEffect=\"{}\"", escape(&cue.sound), cue.loops, if cue.looping { "loop" } else { "repeat" }, cue.in_point, escape(&cue.effect));
@@ -1261,7 +1373,7 @@ fn frame_xml(frame: &XflFrame, indent: &str) -> String {
     };
     let morph = frame.morph.as_ref().filter(|_| frame.tween).map(|source| morph_xml(source, &format!("{indent}     "))).unwrap_or_default();
     format!(
-        "{indent}<DOMFrame index=\"{}\" duration=\"{}\" keyMode=\"{mode}\"{tween}{sound_flags}>\n{envelope}{easing}{morph}{elements}{label}{indent}</DOMFrame>\n",
+        "{indent}<DOMFrame index=\"{}\" duration=\"{}\" keyMode=\"{mode}\"{parent}{tween}{sound_flags}>\n{envelope}{easing}{morph}{elements}{label}{indent}</DOMFrame>\n",
         frame.index,
         frame.duration.max(1)
     )
@@ -1564,7 +1676,7 @@ mod tests {
     use crate::media::png;
 
     fn key(frame: u32, shapes: Vec<Shape>) -> Keyframe {
-        Keyframe { morph: None, sound: None,
+        Keyframe { parent_layer: None, rig_matrix: None, morph: None, sound: None,
             frame,
             shapes,
             transform: Transform::default(),
@@ -1584,7 +1696,7 @@ mod tests {
             blend: crate::document::Blend::Normal,
             effects: Vec::new(),
             masked: false,
-            mask_provider: false,
+            guide: false, mask_provider: false,
             length,
             keys,
             folder: false,

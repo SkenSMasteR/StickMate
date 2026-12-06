@@ -27,7 +27,7 @@ fn check_frame(layer: &Layer, frame: u32) -> Result<(), String> {
 }
 
 fn empty_key(frame: u32) -> Keyframe {
-    Keyframe { morph: None, sound: None,
+    Keyframe { parent_layer: None, rig_matrix: None, morph: None, sound: None,
         frame,
         shapes: Vec::new(),
         transform: Transform::default(),
@@ -55,7 +55,7 @@ fn clip_of(layer: &Layer, frame: u32, count: u32) -> FrameClip {
     if layer.key_index(frame).is_none() {
         if let Some(index) = layer.held_index(frame) {
             let held = &layer.keys[index];
-            keys.push(Keyframe { morph: None, sound: None,
+            keys.push(Keyframe { parent_layer: held.parent_layer.clone(), rig_matrix: held.rig_matrix, morph: None, sound: None,
                 frame: 0,
                 shapes: held.shapes.clone(),
                 transform: held.transform,
@@ -352,7 +352,7 @@ mod tests {
                 blend: Blend::default(),
                 effects: Vec::new(),
                 masked: false,
-                mask_provider: false,
+                guide: false, mask_provider: false,
                 length,
                 keys,
                 folder: false,
@@ -421,7 +421,7 @@ mod tests {
     }
 
     fn key(frame: u32, x: f64) -> Keyframe {
-        Keyframe { morph: None, sound: None,
+        Keyframe { parent_layer: None, rig_matrix: None, morph: None, sound: None,
             frame,
             shapes: vec![Shape::Stroke {
                 points: vec![Point { x, y: 0.0 }, Point { x, y: 10.0 }],
@@ -746,7 +746,7 @@ mod tests {
             blend: Blend::default(),
             effects: Vec::new(),
             masked: false,
-            mask_provider: false,
+            guide: false, mask_provider: false,
             length: 8,
             keys: vec![key(0, 1.0), key(4, 2.0)],
             folder: false,

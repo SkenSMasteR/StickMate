@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
-use crate::document::{leaf_count, new_id, reseed_layer, validate_timeline_layers, Document, Keyframe, Layer, Shape, Symbol};
+use crate::document::{leaf_count, new_id, reseed_layers, validate_timeline_layers, Document, Keyframe, Layer, Shape, Symbol};
 use crate::sound::SoundAsset;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -120,7 +120,7 @@ impl LibraryClip {
             while doc.symbols.iter().any(|existing| existing.name.to_lowercase() == symbol.name.to_lowercase()) {
                 symbol.name = format!("{base} copy {count}"); count += 1;
             }
-            for layer in &mut symbol.layers { reseed_layer(layer); }
+            reseed_layers(&mut symbol.layers);
             remap.layers(&mut symbol.layers);
             doc.symbols.push(symbol);
         }

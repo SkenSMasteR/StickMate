@@ -1397,22 +1397,79 @@
     return provider && !provider.folder && (provider.maskProvider || !layers[position - 1].masked) ? provider : undefined;
   }
 
-  function layerMask(layers, position, frame, symbols, book) {
+  function layerParents(layers, frame) {
+    const matrices = new Map();
+    const find = (items, id) => {
+      for (const layer of items) {
+        if (layer.id === id) return layer;
+        const nested = find(layer.children || [], id);
+        if (nested) return nested;
+      }
+      return null;
+    };
+    return { matrix(id) {
+      const path = [], seen = new Set();
+      let current = id, inherited = IDENTITY_MATRIX;
+      while (current) {
+        if (matrices.has(current)) { inherited = matrices.get(current); break; }
+        if (seen.has(current)) break;
+        seen.add(current);
+        const layer = find(layers, current), item = layer && evaluateLayerContent(layer, frame);
+        if (!item) break;
+        const key = heldKey(layer, frame), next = layer.keys[layer.keys.indexOf(key) + 1];
+        let driver = key.rigMatrix || IDENTITY_MATRIX;
+        if (key.tween && next && next.frame > key.frame) {
+          driver = mixPlacement(driver, next.rigMatrix || IDENTITY_MATRIX, easeProgress((frame - key.frame) / (next.frame - key.frame), key.easing));
+        }
+        if (item.shapes[0]?.kind === "Instance") driver = item.shapes[0].matrix || IDENTITY_MATRIX;
+        path.push([current, composeAffine(layerMatrix(item.transform), driver)]);
+        current = key.parentLayer;
+      }
+      for (const [layer, local] of path.reverse()) {
+        inherited = composeAffine(inherited, local);
+        matrices.set(layer, inherited);
+      }
+      return matrices.get(id) || IDENTITY_MATRIX;
+    } };
+  }
+
+  function inheritedMatrix(layer, frame, parents) {
+    const parent = heldKey(layer, frame)?.parentLayer;
+    return parent ? parents.matrix(parent) : null;
+  }
+
+  function layerParentMatrix(layers, id, frame) {
+    for (const layer of layers) {
+      if (layer.id === id) return inheritedMatrix(layer, frame, layerParents(layers, frame));
+    }
+    const find = items => {
+      for (const layer of items) {
+        if (layer.id === id) return layer;
+        const child = find(layer.children || []);
+        if (child) return child;
+      }
+      return null;
+    };
+    const layer = find(layers);
+    return layer ? inheritedMatrix(layer, frame, layerParents(layers, frame)) : null;
+  }
+
+  function layerMask(layers, position, frame, symbols, book, parents) {
     if (!layers[position].masked) return null;
     const provider = maskProvider(layers, position);
-    return maskFrom(provider, frame, symbols, book) || (provider?.maskProvider ? {
+    return maskFrom(provider, frame, symbols, book, parents) || (provider?.maskProvider ? {
       transform: { x: 0, y: 0, rotation: 0, scale: 1, opacity: 1 }, shapes: []
     } : null);
   }
 
-  function symbolLayers(layers, frame, opacity, symbols, book) {
+  function symbolLayers(layers, frame, opacity, symbols, book, parents = layerParents(layers, frame)) {
     const out = [];
     for (let position = layers.length - 1; position >= 0; position -= 1) {
       const layer = layers[position];
-      if (layer.maskProvider) continue;
+      if (layer.maskProvider || layer.guide) continue;
       if (layer.folder) {
         if (layer.visible) {
-          out.push(...symbolLayers(layer.children, frame, opacity * layer.opacity, symbols, book));
+          out.push(...symbolLayers(layer.children, frame, opacity * layer.opacity, symbols, book, parents));
         }
         continue;
       }
@@ -1422,11 +1479,13 @@
       }
       const ink = clamp(opacity * item.opacity, 0, 1);
       const elapsed = Math.max(0, frame - heldFrame(layer, frame));
-      const place = layerMatrix(item.transform);
+      const local = layerMatrix(item.transform), parent = inheritedMatrix(layer, frame, parents);
+      const place = parent ? composeAffine(parent, local) : local;
       const children = expandShapes(item.shapes, elapsed, symbols, book).map((shape) => tintShape(bakeShape(shape, place) || shape, ink));
-      const mask = layerMask(layers, position, frame, symbols, book);
+      const mask = layerMask(layers, position, frame, symbols, book, parents);
       if (mask) {
-        const matrix = layerMatrix(mask.transform);
+        const local = layerMatrix(mask.transform);
+        const matrix = mask.parentMatrix ? composeAffine(mask.parentMatrix, local) : local;
         out.push({ kind: "Group", children, clip: mask.shapes.map((shape) => bakeShape(shape, matrix) || shape) });
       } else {
         out.push(...children);
@@ -1436,9 +1495,12 @@
   }
 
   function evaluateLayer(layer, frame) {
-    if (!layer.visible || frame >= layer.length) {
-      return null;
-    }
+    if (!layer.visible || layer.guide) return null;
+    return evaluateLayerContent(layer, frame);
+  }
+
+  function evaluateLayerContent(layer, frame) {
+    if (frame >= layer.length) return null;
     const key = heldKey(layer, frame);
     if (!key) {
       return null;
@@ -1479,11 +1541,11 @@
     };
   }
 
-  function evaluateFolder(folder, frame, symbols, book) {
+  function evaluateFolder(folder, frame, symbols, book, parents) {
     if (!folder.visible) {
       return null;
     }
-    const children = evaluateLayers(folder.children, frame, symbols, book);
+    const children = evaluateLayers(folder.children, frame, symbols, book, parents);
     if (children.length === 0) {
       return null;
     }
@@ -1499,7 +1561,7 @@
     };
   }
 
-  function maskFrom(provider, frame, symbols, book) {
+  function maskFrom(provider, frame, symbols, book, parents) {
     if (!provider || provider.folder || !provider.visible || frame >= provider.length) {
       return null;
     }
@@ -1508,18 +1570,21 @@
       return null;
     }
     const elapsed = Math.max(0, frame - heldFrame(provider, frame));
-    return {
+    const mask = {
       transform: evaluated.transform,
       shapes: expandShapes(evaluated.shapes, elapsed, symbols, book)
     };
+    const parent = inheritedMatrix(provider, frame, parents);
+    if (parent) mask.parentMatrix = parent;
+    return mask;
   }
 
-  function evaluateLayers(layers, frame, symbols, book) {
+  function evaluateLayers(layers, frame, symbols, book, parents = layerParents(layers, frame)) {
     const evaluated = [];
     layers.forEach((layer, position) => {
-      if (layer.maskProvider) return;
+      if (layer.maskProvider || layer.guide) return;
       const result = layer.folder
-        ? evaluateFolder(layer, frame, symbols, book)
+        ? evaluateFolder(layer, frame, symbols, book, parents)
         : evaluateLayer(layer, frame);
       if (!result) {
         return;
@@ -1528,7 +1593,9 @@
         const elapsed = Math.max(0, frame - heldFrame(layer, frame));
         result.shapes = expandShapes(result.shapes, elapsed, symbols, book);
       }
-      result.mask = layerMask(layers, position, frame, symbols, book);
+      const parent = inheritedMatrix(layer, frame, parents);
+      if (parent) result.parentMatrix = parent;
+      result.mask = layerMask(layers, position, frame, symbols, book, parents);
       evaluated.push(result);
     });
     return evaluated;
@@ -2168,8 +2235,8 @@
     const symbols = new Map((project.symbols || []).map((symbol) => [symbol.id, symbol]));
     const audible = new Set();
     const referenced = (shapes) => shapes.flatMap((shape) => shape.kind === "Instance" ? [shape.symbol] : shape.kind === "Group" ? referenced(shape.children) : []);
-    const hasSound = (layers) => layers.some((layer) => layer.keys.some((key) => key.sound) || hasSound(layer.children || []));
-    const references = (layers) => layers.flatMap((layer) => [...layer.keys.flatMap((key) => referenced(key.shapes)), ...references(layer.children || [])]);
+    const hasSound = (layers) => layers.some((layer) => !layer.guide && (layer.keys.some((key) => key.sound) || hasSound(layer.children || [])));
+    const references = (layers) => layers.flatMap((layer) => layer.guide ? [] : [...layer.keys.flatMap((key) => referenced(key.shapes)), ...references(layer.children || [])]);
     for (const symbol of symbols.values()) if (hasSound(symbol.layers)) audible.add(symbol.id);
     let changed = true;
     while (changed) {
@@ -2185,7 +2252,7 @@
     const fps = project.fps;
     const visit = (layers, offset, low, high, scope, chain) => {
       for (const layer of layers) {
-        if (!layer.visible) continue;
+        if (!layer.visible || layer.guide) continue;
         if (layer.folder) { visit(layer.children, offset, low, high, scope, chain); continue; }
         for (let i = 0; i < layer.keys.length; i += 1) {
           const key = layer.keys[i];
@@ -2490,6 +2557,7 @@
         if (!layer.mask && layer.opacity === 1 && compositeOf(layer.blend) === "source-over" && filterOf(layer.effects) === "none") {
           target.save();
           target.setTransform(scale, 0, 0, scale, 0, 0);
+          if (layer.parentMatrix) { const m = layer.parentMatrix; target.transform(m.a, m.b, m.c, m.d, m.e, m.f); }
           target.translate(layer.transform.x, layer.transform.y);
           target.rotate((layer.transform.rotation * Math.PI) / 180);
           target.scale(layer.transform.scale, layer.transform.scale);
@@ -2500,6 +2568,7 @@
         bctx.setTransform(1, 0, 0, 1, 0, 0);
         bctx.clearRect(0, 0, width, height);
         bctx.setTransform(scale, 0, 0, scale, 0, 0);
+        if (layer.parentMatrix) { const m = layer.parentMatrix; bctx.transform(m.a, m.b, m.c, m.d, m.e, m.f); }
         bctx.translate(layer.transform.x, layer.transform.y);
         bctx.rotate((layer.transform.rotation * Math.PI) / 180);
         bctx.scale(layer.transform.scale, layer.transform.scale);
@@ -2511,6 +2580,7 @@
           sctx.setTransform(1, 0, 0, 1, 0, 0);
           sctx.clearRect(0, 0, width, height);
           sctx.setTransform(scale, 0, 0, scale, 0, 0);
+          if (layer.mask.parentMatrix) { const m = layer.mask.parentMatrix; sctx.transform(m.a, m.b, m.c, m.d, m.e, m.f); }
           sctx.translate(layer.mask.transform.x, layer.mask.transform.y);
           sctx.rotate((layer.mask.transform.rotation * Math.PI) / 180);
           sctx.scale(layer.mask.transform.scale, layer.mask.transform.scale);
@@ -2622,7 +2692,7 @@
     return player;
   }
 
-  const api = { load, audioPlan, createAudio, strokeOutline, nativeStroke, strokeWidthAt, mixStrokeStyle, strokeFrame, strokeNearest, polygonVertices, gradientGeometry };
+  const api = { load, audioPlan, createAudio, layerParentMatrix, strokeOutline, nativeStroke, strokeWidthAt, mixStrokeStyle, strokeFrame, strokeNearest, polygonVertices, gradientGeometry };
   root.StickMate = api;
   if (typeof module === "object" && module.exports) {
     module.exports = api;

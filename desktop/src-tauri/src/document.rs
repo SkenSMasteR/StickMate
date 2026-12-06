@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,6 +139,8 @@ fn clamp_effect(value: f64) -> f64 {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvalMask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_matrix: Option<Affine>,
     pub transform: Transform,
     pub shapes: Vec<Shape>,
 }
@@ -2025,6 +2027,10 @@ pub struct FrameRun {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Keyframe {
+    #[serde(default, rename = "parentLayer", skip_serializing_if = "Option::is_none")]
+    pub parent_layer: Option<String>,
+    #[serde(default, rename = "rigMatrix", skip_serializing_if = "Option::is_none")]
+    pub rig_matrix: Option<Affine>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub morph: Option<crate::morph::MorphTween>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2040,7 +2046,7 @@ pub struct Keyframe {
 
 impl Keyframe {
     fn empty(frame: u32) -> Self {
-        Self { morph: None, sound: None,
+        Self { parent_layer: None, rig_matrix: None, morph: None, sound: None,
             frame,
             shapes: Vec::new(),
             transform: Transform::default(),
@@ -2064,6 +2070,8 @@ pub struct Layer {
     pub effects: Vec<Effect>,
     #[serde(default)]
     pub masked: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guide: bool,
     #[serde(default, rename = "maskProvider", skip_serializing_if = "std::ops::Not::not")]
     pub mask_provider: bool,
     pub length: u32,
@@ -2085,7 +2093,7 @@ impl Layer {
             blend: Blend::default(),
             effects: Vec::new(),
             masked: false,
-            mask_provider: false,
+            guide: false, mask_provider: false,
             length: 1,
             keys: vec![Keyframe::empty(0)],
             folder: false,
@@ -2103,7 +2111,7 @@ impl Layer {
             blend: Blend::default(),
             effects: Vec::new(),
             masked: false,
-            mask_provider: false,
+            guide: false, mask_provider: false,
             length: 0,
             keys: Vec::new(),
             folder: true,
@@ -2123,10 +2131,17 @@ impl Layer {
         if let Some(index) = self.key_index(frame) {
             return index;
         }
-        let evaluated = self.held_index(frame).filter(|index| self.keys[*index].morph.is_some())
-            .and_then(|_| evaluate_layer(self, frame));
+        let evaluated = self.held_index(frame).filter(|index| self.keys[*index].morph.is_some() || self.keys[*index].tween)
+            .and_then(|_| evaluate_layer_content(self, frame));
+        let rig_matrix = self.held_index(frame).and_then(|index| {
+            let key = &self.keys[index];
+            key.rig_matrix.as_ref().map(|matrix| match self.keys.get(index + 1).filter(|next| key.tween && next.frame > key.frame) {
+                Some(next) => mix_placement(matrix, &next.rig_matrix.clone().unwrap_or_default(), ease_progress((frame - key.frame) as f64 / (next.frame - key.frame) as f64, &key.easing)),
+                None => matrix.clone(),
+            })
+        });
         let key = match self.held_index(frame) {
-            Some(index) => Keyframe { morph: None, sound: None,
+            Some(index) => Keyframe { parent_layer: self.keys[index].parent_layer.clone(), rig_matrix, morph: None, sound: None,
                 frame,
                 shapes: evaluated.as_ref().map(|value| value.shapes.clone()).unwrap_or_else(|| self.keys[index].shapes.clone()),
                 transform: evaluated.as_ref().map(|value| value.transform).unwrap_or(self.keys[index].transform),
@@ -2432,10 +2447,30 @@ fn duplicate_layer_tree(layers: &mut Vec<Layer>, layer_id: &str) -> Result<(), S
 }
 
 pub(crate) fn reseed_layer(layer: &mut Layer) {
-    layer.id = new_id("l");
-    for child in &mut layer.children {
-        reseed_layer(child);
+    reseed_layers(std::slice::from_mut(layer));
+}
+
+pub(crate) fn reseed_layers(layers: &mut [Layer]) {
+    fn assign(layers: &mut [Layer], ids: &mut HashMap<String, String>) {
+        for layer in layers {
+            let next = new_id("l");
+            ids.insert(std::mem::replace(&mut layer.id, next.clone()), next);
+            assign(&mut layer.children, ids);
+        }
     }
+    fn link(layers: &mut [Layer], ids: &HashMap<String, String>) {
+        for layer in layers {
+            for key in &mut layer.keys {
+                if let Some(next) = key.parent_layer.as_ref().and_then(|id| ids.get(id)) {
+                    key.parent_layer = Some(next.clone());
+                }
+            }
+            link(&mut layer.children, ids);
+        }
+    }
+    let mut ids = HashMap::new();
+    assign(layers, &mut ids);
+    link(layers, &ids);
 }
 
 impl Scene {
@@ -2547,9 +2582,69 @@ impl Document {
 }
 
 fn editable_layer(layer: &Layer, frame: u32) -> Result<EvalLayer, String> {
-    let mut visible = layer.clone();
-    visible.visible = true;
-    evaluate_layer(&visible, frame).ok_or_else(|| "frame is out of range".to_string())
+    evaluate_layer_content(layer, frame).ok_or_else(|| "frame is out of range".to_string())
+}
+
+struct LayerParents<'a> {
+    layers: &'a [Layer],
+    frame: u32,
+    matrices: HashMap<String, Affine>,
+}
+
+impl<'a> LayerParents<'a> {
+    fn new(layers: &'a [Layer], frame: u32) -> Self {
+        Self { layers, frame, matrices: HashMap::new() }
+    }
+
+    fn matrix(&mut self, id: &str) -> Affine {
+        if let Some(matrix) = self.matrices.get(id) { return matrix.clone(); }
+        let mut path = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = id.to_string();
+        let mut matrix = loop {
+            if let Some(matrix) = self.matrices.get(&current) { break matrix.clone(); }
+            if !seen.insert(current.clone()) { break Affine::default(); }
+            let Some((parent, local)) = self.resolve(&current) else { break Affine::default(); };
+            path.push((current, local));
+            match parent {
+                Some(parent) => current = parent,
+                None => break Affine::default(),
+            }
+        };
+        for (layer, local) in path.into_iter().rev() {
+            matrix = compose_affine(&matrix, &local);
+            self.matrices.insert(layer, matrix.clone());
+        }
+        self.matrices.get(id).cloned().unwrap_or_default()
+    }
+
+    fn resolve(&self, id: &str) -> Option<(Option<String>, Affine)> {
+        let layers = self.layers;
+        let layer = find_layer(layers, id)?;
+        let item = evaluate_layer_content(layer, self.frame)?;
+        let index = layer.held_index(self.frame)?;
+        let key = &layer.keys[index];
+        let mut driver = key.rig_matrix.clone().unwrap_or_default();
+        if let Some(next) = layer.keys.get(index + 1).filter(|next| key.tween && next.frame > key.frame) {
+            let t = ease_progress((self.frame - key.frame) as f64 / (next.frame - key.frame) as f64, &key.easing);
+            driver = mix_placement(&driver, &next.rig_matrix.clone().unwrap_or_default(), t);
+        }
+        match item.shapes.first() {
+            Some(Shape::Instance { matrix, .. }) => driver = instance_matrix(matrix),
+            _ => {}
+        }
+        let local = compose_affine(&layer_matrix(&item.transform), &driver);
+        Some((key.parent_layer.clone(), local))
+    }
+}
+
+fn parented_matrix(layer: &Layer, frame: u32, transform: &Transform, parents: &mut LayerParents<'_>) -> Option<Affine> {
+    let parent = layer.keys.get(layer.held_index(frame)?)?.parent_layer.as_deref()?;
+    Some(compose_affine(&parents.matrix(parent), &layer_matrix(transform)))
+}
+
+fn apply_layer_parent(layer: &Layer, frame: u32, item: &mut EvalLayer, parents: &mut LayerParents<'_>) {
+    item.parent_matrix = layer.held_index(frame).and_then(|index| layer.keys[index].parent_layer.as_deref()).map(|parent| parents.matrix(parent));
 }
 
 fn evaluate_layers(
@@ -2558,11 +2653,15 @@ fn evaluate_layers(
     symbols: &[Symbol],
     book: &mut Placements,
 ) -> Vec<EvalLayer> {
+    evaluate_layers_in(layers, frame, symbols, book, &mut LayerParents::new(layers, frame))
+}
+
+fn evaluate_layers_in(layers: &[Layer], frame: u32, symbols: &[Symbol], book: &mut Placements, parents: &mut LayerParents<'_>) -> Vec<EvalLayer> {
     let mut evaluated = Vec::new();
     for (position, layer) in layers.iter().enumerate() {
-        if layer.mask_provider { continue; }
+        if layer.mask_provider || layer.guide { continue; }
         let mut item = if layer.folder {
-            match evaluate_folder(layer, frame, symbols, book) {
+            match evaluate_folder(layer, frame, symbols, book, parents) {
                 Some(item) => item,
                 None => continue,
             }
@@ -2575,10 +2674,12 @@ fn evaluate_layers(
         if !layer.folder {
             let elapsed = frame - held_frame(layer, frame);
             expand_shapes(&mut item.shapes, elapsed, symbols, book);
+            apply_layer_parent(layer, frame, &mut item, parents);
         }
         if layer.masked && position > 0 {
             if let Some(provider) = mask_provider(layers, position) {
-                item.mask = mask_from(provider, frame, symbols, book).or_else(|| provider.mask_provider.then(|| EvalMask {
+                item.mask = mask_from(provider, frame, symbols, book, parents).or_else(|| provider.mask_provider.then(|| EvalMask {
+                    parent_matrix: None,
                     transform: Transform::default(), shapes: Vec::new(),
                 }));
             }
@@ -2593,15 +2694,17 @@ fn evaluate_folder(
     frame: u32,
     symbols: &[Symbol],
     book: &mut Placements,
+    parents: &mut LayerParents<'_>,
 ) -> Option<EvalLayer> {
     if !folder.visible {
         return None;
     }
-    let children = evaluate_layers(&folder.children, frame, symbols, book);
+    let children = evaluate_layers_in(&folder.children, frame, symbols, book, parents);
     if children.is_empty() {
         return None;
     }
     Some(EvalLayer {
+        parent_matrix: None,
         id: folder.id.clone(),
         folder: true,
         opacity: folder.opacity.clamp(0.0, 1.0),
@@ -2616,6 +2719,8 @@ fn evaluate_folder(
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EvalLayer {
+    #[serde(rename = "parentMatrix", skip_serializing_if = "Option::is_none")]
+    pub parent_matrix: Option<Affine>,
     pub id: String,
     #[serde(default)]
     pub folder: bool,
@@ -3127,9 +3232,12 @@ fn mix_shape(a: &Shape, b: &Shape, t: f64) -> Shape {
 }
 
 pub fn evaluate_layer(layer: &Layer, frame: u32) -> Option<EvalLayer> {
-    if !layer.visible || frame >= layer.length {
-        return None;
-    }
+    if !layer.visible || layer.guide { return None; }
+    evaluate_layer_content(layer, frame)
+}
+
+fn evaluate_layer_content(layer: &Layer, frame: u32) -> Option<EvalLayer> {
+    if frame >= layer.length { return None; }
     let index = layer.held_index(frame)?;
     let key = &layer.keys[index];
     let mut transform = key.transform;
@@ -3153,6 +3261,7 @@ pub fn evaluate_layer(layer: &Layer, frame: u32) -> Option<EvalLayer> {
         _ => key.shapes.clone(),
     };
     Some(EvalLayer {
+        parent_matrix: None,
         id: layer.id.clone(),
         folder: false,
         opacity: (layer.opacity * transform.opacity).clamp(0.0, 1.0),
@@ -3170,6 +3279,7 @@ fn mask_from(
     frame: u32,
     symbols: &[Symbol],
     book: &mut Placements,
+    parents: &mut LayerParents<'_>,
 ) -> Option<EvalMask> {
     if layer.folder || !layer.visible || frame >= layer.length {
         return None;
@@ -3177,7 +3287,9 @@ fn mask_from(
     let mut evaluated = evaluate_layer(layer, frame)?;
     let elapsed = frame.saturating_sub(held_frame(layer, frame));
     expand_shapes(&mut evaluated.shapes, elapsed, symbols, book);
+    apply_layer_parent(layer, frame, &mut evaluated, parents);
     Some(EvalMask {
+        parent_matrix: evaluated.parent_matrix,
         transform: evaluated.transform,
         shapes: evaluated.shapes,
     })
@@ -3490,19 +3602,24 @@ fn symbol_layers(
     symbols: &[Symbol],
     book: &mut Placements,
 ) -> Vec<Shape> {
+    symbol_layers_in(layers, frame, opacity, symbols, book, &mut LayerParents::new(layers, frame))
+}
+
+fn symbol_layers_in(layers: &[Layer], frame: u32, opacity: f64, symbols: &[Symbol], book: &mut Placements, parents: &mut LayerParents<'_>) -> Vec<Shape> {
     let mut out = Vec::new();
     for (position, layer) in layers.iter().enumerate().rev() {
-        if layer.mask_provider { continue; }
+        if layer.mask_provider || layer.guide { continue; }
         if layer.folder {
             if !layer.visible {
                 continue;
             }
-            out.extend(symbol_layers(
+            out.extend(symbol_layers_in(
                 &layer.children,
                 frame,
                 opacity * layer.opacity,
                 symbols,
                 book,
+                parents,
             ));
             continue;
         }
@@ -3511,7 +3628,7 @@ fn symbol_layers(
         };
         let ink = (opacity * item.opacity).clamp(0.0, 1.0);
         let elapsed = frame.saturating_sub(held_frame(layer, frame));
-        let place = layer_matrix(&item.transform);
+        let place = parented_matrix(layer, frame, &item.transform, parents).unwrap_or_else(|| layer_matrix(&item.transform));
         expand_shapes(&mut item.shapes, elapsed, symbols, book);
         let mut children = Vec::new();
         for shape in item.shapes {
@@ -3521,13 +3638,14 @@ fn symbol_layers(
         }
         if layer.masked && position > 0 {
             if let Some(provider) = mask_provider(layers, position) {
-                let mask = mask_from(provider, frame, symbols, book);
+                let mask = mask_from(provider, frame, symbols, book, parents);
                 if mask.is_none() && !provider.mask_provider {
                     out.extend(children);
                     continue;
                 }
                 let clip = mask.map(|mask| {
-                    let place = layer_matrix(&mask.transform);
+                    let local = layer_matrix(&mask.transform);
+                    let place = mask.parent_matrix.as_ref().map(|parent| compose_affine(parent, &local)).unwrap_or(local);
                     mask.shapes.into_iter().map(|shape| bake(&shape, &place).unwrap_or(shape)).collect()
                 }).unwrap_or_default();
                 out.push(Shape::Group { children, clip: Some(clip), color: None, filters: Vec::new() });
@@ -3852,9 +3970,7 @@ impl DocStore {
             let mut copy = doc.scenes[index].clone();
             copy.id = new_id("s");
             copy.name = format!("{} copy", copy.name);
-            for layer in &mut copy.layers {
-                reseed_layer(layer);
-            }
+            reseed_layers(&mut copy.layers);
             doc.scenes.insert(index + 1, copy);
             Ok(())
         })
@@ -4080,6 +4196,7 @@ impl DocStore {
             if blank {
                 let key = &mut layer.keys[index];
                 key.shapes.clear();
+                key.rig_matrix = None;
                 key.transform = Transform::default();
                 key.tween = false;
                 key.easing = Easing::linear();
@@ -4430,6 +4547,9 @@ impl DocStore {
             let index = layer.key_at(frame);
             let key = &mut layer.keys[index];
             if fresh { key.shapes = snapshot.shapes; key.transform = snapshot.transform; }
+            if indices.contains(&0) {
+                key.rig_matrix = key.rig_matrix.as_ref().map(|driver| compose_affine(&matrix, driver));
+            }
             for (shape_index, next) in updated {
                 key.shapes[shape_index] = next;
             }
@@ -4458,6 +4578,9 @@ impl DocStore {
             let index = layer.key_at(frame);
             let key = &mut layer.keys[index];
             if fresh { key.shapes = snapshot.shapes; key.transform = snapshot.transform; }
+            if updated.iter().any(|(index, _)| *index == 0) {
+                key.rig_matrix = key.rig_matrix.as_ref().map(|driver| compose_affine(&matrix, driver));
+            }
             for (index, shape) in updated { key.shapes[index] = shape; }
             Ok(())
         })
@@ -4497,7 +4620,11 @@ impl DocStore {
             }
             let mut resolved = source.clone();
             doc.resolve_bounds(&mut resolved, elapsed);
-            let place = layer_matrix(&snapshot.transform);
+            let roots = doc.timeline_layers(scene_id)?;
+            let source_layer = find_layer(roots, layer_id).ok_or("unknown layer")?;
+            let place = parented_matrix(source_layer, frame, &snapshot.transform, &mut LayerParents::new(roots, frame))
+                .unwrap_or_else(|| layer_matrix(&snapshot.transform));
+            let inverse = crate::stroke::inverse(&place).ok_or("layer transform cannot be inverted")?;
             let bounds = resolved.iter().map(|shape| {
                 let bounds = shape_bounds(shape);
                 points_bounds(&corners_of_box(bounds.x, bounds.y, bounds.w, bounds.h, &Some(place)), 0.0)
@@ -4508,11 +4635,11 @@ impl DocStore {
             }
             let pivot = Point { x: 0.0, y: 0.0 };
             let mut updated = Vec::new();
+            let mut driver_delta = None;
             for (shape_index, dx, dy) in offsets {
-                let angle = -snapshot.transform.rotation.to_radians();
-                let (dx, dy) = ((dx * angle.cos() - dy * angle.sin()) / snapshot.transform.scale,
-                    (dx * angle.sin() + dy * angle.cos()) / snapshot.transform.scale);
+                let (dx, dy) = (inverse.a * dx + inverse.c * dy, inverse.b * dx + inverse.d * dy);
                 let matrix = affine_from(&pivot, dx, dy, 1.0, 1.0, 0.0);
+                if shape_index == 0 { driver_delta = Some(matrix); }
                 let next = transform_shape(&source[shape_index], &matrix, 1.0, 1.0, 0.0)?;
                 validate(&next)?;
                 updated.push((shape_index, next));
@@ -4521,6 +4648,9 @@ impl DocStore {
             let index = layer.key_at(frame);
             let key = &mut layer.keys[index];
             if fresh { key.shapes = snapshot.shapes; key.transform = snapshot.transform; }
+            if let Some(delta) = driver_delta {
+                key.rig_matrix = key.rig_matrix.as_ref().map(|driver| compose_affine(&delta, driver));
+            }
             for (shape_index, next) in updated {
                 key.shapes[shape_index] = next;
             }
@@ -5822,6 +5952,86 @@ mod tests {
         assert_eq!(fixture.doc.scenes[0].length(), 1);
         assert_eq!(fixture.target(&fixture.doc).keys.len(), 1);
         assert_eq!(fixture.store.list().expect("list").len(), 1);
+    }
+
+    #[test]
+    fn parent_chains_use_hidden_guide_drivers_across_folders() {
+        let mut driver = Layer::new("Driver".into());
+        driver.guide = true;
+        driver.visible = false;
+        driver.opacity = 0.1;
+        driver.keys[0].rig_matrix = Some(Affine { a: 0.0, b: 2.0, c: -3.0, d: 0.0, e: 100.0, f: 50.0 });
+        let mut body = Layer::new("Body".into());
+        body.keys[0].parent_layer = Some(driver.id.clone());
+        body.keys[0].rig_matrix = Some(Affine { e: 10.0, f: 5.0, ..Affine::default() });
+        let mut face = Layer::new("Face".into());
+        face.keys[0].parent_layer = Some(body.id.clone());
+        face.keys[0].shapes.push(stroke(1.0));
+        let mut folder = Layer::new("Rig".into());
+        folder.folder = true;
+        folder.keys.clear();
+        folder.children = vec![body, face];
+        let layers = vec![driver, folder];
+        let result = evaluate_layers(&layers, 0, &[], &mut Placements::default());
+        assert_eq!(result.len(), 1);
+        let child = &result[0].children[1];
+        assert_eq!(child.opacity, 1.0);
+        assert_eq!(child.parent_matrix, Some(Affine { a: 0.0, b: 2.0, c: -3.0, d: 0.0, e: 85.0, f: 70.0 }));
+    }
+
+    #[test]
+    fn copied_rigs_remap_internal_links_and_keep_external_parents() {
+        let mut parent = Layer::new("Parent".into());
+        parent.keys[0].parent_layer = Some("external".into());
+        let mut child = Layer::new("Child".into());
+        child.keys[0].parent_layer = Some(parent.id.clone());
+        let old = parent.id.clone();
+        let mut layers = vec![parent, child];
+        reseed_layers(&mut layers);
+        assert_ne!(layers[0].id, old);
+        assert_eq!(layers[1].keys[0].parent_layer.as_ref(), Some(&layers[0].id));
+        assert_eq!(layers[0].keys[0].parent_layer.as_deref(), Some("external"));
+    }
+
+    #[test]
+    fn inserted_rig_keys_keep_the_interpolated_driver_pose() {
+        let mut layer = Layer::new("Driver".into());
+        layer.length = 11;
+        layer.guide = true;
+        layer.keys[0].tween = true;
+        layer.keys[0].shapes.push(stroke(0.0));
+        layer.keys[0].rig_matrix = Some(Affine::default());
+        let mut end = layer.keys[0].clone();
+        end.frame = 10;
+        end.tween = false;
+        end.shapes = vec![stroke(20.0)];
+        end.rig_matrix = Some(Affine { e: 100.0, ..Affine::default() });
+        layer.keys.push(end);
+        let index = layer.key_at(5);
+        assert_eq!(layer.keys[index].rig_matrix.unwrap().e, 50.0);
+        assert_eq!(shape_bounds(&layer.keys[index].shapes[0]).x, 9.0);
+    }
+
+    #[test]
+    fn vector_driver_edits_move_the_attached_children() {
+        let fixture = Fixture::new("edit-driver");
+        let id = &fixture.doc.id;
+        fixture.store.edit_named(id, "setup", |doc| {
+            let driver = &mut doc.scenes[0].layers[0];
+            driver.keys[0].shapes = vec![stroke(100.0)];
+            driver.keys[0].rig_matrix = Some(Affine { e: 100.0, f: 50.0, ..Affine::default() });
+            let mut child = Layer::new("Child".into());
+            child.keys[0].parent_layer = Some(driver.id.clone());
+            child.keys[0].shapes.push(stroke(10.0));
+            doc.scenes[0].layers.push(child);
+            Ok(())
+        }).unwrap();
+        let doc = fixture.store.transform_shapes(id, &fixture.scene, &fixture.layer, 0, vec![0], Point { x: 0.0, y: 0.0 }, 25.0, -10.0, 1.0, 1.0, 0.0).unwrap();
+        let frame = doc.evaluate(&fixture.scene, 0).unwrap();
+        assert_eq!(frame.layers[1].parent_matrix.unwrap().e, 125.0);
+        assert_eq!(frame.layers[1].parent_matrix.unwrap().f, 40.0);
+        let doc = fixture.store.flip_shapes(id, &fixture.scene, &fixture.layer, 0, vec![0], Point { x: 0.0, y: 0.0 }, true).unwrap();
+        assert_eq!(doc.evaluate(&fixture.scene, 0).unwrap().layers[1].parent_matrix.unwrap().e, -125.0);
     }
 
     #[test]
@@ -12210,7 +12420,7 @@ mod tests {
     }
 
     fn held(frame: u32, shapes: Vec<Shape>) -> Keyframe {
-        Keyframe { morph: None, sound: None,
+        Keyframe { parent_layer: None, rig_matrix: None, morph: None, sound: None,
             frame,
             shapes,
             transform: Transform::default(),
@@ -12230,7 +12440,7 @@ mod tests {
             blend: Blend::Normal,
             effects: Vec::new(),
             masked: false,
-            mask_provider: false,
+            guide: false, mask_provider: false,
             length,
             keys,
             folder: false,

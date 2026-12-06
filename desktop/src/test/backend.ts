@@ -5,6 +5,7 @@ import { preparedTransform } from "./backend/transforms";
 import { validateSymbolEdit } from "./backend/symbols";
 import { combineShapes } from "@/lib/boolean";
 import { mixStrokeStyle } from "@/lib/stroke";
+import { parentMatrixForLayer } from "@/lib/layer-parenting";
 import type { BoolOp } from "@/lib/boolean";
 import {
   affineFrom,
@@ -94,7 +95,8 @@ function maskFrom(
   provider: Layer | undefined,
   frame: number,
   symbols: SymbolDef[] = [],
-  book: Map<string, Shape[]> = new Map()
+  book: Map<string, Shape[]> = new Map(),
+  roots: Layer[] = []
 ): EvalMask | null {
   if (!provider || provider.folder || !provider.visible || frame >= provider.length) {
     return null;
@@ -104,10 +106,13 @@ function maskFrom(
     return null;
   }
   const elapsed = Math.max(0, frame - heldFrame(provider, frame));
-  return {
+  const mask: EvalMask = {
     transform: evaluated.transform,
     shapes: expandShapes(evaluated.shapes, elapsed, symbols, book)
   };
+  const parent = parentOf(provider, frame, roots);
+  if (parent) mask.parentMatrix = parent;
+  return mask;
 }
 
 function validateLayerMasks(layers: Layer[]): void {
@@ -1040,8 +1045,25 @@ function ancestorLocked(layers: Layer[], layerId: string, inherited = false): bo
 }
 
 function reseedLayer(layer: Layer): void {
-  layer.id = id("l");
-  layer.children.forEach(reseedLayer);
+  reseedLayers([layer]);
+}
+
+function reseedLayers(layers: Layer[]): void {
+  const ids = new Map<string, string>();
+  const assign = (items: Layer[]) => items.forEach(item => {
+    const next = id("l");
+    ids.set(item.id, next);
+    item.id = next;
+    assign(item.children);
+  });
+  const link = (items: Layer[]) => items.forEach(item => {
+    item.keys.forEach(key => {
+      if (key.parentLayer && ids.has(key.parentLayer)) key.parentLayer = ids.get(key.parentLayer)!;
+    });
+    link(item.children);
+  });
+  assign(layers);
+  link(layers);
 }
 
 function insertLayerTree(
@@ -1192,12 +1214,21 @@ function keyAt(layer: Layer, frame: number): number {
     return existing;
   }
   const held = heldIndex(layer, frame);
+  const evaluated = held >= 0 && layer.keys[held].tween
+    ? evaluateLayer({ ...layer, visible: true, guide: false }, frame) : null;
+  const driver = layer.keys[held]?.rigMatrix;
+  const next = layer.keys[held + 1];
+  const rigMatrix = driver && layer.keys[held].tween && next
+    ? mixPlacement(driver, next.rigMatrix ?? { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 },
+      easeProgress((frame - layer.keys[held].frame) / (next.frame - layer.keys[held].frame), layer.keys[held].easing)) : driver;
   const key: Keyframe =
     held >= 0
       ? {
           frame,
-          shapes: structuredClone(layer.keys[held].shapes),
-          transform: { ...layer.keys[held].transform },
+          parentLayer: layer.keys[held].parentLayer,
+          rigMatrix: structuredClone(rigMatrix),
+          shapes: structuredClone(evaluated?.shapes ?? layer.keys[held].shapes),
+          transform: { ...(evaluated?.transform ?? layer.keys[held].transform) },
           tween: false,
           easing: { ...linearEasing },
           label: null
@@ -1838,10 +1869,14 @@ function maskProvider(layers: Layer[], position: number): Layer | undefined {
   return provider && !provider.folder && (provider.maskProvider || !layers[position - 1].masked) ? provider : undefined;
 }
 
-function layerMask(layers: Layer[], position: number, frame: number, symbols: SymbolDef[], book: Map<string, Shape[]>): EvalMask | null {
+function parentOf(layer: Layer, frame: number, roots: Layer[]): Affine | null {
+  return layer.keys[heldIndex(layer, frame)]?.parentLayer ? parentMatrixForLayer(roots, layer.id, frame) : null;
+}
+
+function layerMask(layers: Layer[], position: number, frame: number, symbols: SymbolDef[], book: Map<string, Shape[]>, roots: Layer[]): EvalMask | null {
   if (!layers[position].masked) return null;
   const provider = maskProvider(layers, position);
-  return maskFrom(provider, frame, symbols, book) || (provider?.maskProvider ? {
+  return maskFrom(provider, frame, symbols, book, roots) || (provider?.maskProvider ? {
     transform: { x: 0, y: 0, rotation: 0, scale: 1, opacity: 1 }, shapes: []
   } : null);
 }
@@ -1851,15 +1886,16 @@ function symbolLayers(
   frame: number,
   opacity: number,
   symbols: SymbolDef[],
-  book: Map<string, Shape[]>
+  book: Map<string, Shape[]>,
+  roots: Layer[] = layers
 ): Shape[] {
   const out: Shape[] = [];
   for (let position = layers.length - 1; position >= 0; position -= 1) {
     const layer = layers[position];
-    if (layer.maskProvider) continue;
+    if (layer.maskProvider || layer.guide) continue;
     if (layer.folder) {
       if (layer.visible) {
-        out.push(...symbolLayers(layer.children, frame, opacity * layer.opacity, symbols, book));
+        out.push(...symbolLayers(layer.children, frame, opacity * layer.opacity, symbols, book, roots));
       }
       continue;
     }
@@ -1869,11 +1905,13 @@ function symbolLayers(
     }
     const ink = Math.min(1, Math.max(0, opacity * item.opacity));
     const elapsed = Math.max(0, frame - heldFrame(layer, frame));
-    const place = layerMatrix(item.transform);
+    const local = layerMatrix(item.transform), parent = parentOf(layer, frame, roots);
+    const place = parent ? composeAffine(parent, local) : local;
     const children = expandShapes(item.shapes, elapsed, symbols, book).map((shape) => tintShape(bakeShape(shape, place) ?? shape, ink));
-    const mask = layerMask(layers, position, frame, symbols, book);
+    const mask = layerMask(layers, position, frame, symbols, book, roots);
     if (mask) {
-      const matrix = layerMatrix(mask.transform);
+      const local = layerMatrix(mask.transform);
+      const matrix = mask.parentMatrix ? composeAffine(mask.parentMatrix, local) : local;
       out.push({ kind: "Group", children, clip: mask.shapes.map((shape) => bakeShape(shape, matrix) ?? shape) });
     } else {
       out.push(...children);
@@ -1883,7 +1921,7 @@ function symbolLayers(
 }
 
 function evaluateLayer(layer: Layer, frame: number): EvalLayer | null {
-  if (!layer.visible || frame >= layer.length) {
+  if (!layer.visible || layer.guide || frame >= layer.length) {
     return null;
   }
   const index = heldIndex(layer, frame);
@@ -1925,12 +1963,13 @@ function evaluateFolder(
   folder: Layer,
   frame: number,
   symbols: SymbolDef[],
-  book: Map<string, Shape[]>
+  book: Map<string, Shape[]>,
+  roots: Layer[]
 ): EvalLayer | null {
   if (!folder.visible) {
     return null;
   }
-  const children = evaluateLayers(folder.children, frame, symbols, book);
+  const children = evaluateLayers(folder.children, frame, symbols, book, roots);
   if (children.length === 0) {
     return null;
   }
@@ -1951,13 +1990,14 @@ function evaluateLayers(
   layers: Layer[],
   frame: number,
   symbols: SymbolDef[] = [],
-  book: Map<string, Shape[]> = new Map()
+  book: Map<string, Shape[]> = new Map(),
+  roots: Layer[] = layers
 ): EvalLayer[] {
   const evaluated: EvalLayer[] = [];
   layers.forEach((item, position) => {
-    if (item.maskProvider) return;
+    if (item.maskProvider || item.guide) return;
     const evaluatedLayer = item.folder
-      ? evaluateFolder(item, frame, symbols, book)
+      ? evaluateFolder(item, frame, symbols, book, roots)
       : evaluateLayer(item, frame);
     if (!evaluatedLayer) {
       return;
@@ -1966,7 +2006,9 @@ function evaluateLayers(
       const elapsed = Math.max(0, frame - heldFrame(item, frame));
       evaluatedLayer.shapes = expandShapes(evaluatedLayer.shapes, elapsed, symbols, book);
     }
-    evaluatedLayer.mask = layerMask(layers, position, frame, symbols, book);
+    const parent = parentOf(item, frame, roots);
+    if (parent) evaluatedLayer.parentMatrix = parent;
+    evaluatedLayer.mask = layerMask(layers, position, frame, symbols, book, roots);
     evaluated.push(evaluatedLayer);
   });
   return evaluated;
@@ -2080,6 +2122,7 @@ export interface MockContext {
   removeLayerTree: typeof removeLayerTree;
   duplicateLayerTree: typeof duplicateLayerTree;
   reseedLayer: typeof reseedLayer;
+  reseedLayers: typeof reseedLayers;
   setLayerMask: typeof setLayerMask;
   edit: typeof edit;
   stepNames: typeof stepNames;
@@ -2116,6 +2159,7 @@ const context: MockContext = {
   removeLayerTree,
   duplicateLayerTree,
   reseedLayer,
+  reseedLayers,
   setLayerMask,
   edit,
   stepNames,
@@ -2242,7 +2286,7 @@ mockIPC(
           const copy = structuredClone(doc.scenes[index]);
           copy.id = id("s");
           copy.name = `${copy.name} copy`;
-          copy.layers.forEach(reseedLayer);
+          reseedLayers(copy.layers);
           doc.scenes.splice(index + 1, 0, copy);
         });
       case "doc_move_scene":

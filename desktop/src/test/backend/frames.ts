@@ -138,7 +138,7 @@ export const handlers: MockExtension = (context) => {
     doc_paste_frames: (args) => {
       const clip = structuredClone(args.clip as FrameClip);
       return edit(args.id as string, (doc) => {
-        importLibrary(doc, clip, [], clip.keys, context.id, context.reseedLayer);
+        importLibrary(doc, clip, [], clip.keys, context.id, context.reseedLayers);
         const target = layer(doc, args.sceneId as string, args.layerId as string);
         writable(target);
         checkClip(clip);

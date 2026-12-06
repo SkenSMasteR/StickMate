@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { useI18n } from "@/i18n";
 import {
   affineFrom,
+  applyAffine,
   cssEffects,
   figurePlaces,
   gradientBox,
@@ -12,6 +13,7 @@ import {
   heldKey,
   findLayer,
   identityTransform,
+  inverseAffine,
   isLeafBone,
   leafLayers,
   polygonVertices,
@@ -809,6 +811,11 @@ function layerStyle(blend: Blend, effects: Effect[]): CSSProperties {
   return style;
 }
 
+function layerSvgTransform(transform: Transform, parent?: Affine | null): string {
+  const inherited = parent ? `matrix(${parent.a} ${parent.b} ${parent.c} ${parent.d} ${parent.e} ${parent.f}) ` : "";
+  return `${inherited}translate(${transform.x} ${transform.y}) rotate(${transform.rotation}) scale(${transform.scale})`;
+}
+
 export function LayerContent({
   evaluated,
   transform,
@@ -833,7 +840,7 @@ export function LayerContent({
     <g
       opacity={evaluated.opacity}
       style={layerStyle(evaluated.blend, evaluated.effects)}
-      transform={`translate(${transform.x} ${transform.y}) rotate(${transform.rotation}) scale(${transform.scale})`}
+      transform={layerSvgTransform(transform, evaluated.parentMatrix)}
     >
       {evaluated.shapes.map((shape, index) => (
         <ShapeNode
@@ -854,7 +861,7 @@ export function LayerContent({
     return body;
   }
   const localMaskBounds = effectBounds({ kind: "Group", children: evaluated.mask.shapes });
-  const maskBounds = mapBounds(localMaskBounds, evaluated.mask.transform);
+  const maskBounds = mapBounds(localMaskBounds, evaluated.mask.transform, evaluated.mask.parentMatrix);
   return (
     <g mask={`url(#${clipId})`}>
       {body}
@@ -862,7 +869,7 @@ export function LayerContent({
         <mask id={clipId} data-layer-mask maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" style={{ maskType: "alpha" }}
           x={maskBounds.x - 1} y={maskBounds.y - 1} width={maskBounds.w + 2} height={maskBounds.h + 2}>
           <g
-            transform={`translate(${evaluated.mask.transform.x} ${evaluated.mask.transform.y}) rotate(${evaluated.mask.transform.rotation}) scale(${evaluated.mask.transform.scale})`}
+            transform={layerSvgTransform(evaluated.mask.transform, evaluated.mask.parentMatrix)}
           >
             {evaluated.mask.shapes.map((shape, index) => (
               <ShapeNode
@@ -884,7 +891,7 @@ export function LayerContent({
 }
 
 export default function Canvas() {
-  const { doc, layer, tab, frame, frames, pendingInk, transform, selectedBounds, actions, setTab } = useWorkspace();
+  const { doc, layer, tab, frame, frames, pendingInk, transform, parentMatrix, selectedBounds, actions, setTab } = useWorkspace();
   const { t } = useI18n();
   const prefs = usePrefs();
   const view = prefs.prefs.view;
@@ -1050,6 +1057,8 @@ export default function Canvas() {
   };
 
   const toShape = (point: Point): Point => {
+    const inverse = parentMatrix && inverseAffine(parentMatrix);
+    if (inverse) point = applyAffine(inverse, point);
     const dx = (point.x - transform.x) / transform.scale;
     const dy = (point.y - transform.y) / transform.scale;
     const angle = (-transform.rotation * Math.PI) / 180;
@@ -1065,20 +1074,24 @@ export default function Canvas() {
     const angle = (transform.rotation * Math.PI) / 180;
     const cos = Math.cos(angle) * transform.scale;
     const sin = Math.sin(angle) * transform.scale;
-    return {
+    const position = {
       x: transform.x + point.x * cos - point.y * sin,
       y: transform.y + point.x * sin + point.y * cos
     };
+    return parentMatrix ? applyAffine(parentMatrix, position) : position;
   };
 
   const offsetToDoc = (offset: Point): Point => {
     const angle = (transform.rotation * Math.PI) / 180;
     const cos = Math.cos(angle) * transform.scale;
     const sin = Math.sin(angle) * transform.scale;
-    return { x: offset.x * cos - offset.y * sin, y: offset.x * sin + offset.y * cos };
+    const moved = { x: offset.x * cos - offset.y * sin, y: offset.x * sin + offset.y * cos };
+    return parentMatrix ? { x: parentMatrix.a * moved.x + parentMatrix.c * moved.y, y: parentMatrix.b * moved.x + parentMatrix.d * moved.y } : moved;
   };
 
   const offsetToShape = (offset: Point): Point => {
+    const inverse = parentMatrix && inverseAffine(parentMatrix);
+    if (inverse) offset = { x: inverse.a * offset.x + inverse.c * offset.y, y: inverse.b * offset.x + inverse.d * offset.y };
     const angle = (-transform.rotation * Math.PI) / 180;
     const cos = Math.cos(angle) / transform.scale;
     const sin = Math.sin(angle) / transform.scale;
@@ -1092,7 +1105,7 @@ export default function Canvas() {
         if (item.id === layer.id && moving.includes(index)) {
           return;
         }
-        boxes.push(mapBounds(shapeBounds(shape), item.transform));
+        boxes.push(mapBounds(shapeBounds(shape), item.transform, item.parentMatrix));
       });
     }
     return collectTargets(
@@ -1722,7 +1735,7 @@ export default function Canvas() {
           const box = unionBounds(activeShapes, indices);
           if (box) {
             const snapped = snapDelta(
-              mapBounds(box, transform),
+              mapBounds(box, transform, parentMatrix),
               offsetToDoc({ x: dx, y: dy }),
               snapTargetsFor(indices),
               snapTolerance
@@ -2069,7 +2082,7 @@ export default function Canvas() {
           </LayerContent>
           {previewing && matrix && (
             <g
-              transform={`translate(${item.transform.x} ${item.transform.y}) rotate(${item.transform.rotation}) scale(${item.transform.scale})`}
+              transform={layerSvgTransform(item.transform, item.parentMatrix)}
             >
               <g
                 transform={`matrix(${matrix.a} ${matrix.b} ${matrix.c} ${matrix.d} ${matrix.e} ${matrix.f})`}
@@ -2232,7 +2245,7 @@ export default function Canvas() {
           {current && renderLayers(current.layers, false)}
           {rig && rigIndex !== null && (
             <g
-              transform={`translate(${transform.x} ${transform.y}) rotate(${transform.rotation}) scale(${transform.scale})`}
+              transform={layerSvgTransform(transform, parentMatrix)}
             >
               {figurePlaces(rig).map((place, index) => (
                 <circle
@@ -2254,7 +2267,7 @@ export default function Canvas() {
           )}
           {tab.tool === "select" && selectionBounds && !selPreview && (
             <g
-              transform={`translate(${transform.x} ${transform.y}) rotate(${transform.rotation}) scale(${transform.scale})`}
+              transform={layerSvgTransform(transform, parentMatrix)}
             >
               <rect
                 data-selection-box
@@ -2370,7 +2383,7 @@ export default function Canvas() {
           )}
           {marquee && (
             <g
-              transform={`translate(${transform.x} ${transform.y}) rotate(${transform.rotation}) scale(${transform.scale})`}
+              transform={layerSvgTransform(transform, parentMatrix)}
             >
               <rect
                 data-marquee
@@ -2416,7 +2429,7 @@ export default function Canvas() {
             </g>
           )}
           {widthPath && (
-            <g transform={`translate(${transform.x} ${transform.y}) rotate(${transform.rotation}) scale(${transform.scale})`}>
+            <g transform={layerSvgTransform(transform, parentMatrix)}>
               <path d={pathData(widthPath.nodes, widthPath.closed)} stroke="#3b82f6" fill="none" strokeWidth={1} strokeDasharray="3 3" vectorEffect="non-scaling-stroke" pointerEvents="none" />
               <StrokeWidthHandles shape={widthPath} selected={widthSelection} radius={4 / Math.max(.001, scale * Math.abs(transform.scale))}
                 focusSide={dragRef.current?.mode === "width" ? dragRef.current.widthSide ?? "left" : dragRef.current?.mode === "width-position" ? "center" : null}
@@ -2426,7 +2439,7 @@ export default function Canvas() {
           )}
           {nodePath && (
             <g
-              transform={`translate(${transform.x} ${transform.y}) rotate(${transform.rotation}) scale(${transform.scale})`}
+              transform={layerSvgTransform(transform, parentMatrix)}
             >
               {nodePath.nodes.map((node, index) => (
                 <rect

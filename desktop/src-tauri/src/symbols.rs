@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use tauri::State;
 
 use crate::document::{
-    clean_name, new_id, reseed_layer, transform_shape, Affine, DocStore, Document, Layer,
+    clean_name, new_id, reseed_layers, transform_shape, Affine, DocStore, Document, Layer,
     LoopMode, Point, Shape, Symbol, SymbolKind,
 };
 
@@ -130,7 +130,7 @@ impl DocStore {
                 counter += 1;
             }
             symbol.id = new_id("y");
-            for layer in &mut symbol.layers { reseed_layer(layer); }
+            reseed_layers(&mut symbol.layers);
             doc.symbols.push(symbol);
             Ok(())
         })

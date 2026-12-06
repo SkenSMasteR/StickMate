@@ -782,7 +782,7 @@ fn scene(timeline: &Element, index: usize, media: &Media, notes: &mut Notes) -> 
 }
 
 fn blank_key(frame: u32) -> Keyframe {
-    Keyframe { morph: None, sound: None,
+    Keyframe { parent_layer: None, rig_matrix: None, morph: None, sound: None,
         frame,
         shapes: Vec::new(),
         transform: Transform::default(),
@@ -802,7 +802,7 @@ fn blank_layer(name: &str) -> Layer {
         blend: Blend::Normal,
         effects: Vec::new(),
         masked: false,
-        mask_provider: false,
+        guide: false, mask_provider: false,
         length: 1,
         keys: vec![blank_key(0)],
         folder: false,
@@ -812,6 +812,7 @@ fn blank_layer(name: &str) -> Layer {
 
 struct Parsed {
     layer: Layer,
+    rigging: Option<i64>,
     parent: Option<usize>,
     mask: bool,
     masked: bool,
@@ -830,7 +831,17 @@ fn collect_layers(holder: &Element, media: &Media, notes: &mut Notes) -> Vec<Opt
 }
 
 fn scene_layers(holder: &Element, media: &Media, notes: &mut Notes) -> Vec<Layer> {
-    let slots = collect_layers(holder, media, notes);
+    let mut slots = collect_layers(holder, media, notes);
+    let drivers = slots.iter().flatten().filter_map(|entry| entry.rigging.map(|index| (index.to_string(), entry.layer.id.clone())))
+        .collect::<HashMap<_, _>>();
+    for entry in slots.iter_mut().flatten() {
+        for key in &mut entry.layer.keys {
+            if let Some(parent) = key.parent_layer.take() {
+                key.parent_layer = drivers.get(&parent).cloned();
+                if key.parent_layer.is_none() { notes.broken += 1; }
+            }
+        }
+    }
     let members: Vec<usize> = (0..slots.len()).filter(|index| slots[*index].is_some()).collect();
     let clipped = mask_groups(&slots, &members, notes);
     let mut kids: Vec<Vec<usize>> = vec![Vec::new(); slots.len()];
@@ -919,15 +930,13 @@ fn parsed(el: &Element, media: &Media, notes: &mut Notes) -> Option<Parsed> {
         notes.camera += 1;
         return None;
     }
-    if matches!(kind.as_str(), "guide" | "motionguide" | "guidedlayer") || el.flag("guide", false) {
-        notes.guides += 1;
-        return None;
-    }
-    if !matches!(kind.as_str(), "normal" | "mask" | "masked" | "folder") {
+    let guide = matches!(kind.as_str(), "guide" | "motionguide" | "guidedlayer") || el.flag("guide", false);
+    if !guide && !matches!(kind.as_str(), "normal" | "mask" | "masked" | "folder") {
         notes.types += 1;
     }
     if kind == "folder" {
         return Some(Parsed {
+            rigging: el.attr("layerRiggingIndex").and_then(|value| value.parse().ok()),
             layer: Layer {
                 id: new_id("l"),
                 name: el.attr("name").unwrap_or("Folder").to_string(),
@@ -937,7 +946,7 @@ fn parsed(el: &Element, media: &Media, notes: &mut Notes) -> Option<Parsed> {
                 blend: Blend::Normal,
                 effects: Vec::new(),
                 masked: false,
-                mask_provider: false,
+                guide: false, mask_provider: false,
                 length: 1,
                 keys: Vec::new(),
                 folder: true,
@@ -957,7 +966,7 @@ fn parsed(el: &Element, media: &Media, notes: &mut Notes) -> Option<Parsed> {
     let mut keys = Vec::new();
     let mut length = 0u32;
     if let Some(holder) = child(el, "frames") {
-        let (frames, frames_length) = frames(holder, media, notes);
+        let (frames, frames_length) = frames(holder, media, notes, el.attr("layerRiggingIndex").is_some());
         keys = frames;
         length = frames_length;
     }
@@ -967,6 +976,7 @@ fn parsed(el: &Element, media: &Media, notes: &mut Notes) -> Option<Parsed> {
     let last = keys.last().map_or(0, |key| key.frame);
     length = length.max(last.saturating_add(1)).max(1);
     Some(Parsed {
+        rigging: el.attr("layerRiggingIndex").and_then(|value| value.parse().ok()),
         layer: Layer {
             id: new_id("l"),
             name: el.attr("name").unwrap_or("Layer").to_string(),
@@ -976,7 +986,7 @@ fn parsed(el: &Element, media: &Media, notes: &mut Notes) -> Option<Parsed> {
             blend: Blend::Normal,
             effects: Vec::new(),
             masked: false,
-            mask_provider: false,
+            guide, mask_provider: false,
             length,
             keys,
             folder: false,
@@ -988,7 +998,7 @@ fn parsed(el: &Element, media: &Media, notes: &mut Notes) -> Option<Parsed> {
     })
 }
 
-fn frames(holder: &Element, media: &Media, notes: &mut Notes) -> (Vec<Keyframe>, u32) {
+fn frames(holder: &Element, media: &Media, notes: &mut Notes, driver: bool) -> (Vec<Keyframe>, u32) {
     let mut keys: Vec<Keyframe> = Vec::new();
     let mut length = 0u32;
     let mut cursor = 0u32;
@@ -1020,7 +1030,10 @@ fn frames(holder: &Element, media: &Media, notes: &mut Notes) -> (Vec<Keyframe>,
         if morph {
             notes.morphs += 1;
         }
-        keys.push(Keyframe { morph: None,
+        keys.push(Keyframe {
+            parent_layer: frame.attr("parentLayerIndex").and_then(|value| value.parse::<i64>().ok()).filter(|index| *index >= 0).map(|index| index.to_string()),
+            rig_matrix: driver.then(|| named(frame, "elements").first().and_then(|elements| elements.children.first()).and_then(matrix).unwrap_or_default()),
+            morph: None,
             sound,
             frame: index,
             shapes,
@@ -2095,9 +2108,9 @@ mod tests {
                     blend: Blend::Normal,
                     effects: Vec::new(),
                     masked: false,
-                    mask_provider: false,
+                    guide: false, mask_provider: false,
                     length: 1,
-                    keys: vec![Keyframe { morph: None, sound: None,
+                    keys: vec![Keyframe { parent_layer: None, rig_matrix: None, morph: None, sound: None,
                         frame: 0,
                         shapes: vec![Shape::Bitmap {
                             x,
@@ -2816,6 +2829,74 @@ mod tests {
     }
 
     #[test]
+    fn parented_layers_inherit_the_parent_instance_transform() {
+        let members = [symbol_member("Body", "body", &art(&plain(0, 2, &square(0.0)))),
+            symbol_member("Face", "face", &art(&plain(0, 2, &square(0.0))))];
+        let parent = placement("libraryItemName=\"Body\" symbolType=\"graphic\"", "<matrix><Matrix tx=\"100\" ty=\"50\"/></matrix>");
+        let child = placement("libraryItemName=\"Face\" symbolType=\"graphic\"", "<matrix><Matrix tx=\"10\" ty=\"5\"/></matrix>");
+        let layers = format!("<DOMLayer name=\"Body\" layerRiggingIndex=\"7\"><frames>{}</frames></DOMLayer><DOMLayer name=\"Face\"><frames>{}</frames></DOMLayer>",
+            plain(0, 2, &parent), plain(0, 2, &child).replacen("<DOMFrame", "<DOMFrame parentLayerIndex=\"7\"", 1));
+        let xml = library_stage(&format!("{}{}", include("Body.xml", "body"), include("Face.xml", "face")), &layers);
+        let import = parse(&xml, "Parented", &members).expect("parse");
+        let evaluated = import.doc.evaluate(&import.doc.scenes[0].id, 0).expect("evaluate");
+        let bounds = crate::document::shape_bounds(&evaluated.layers[1].shapes[0]);
+        let parent = evaluated.layers[1].parent_matrix.as_ref().expect("parent transform");
+        let point = crate::document::apply_affine(parent, &Point { x: bounds.x, y: bounds.y });
+        assert_eq!((bounds.x, bounds.y), (10.0, 5.0));
+        assert_eq!((point.x, point.y), (110.0, 55.0));
+        let (xml, members) = xfl::export_package(&import.doc);
+        assert!(xml.contains("layerRiggingIndex="));
+        let restored = parse(&xml, "Restored parent", &members).expect("restore");
+        let evaluated = restored.doc.evaluate(&restored.doc.scenes[0].id, 0).expect("restored evaluation");
+        let bounds = crate::document::shape_bounds(&evaluated.layers[1].shapes[0]);
+        let parent = evaluated.layers[1].parent_matrix.as_ref().expect("restored parent");
+        let point = crate::document::apply_affine(parent, &Point { x: bounds.x, y: bounds.y });
+        assert_eq!((point.x, point.y), (110.0, 55.0));
+    }
+
+    #[test]
+    fn vector_parent_origins_survive_exchange_round_trips() {
+        let members = [symbol_member("Face", "face", &art(&plain(0, 2, &square(0.0))))];
+        let parent = square(0.0).replacen("<DOMShape>", "<DOMShape><matrix><Matrix tx=\"100\" ty=\"50\"/></matrix>", 1);
+        let child = placement("libraryItemName=\"Face\" symbolType=\"graphic\"", "<matrix><Matrix tx=\"10\" ty=\"5\"/></matrix>");
+        let layers = format!("<DOMLayer name=\"Body\" layerRiggingIndex=\"7\"><frames>{}</frames></DOMLayer><DOMLayer name=\"Face\"><frames>{}</frames></DOMLayer>",
+            plain(0, 2, &parent), plain(0, 2, &child).replacen("<DOMFrame", "<DOMFrame parentLayerIndex=\"7\"", 1));
+        let xml = library_stage(&include("Face.xml", "face"), &layers);
+        let import = parse(&xml, "Vector parent", &members).expect("parse");
+        let (xml, members) = xfl::export_package(&import.doc);
+        let restored = parse(&xml, "Restored vector parent", &members).expect("restore");
+        let evaluated = restored.doc.evaluate(&restored.doc.scenes[0].id, 0).expect("evaluate");
+        let bounds = crate::document::shape_bounds(&evaluated.layers[1].shapes[0]);
+        let parent = evaluated.layers[1].parent_matrix.as_ref().expect("parent transform");
+        let point = crate::document::apply_affine(parent, &Point { x: bounds.x, y: bounds.y });
+        assert_eq!((point.x, point.y), (110.0, 55.0));
+    }
+
+    #[test]
+    fn grouped_and_stroked_drivers_preserve_artwork_and_parent_matrices() {
+        let matrix = r#"<matrix><Matrix a="2" b="0.5" c="-0.3" d="3" tx="20" ty="10"/></matrix>"#;
+        let filled = square(0.0).replacen("<DOMShape>", &format!("<DOMShape>{matrix}"), 1);
+        let stroke = format!(r##"<DOMShape>{matrix}<strokes><StrokeStyle index="1"><SolidStroke scaleMode="normal" caps="square" joints="miter" weight="4"><fill><SolidColor color="#123456"/></fill><VariablePointWidth><WidthMarker position="0.5" left="0.5" right="0.25"/></VariablePointWidth></SolidStroke></StrokeStyle></strokes><edges><Edge strokeStyle="1" edges="!0 0|2000 0"/></edges></DOMShape>"##);
+        let group = format!("<DOMGroup>{matrix}<members>{}</members></DOMGroup>", square(0.0));
+        let singular = filled.replace("a=\"2\"", "a=\"0\"").replace("b=\"0.5\"", "b=\"0\"");
+        for body in [filled, stroke, group, singular] {
+            let layers = format!("<DOMLayer name=\"Driver\" layerRiggingIndex=\"7\"><frames>{}</frames></DOMLayer><DOMLayer name=\"Child\"><frames>{}</frames></DOMLayer>",
+                plain(0, 2, &body), plain(0, 2, &square(0.0)).replacen("<DOMFrame", "<DOMFrame parentLayerIndex=\"7\"", 1));
+            let import = parse(&stage_xml(&layers), "Driver", &[]).unwrap();
+            let before = import.doc.evaluate(&import.doc.scenes[0].id, 0).unwrap();
+            let (xml, members) = xfl::export_package(&import.doc);
+            let restored = parse(&xml, "Restored", &members).unwrap();
+            let after = restored.doc.evaluate(&restored.doc.scenes[0].id, 0).unwrap();
+            assert_eq!(before.layers[1].parent_matrix, after.layers[1].parent_matrix);
+            let before = crate::document::shape_bounds(&Shape::Group { children: before.layers[0].shapes.clone(), clip: None, filters: vec![], color: None });
+            let after = crate::document::shape_bounds(&Shape::Group { children: after.layers[0].shapes.clone(), clip: None, filters: vec![], color: None });
+            for (a, b) in [(before.x, after.x), (before.y, after.y), (before.w, after.w), (before.h, after.h)] {
+                assert!((a - b).abs() < 0.01, "driver bounds changed: {a} != {b}");
+            }
+        }
+    }
+
+    #[test]
     fn a_movie_clip_with_no_loop_attribute_renders_after_a_blank_first_frame() {
         let member = symbol_member("Guy", "id-1", &art(&format!("{}{}", plain(0, 1, ""), plain(1, 1, &square(0.0)))));
         let xml = library_stage(
@@ -3085,9 +3166,12 @@ mod tests {
             .iter()
             .map(|layer| layer.name.as_str())
             .collect();
-        assert_eq!(names, vec!["Clip", "Music"]);
-        assert!(import.doc.scenes[0].layers[1].masked);
-        assert!(import.notes.contains(&"1 guide layer was skipped".to_string()));
+        assert_eq!(names, vec!["Guide", "Clip", "Music"]);
+        assert!(import.doc.scenes[0].layers[0].guide);
+        assert!(import.doc.scenes[0].layers[2].masked);
+        let evaluated = import.doc.evaluate(&import.doc.scenes[0].id, 0).expect("evaluate");
+        assert!(!evaluated.layers.iter().any(|layer| layer.id == import.doc.scenes[0].layers[0].id));
+        assert!(!import.notes.iter().any(|note| note.contains("guide layer")));
         assert!(!import
             .notes
             .iter()
@@ -3565,10 +3649,10 @@ mod tests {
                     blend: Blend::Normal,
                     effects: Vec::new(),
                     masked: false,
-                    mask_provider: false,
+                    guide: false, mask_provider: false,
                     length: 6,
                     keys: vec![
-                        Keyframe { morph: None, sound: None,
+                        Keyframe { parent_layer: None, rig_matrix: None, morph: None, sound: None,
                             frame: 0,
                             shapes: vec![Shape::Rect {
                                 x: 100.0,
@@ -3585,7 +3669,7 @@ mod tests {
                             easing: Easing::linear(),
                             label: None,
                         },
-                        Keyframe { morph: None, sound: None,
+                        Keyframe { parent_layer: None, rig_matrix: None, morph: None, sound: None,
                             frame: 3,
                             shapes: Vec::new(),
                             transform: Transform::default(),

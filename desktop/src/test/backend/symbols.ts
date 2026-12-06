@@ -25,7 +25,7 @@ export function collectLibrary(doc: Document, shapes: Shape[], keys: Keyframe[])
   return { sourceDocument: doc.id, symbols, sounds: structuredClone(doc.sounds?.filter((sound) => sounds.has(sound.id)) ?? []) };
 }
 
-export function importLibrary(doc: Document, clip: LibraryClip, shapes: Shape[], keys: Keyframe[], makeId: (prefix: string) => string, reseed: (layer: Layer) => void): void {
+export function importLibrary(doc: Document, clip: LibraryClip, shapes: Shape[], keys: Keyframe[], makeId: (prefix: string) => string, reseed: (layers: Layer[]) => void): void {
   const same = clip.sourceDocument === doc.id;
   const symbols = new Map(clip.symbols?.map((symbol) => [symbol.id, same ? symbol.id : makeId("y")]));
   const sounds = new Map(clip.sounds?.map((sound) => [sound.id, same ? sound.id : makeId("a")]));
@@ -50,7 +50,7 @@ export function importLibrary(doc: Document, clip: LibraryClip, shapes: Shape[],
     copy.id = id;
     let count = 1;
     while (doc.symbols?.some((symbol) => symbol.name.toLowerCase() === copy.name.toLowerCase())) copy.name = `${source.name} copy ${count++}`;
-    copy.layers.forEach(reseed); remapLayers(copy.layers);
+    reseed(copy.layers); remapLayers(copy.layers);
     (doc.symbols ??= []).push(copy);
   }
   remapShapes(shapes); remapKeys(keys);
@@ -111,7 +111,7 @@ export const handlers: MockExtension = (context) => ({
     let name = `${source.name} copy`;
     while (doc.symbols?.some((symbol) => symbol.name.toLowerCase() === name.toLowerCase())) name = `${source.name} copy ${++count}`;
     copy.id = context.id("y"); copy.name = name;
-    copy.layers.forEach(context.reseedLayer);
+    context.reseedLayers(copy.layers);
     doc.symbols!.push(copy);
   }, "duplicate_symbol"),
   doc_delete_symbol: (args) => context.edit(args.id as string, (doc) => {

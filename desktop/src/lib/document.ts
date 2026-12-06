@@ -355,6 +355,13 @@ export function applyAffine(matrix: Affine, point: Point): Point {
   };
 }
 
+export function inverseAffine(matrix: Affine): Affine | null {
+  const determinant = matrix.a * matrix.d - matrix.b * matrix.c;
+  if (!Number.isFinite(determinant) || Math.abs(determinant) < 1e-12) return null;
+  return { a: matrix.d / determinant, b: -matrix.b / determinant, c: -matrix.c / determinant, d: matrix.a / determinant,
+    e: (matrix.c * matrix.f - matrix.d * matrix.e) / determinant, f: (matrix.b * matrix.e - matrix.a * matrix.f) / determinant };
+}
+
 export function composeAffine(outer: Affine, inner: Affine): Affine {
   return {
     a: outer.a * inner.a + outer.c * inner.b,
@@ -1046,6 +1053,8 @@ export function easeProgress(t: number, easing: Easing | null | undefined): numb
 }
 
 export interface Keyframe {
+  parentLayer?: string | null;
+  rigMatrix?: Affine | null;
   morph?: { start: Shape[]; end: Shape[]; source_start: Shape[]; source_end: Shape[]; source: unknown } | null;
   sound?: SoundCue | null;
   frame: number;
@@ -1134,6 +1143,7 @@ export interface Layer {
   blend: Blend;
   effects: Effect[];
   masked: boolean;
+  guide?: boolean;
   maskProvider?: boolean;
   length: number;
   keys: Keyframe[];
@@ -1160,11 +1170,13 @@ export interface Document {
 }
 
 export interface EvalMask {
+  parentMatrix?: Affine | null;
   transform: Transform;
   shapes: Shape[];
 }
 
 export interface EvalLayer {
+  parentMatrix?: Affine | null;
   id: string;
   folder: boolean;
   opacity: number;

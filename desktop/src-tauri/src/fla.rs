@@ -650,7 +650,7 @@ mod tests {
     }
 
     fn placement_key() -> crate::document::Keyframe {
-        crate::document::Keyframe { morph: None, sound: None,
+        crate::document::Keyframe { parent_layer: None, rig_matrix: None, morph: None, sound: None,
             frame: 0,
             shapes: vec![Shape::Group { clip: None,
                 filters: Vec::new(),
@@ -687,9 +687,9 @@ mod tests {
                 blend: Blend::Normal,
                 effects: Vec::new(),
                 masked: false,
-                mask_provider: false,
+                guide: false, mask_provider: false,
                 length: 10,
-                keys: vec![crate::document::Keyframe { morph: None, sound: None,
+                keys: vec![crate::document::Keyframe { parent_layer: None, rig_matrix: None, morph: None, sound: None,
                     frame: 0,
                     shapes: vec![Shape::Rect {
                         x: 0.0,
@@ -722,7 +722,7 @@ mod tests {
             blend: Blend::Normal,
             effects: Vec::new(),
             masked: false,
-            mask_provider: false,
+            guide: false, mask_provider: false,
             length: 10,
             keys: Vec::new(),
             folder: false,
@@ -731,7 +731,7 @@ mod tests {
     }
 
     fn gradient_key() -> crate::document::Keyframe {
-        crate::document::Keyframe { morph: None, sound: None,
+        crate::document::Keyframe { parent_layer: None, rig_matrix: None, morph: None, sound: None,
             frame: 0,
             shapes: vec![Shape::Rect {
                 x: 0.0,
@@ -751,7 +751,7 @@ mod tests {
     }
 
     fn image_key() -> crate::document::Keyframe {
-        crate::document::Keyframe { morph: None, sound: None,
+        crate::document::Keyframe { parent_layer: None, rig_matrix: None, morph: None, sound: None,
             frame: 0,
             shapes: vec![Shape::Bitmap {
                 x: 0.0,
