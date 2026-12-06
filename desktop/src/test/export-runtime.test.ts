@@ -231,6 +231,8 @@ function recorder(index: number, canvas: HTMLCanvasElement): CanvasRenderingCont
     "lineCap",
     "lineJoin",
     "globalAlpha",
+    "globalCompositeOperation",
+    "filter",
     "font",
     "textBaseline"
   ]) {
@@ -563,6 +565,47 @@ describe("export runtime", () => {
     expect(log.some((call) => call[1] === "translate" && call[2] === 20)).toBe(true);
   });
 
+  test("ordinary layers paint directly without copying an intermediate canvas", () => {
+    const { player } = mountPlayer(project());
+    log = [];
+    player.seek(0);
+    expect(log).toContainEqual([0, "rect", 10, 20, 30, 40]);
+    expect(log.filter(call => call[1] === "drawImage")).toEqual([]);
+    expect(log.filter(call => call[1] === "save")).toHaveLength(1);
+    expect(log.filter(call => call[1] === "restore")).toHaveLength(1);
+  });
+
+  test.each<{ name: string; patch: Partial<Layer> }>([
+    { name: "partial opacity", patch: { opacity: 0.5 } },
+    { name: "blend modes", patch: { blend: "multiply" } },
+    { name: "effects", patch: { effects: [{ kind: "blur", radius: 2 }] } }
+  ])("$name retain isolated layer compositing", ({ patch }) => {
+    mountPlayer(project({ scenes: [scene("s0", [layer("art", patch)])] }));
+    expect(log).toContainEqual([1, "rect", 10, 20, 30, 40]);
+    expect(log.filter(call => call[0] === 0 && call[1] === "drawImage")).toHaveLength(1);
+    expect(log.filter(call => call[0] === 0 && call[1] === "rect")).toEqual([]);
+  });
+
+  test("direct child layers still composite inside a translucent folder", () => {
+    mountPlayer(project({ scenes: [scene("s0", [layer("folder", { folder: true, opacity: 0.5, keys: [],
+      children: [layer("front"), layer("back")] })])] }));
+    const composite = log.find(call => call[0] === 0 && call[1] === "drawImage")!;
+    const holder = composite[2] as number;
+    expect(holder).toBeGreaterThan(2);
+    expect(log.filter(call => call[0] === holder && call[1] === "rect")).toHaveLength(2);
+    expect(log.filter(call => call[1] === "drawImage")).toHaveLength(1);
+    expect(log).toContainEqual([0, "set:globalAlpha", 0.5]);
+  });
+
+  test("masked layers retain separate artwork and mask surfaces", () => {
+    mountPlayer(project({ scenes: [scene("s0", [layer("mask", { maskProvider: true }),
+      layer("art", { masked: true })])] }));
+    expect(log).toContainEqual([1, "rect", 10, 20, 30, 40]);
+    expect(log).toContainEqual([2, "rect", 10, 20, 30, 40]);
+    expect(log).toContainEqual([2, "set:globalCompositeOperation", "source-in"]);
+    expect(log.filter(call => call[0] === 0 && call[1] === "drawImage")).toHaveLength(1);
+  });
+
   test("hidden layers and frames past the layer length are skipped", () => {
     const payload = project({
       scenes: [
@@ -576,10 +619,10 @@ describe("export runtime", () => {
     const { player } = mountPlayer(payload);
     log = [];
     player.seek(0);
-    expect(log.filter((call) => call[1] === "drawImage")).toHaveLength(2);
+    expect(log.filter((call) => call[1] === "rect")).toHaveLength(2);
     log = [];
     player.seek(3);
-    expect(log.filter((call) => call[1] === "drawImage")).toHaveLength(1);
+    expect(log.filter((call) => call[1] === "rect")).toHaveLength(1);
   });
 
   test("locked layers still render and opacity multiplies", () => {
@@ -615,7 +658,7 @@ describe("export runtime", () => {
     );
     expect(scaled.canvas.width).toBe(400);
     expect(scaled.canvas.height).toBe(200);
-    expect(log).toContainEqual([1, "setTransform", 2, 0, 0, 2, 0, 0]);
+    expect(log).toContainEqual([0, "setTransform", 2, 0, 0, 2, 0, 0]);
   });
 
   test("tween interpolates transforms and held frames repeat the last key", () => {
@@ -641,15 +684,15 @@ describe("export runtime", () => {
     const { player } = mountPlayer(payload);
     log = [];
     player.seek(5);
-    expect(log).toContainEqual([1, "translate", 50, 25]);
-    expect(log).toContainEqual([1, "rotate", Math.PI / 4]);
-    expect(log).toContainEqual([1, "scale", 1.5, 1.5]);
+    expect(log).toContainEqual([0, "translate", 50, 25]);
+    expect(log).toContainEqual([0, "rotate", Math.PI / 4]);
+    expect(log).toContainEqual([0, "scale", 1.5, 1.5]);
     log = [];
     player.seek(12);
-    expect(log).toContainEqual([1, "translate", 100, 50]);
+    expect(log).toContainEqual([0, "translate", 100, 50]);
     log = [];
     player.seek(18);
-    expect(log).toContainEqual([1, "translate", 0, 0]);
+    expect(log).toContainEqual([0, "translate", 0, 0]);
   });
 
   test("text draws with the hanging baseline and never touches markup", () => {
@@ -666,9 +709,9 @@ describe("export runtime", () => {
       project({ scenes: [scene("s0", [layer("l0", { keys: [key(0, [text])] })])] })
     );
     player.seek(0);
-    expect(log).toContainEqual([1, "set:font", "24px Segoe UI"]);
-    expect(log).toContainEqual([1, "set:textBaseline", "hanging"]);
-    expect(log).toContainEqual([1, "fillText", "<b>hi</b>", 5, 6]);
+    expect(log).toContainEqual([0, "set:font", "24px Segoe UI"]);
+    expect(log).toContainEqual([0, "set:textBaseline", "hanging"]);
+    expect(log).toContainEqual([0, "fillText", "<b>hi</b>", 5, 6]);
   });
 
   test("play before mount is a no-op", () => {

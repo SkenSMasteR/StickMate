@@ -226,9 +226,9 @@ describe("project previews", () => {
     expect(canvas.className).toContain("max-w-full");
     expect(log).toContainEqual([0, "set:fillStyle", "#223344"]);
     expect(log).toContainEqual([0, "fillRect", 0, 0, 320, 180]);
-    expect(log).toContainEqual([1, "set:fillStyle", "#ff0000"]);
-    expect(log).toContainEqual([1, "rect", 10, 20, 30, 40]);
-    expect(log).toContainEqual([1, "translate", 0, 0]);
+    expect(log).toContainEqual([0, "set:fillStyle", "#ff0000"]);
+    expect(log).toContainEqual([0, "rect", 10, 20, 30, 40]);
+    expect(log).toContainEqual([0, "translate", 0, 0]);
     expect(log.some((call) => call[2] === "#00ff00")).toBe(false);
     expect(playbackTimers()).toHaveLength(0);
     expect(screen.getByRole("img", { name: "Project preview" })).toBeTruthy();

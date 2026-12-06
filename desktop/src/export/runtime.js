@@ -2487,6 +2487,16 @@
           composite(target, layer, holder.canvas);
           continue;
         }
+        if (!layer.mask && layer.opacity === 1 && compositeOf(layer.blend) === "source-over" && filterOf(layer.effects) === "none") {
+          target.save();
+          target.setTransform(scale, 0, 0, scale, 0, 0);
+          target.translate(layer.transform.x, layer.transform.y);
+          target.rotate((layer.transform.rotation * Math.PI) / 180);
+          target.scale(layer.transform.scale, layer.transform.scale);
+          for (const shape of layer.shapes) drawShape(target, shape, images, scale);
+          target.restore();
+          continue;
+        }
         bctx.setTransform(1, 0, 0, 1, 0, 0);
         bctx.clearRect(0, 0, width, height);
         bctx.setTransform(scale, 0, 0, scale, 0, 0);

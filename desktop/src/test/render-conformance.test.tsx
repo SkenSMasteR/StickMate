@@ -1218,7 +1218,35 @@ function cssFilter(style: string | null): string {
 
 type Entry = unknown[];
 
+function traceLayerSurfaces(log: Entry[]): Entry[] {
+  const result: Entry[] = [];
+  const buffer = [...ids].find(([, index]) => index === 1)?.[0];
+  for (let i = 0; i < log.length; i++) {
+    const entry = log[i];
+    const index = entry[0];
+    const direct = index !== 1 && index !== 2 && entry[1] === "save" &&
+      ["setTransform", "translate", "rotate", "scale"].every((name, offset) =>
+        log[i + offset + 1]?.[0] === index && log[i + offset + 1]?.[1] === name);
+    if (!direct) { result.push(entry); continue; }
+    if (!buffer) throw new Error("layer buffer is missing");
+    result.push([1, "clearRect", 0, 0, 0, 0]);
+    let depth = 1;
+    while (++i < log.length) {
+      const next = log[i];
+      if (next[0] === index) {
+        if (next[1] === "save") depth++;
+        if (next[1] === "restore" && --depth === 0) break;
+        result.push([1, ...next.slice(1)]);
+      } else result.push(next);
+    }
+    if (depth !== 0) throw new Error("direct layer was not restored");
+    result.push([index, "drawImage", buffer, 0, 0]);
+  }
+  return result;
+}
+
 function fromTrace(log: Entry[]): { background: string | null; layers: NormalLayer[] } {
+  log = traceLayerSurfaces(log);
   const page: NormalLayer[] = [];
   const surfaces = new Map<number, NormalLayer[]>();
   const styles = new Map<number, { opacity: number; blend: Blend; filter: string }>();
@@ -1583,9 +1611,20 @@ function recorder(index: number): CanvasRenderingContext2D {
   return target as unknown as CanvasRenderingContext2D;
 }
 
-type Fixture = "shapes" | "folders" | "figure" | "placements" | "placementTween";
+type Fixture = "shapes" | "direct" | "folders" | "figure" | "placements" | "placementTween";
 
 function scenesFor(fixture: Fixture): Scene[] {
+  if (fixture === "direct") {
+    const scenes = fixtureScenes();
+    for (const layer of scenes[0].layers) {
+      layer.opacity = 1;
+      layer.blend = "normal";
+      layer.effects = [];
+      layer.masked = false;
+      for (const key of layer.keys) key.transform.opacity = 1;
+    }
+    return scenes;
+  }
   if (fixture === "placementTween") {
     const scenes = placementFixture();
     const layer = scenes[0].layers[0];
@@ -1703,6 +1742,16 @@ describe("editor and export renderer conformance", () => {
   test("the svg canvas and the export player paint identical geometry", async () => {
     const { svg } = await mountEditor();
     expect(fromSvg(svg)).toEqual(traceAt(0));
+  });
+
+  test("direct layer painting matches the editor and authoritative evaluation", async () => {
+    const { id, svg } = await mountEditor("direct");
+    const evaluated = await docEvaluate(id, "s0", 0, 0);
+    const expected = fromEvaluation(evaluated[0].layers);
+    expect(fromSvg(svg)).toEqual(expected);
+    expect(traceAt(0, 1, "direct")).toEqual(expected);
+    expect(log.some(entry => entry[0] === 0 && entry[1] === "rect")).toBe(true);
+    expect(log.some(entry => entry[1] === "drawImage" && entry[2] instanceof HTMLCanvasElement)).toBe(false);
   });
 
   test("composed text rotation and stretch are isolated from subsequent artwork", async () => {

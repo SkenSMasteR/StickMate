@@ -271,19 +271,28 @@ function translateSvg(svg: SVGSVGElement, width: number, height: number): unknow
     if (!match) {
       throw new Error(`unexpected transform ${transform}`);
     }
-    calls.push([1, "setTransform", 1, 0, 0, 1, 0, 0]);
-    calls.push([1, "clearRect", 0, 0, width, height]);
-    calls.push([1, "setTransform", 1, 0, 0, 1, 0, 0]);
-    calls.push([1, "translate", Number(match[1]), Number(match[2])]);
-    calls.push([1, "rotate", (Number(match[3]) * Math.PI) / 180]);
-    calls.push([1, "scale", Number(match[4]), Number(match[4])]);
+    const direct = Number(inner.getAttribute("opacity")) === 1;
+    const painting: unknown[][] = [];
+    if (!direct) {
+      painting.push([1, "setTransform", 1, 0, 0, 1, 0, 0]);
+      painting.push([1, "clearRect", 0, 0, width, height]);
+    }
+    painting.push([1, "setTransform", 1, 0, 0, 1, 0, 0]);
+    painting.push([1, "translate", Number(match[1]), Number(match[2])]);
+    painting.push([1, "rotate", (Number(match[3]) * Math.PI) / 180]);
+    painting.push([1, "scale", Number(match[4]), Number(match[4])]);
     for (const wrapper of inner.children) {
       const shape = wrapper.firstElementChild;
       if (!shape) {
         throw new Error("shape element is missing");
       }
-      translateShape(shape, calls);
+      translateShape(shape, painting);
     }
+    if (direct) {
+      calls.push([0, "save"], ...painting.map(call => [0, ...call.slice(1)]), [0, "restore"]);
+      continue;
+    }
+    calls.push(...painting);
     calls.push([0, "setTransform", 1, 0, 0, 1, 0, 0]);
     calls.push([0, "set:globalAlpha", Number(inner.getAttribute("opacity"))]);
     calls.push([0, "drawImage", 1, 0, 0]);
