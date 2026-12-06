@@ -2246,17 +2246,41 @@
   }
 
   const decodedSounds = new Map();
+  const decodedSoundBudget = 64 * 1024 * 1024;
+
+  function trimDecodedSounds() {
+    let bytes = [...decodedSounds.values()].reduce((total, entry) => total + entry.bytes, 0);
+    while (decodedSounds.size > 8 || bytes > decodedSoundBudget) {
+      const oldest = decodedSounds.keys().next().value;
+      bytes -= decodedSounds.get(oldest).bytes;
+      decodedSounds.delete(oldest);
+    }
+  }
 
   function decodeSound(asset) {
-    if (!decodedSounds.has(asset.source)) {
-      if (!asset.source.startsWith("data:audio/")) return Promise.reject(new Error("Sound must be embedded in the project."));
-      const decoder = new OfflineAudioContext(2, 1, 48000);
-      const promise = fetch(asset.source).then((response) => response.arrayBuffer()).then((bytes) => decoder.decodeAudioData(bytes));
-      decodedSounds.set(asset.source, promise);
-      promise.catch(() => decodedSounds.delete(asset.source));
-      if (decodedSounds.size > 8) decodedSounds.delete(decodedSounds.keys().next().value);
+    const existing = decodedSounds.get(asset.source);
+    if (existing) {
+      decodedSounds.delete(asset.source);
+      decodedSounds.set(asset.source, existing);
+      return existing.promise;
     }
-    return decodedSounds.get(asset.source);
+    if (!asset.source.startsWith("data:audio/")) return Promise.reject(new Error("Sound must be embedded in the project."));
+    const decoder = new OfflineAudioContext(2, 1, 48000);
+    const entry = { bytes: 0, promise: null };
+    entry.promise = fetch(asset.source).then((response) => response.arrayBuffer()).then((bytes) => decoder.decodeAudioData(bytes)).then(buffer => {
+      if (decodedSounds.get(asset.source) === entry) {
+        entry.bytes = asset.source.length * 2 + (buffer.length || 0) * buffer.numberOfChannels * 4;
+        if (entry.bytes > decodedSoundBudget) decodedSounds.delete(asset.source);
+        trimDecodedSounds();
+      }
+      return buffer;
+    }).catch(error => {
+      if (decodedSounds.get(asset.source) === entry) decodedSounds.delete(asset.source);
+      throw error;
+    });
+    decodedSounds.set(asset.source, entry);
+    trimDecodedSounds();
+    return entry.promise;
   }
 
   function soundLevel(event, position, channel) {
