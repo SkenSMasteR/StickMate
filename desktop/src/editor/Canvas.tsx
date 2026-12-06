@@ -6,6 +6,7 @@ import { useI18n } from "@/i18n";
 import {
   affineFrom,
   applyAffine,
+  composeAffine,
   cssEffects,
   figurePlaces,
   gradientBox,
@@ -41,7 +42,7 @@ import type {
   Transform
 } from "@/lib/document";
 import { symbolFilterPadding } from "@/lib/symbol-filters";
-import { defaultStrokeStyle, editableStroke, insertWidthMarker, nativeStroke, replaceWidthMarker, strokeData, strokeFrame, strokeNearest, strokeWidthAt } from "@/lib/stroke";
+import { bakeShape, defaultStrokeStyle, editableStroke, insertWidthMarker, nativeStroke, replaceWidthMarker, strokeData, strokeFrame, strokeNearest, strokePlacement, strokeWidthAt } from "@/lib/stroke";
 import SymbolFilterDefs from "./SymbolFilterDefs";
 import StrokeWidthHandles from "./StrokeWidthHandles";
 import { usePrefs } from "@/lib/prefs";
@@ -412,6 +413,7 @@ function ShapeNode({
   selected,
   onDown,
   onEdit,
+  strokeMatrix,
   outlineOnly = false
 }: {
   shape: Shape;
@@ -421,6 +423,7 @@ function ShapeNode({
   selected: boolean;
   onDown: (event: ReactPointerEvent) => void;
   onEdit?: () => void;
+  strokeMatrix?: Affine;
   outlineOnly?: boolean;
 }) {
   const colorId = useId();
@@ -612,7 +615,10 @@ function ShapeNode({
   if (shape.kind === "Path") {
     const d = pathData(shape.nodes, shape.closed);
     const styled = shape.strokeStyle && shape.stroke !== "none" && shape.width > 0;
-    const native = styled && !outlineOnly ? nativeStroke(shape) : null;
+    const placed = styled && shape.strokeStyle!.scaleMode === "none" ? strokePlacement(shape, strokeMatrix) : null;
+    const strokeShape = placed?.shape ?? shape;
+    const native = styled && !outlineOnly ? nativeStroke(strokeShape) : null;
+    const strokeTransform = native?.matrix && placed?.matrix ? composeAffine(placed.matrix, native.matrix) : placed?.matrix ?? native?.matrix;
     return (
       <g onPointerDown={down} style={{ cursor: interactive ? cursor : undefined }}>
         {defs}
@@ -635,8 +641,9 @@ function ShapeNode({
         {styled && (native ? <path data-native-stroke={shape.strokeStyle!.scaleMode} d={pathData(native.nodes, shape.closed)} fill="none" stroke={shape.stroke}
           strokeWidth={shape.width} strokeLinecap={shape.strokeStyle!.cap} strokeLinejoin={shape.strokeStyle!.join}
           strokeMiterlimit={shape.strokeStyle!.miterLimit}
-          transform={native.matrix ? `matrix(${[native.matrix.a,native.matrix.b,native.matrix.c,native.matrix.d,native.matrix.e,native.matrix.f].join(" ")})` : undefined} />
-          : <path d={strokeData(shape)} fill={shape.stroke} fillRule="nonzero" />)}
+          transform={strokeTransform ? `matrix(${[strokeTransform.a,strokeTransform.b,strokeTransform.c,strokeTransform.d,strokeTransform.e,strokeTransform.f].join(" ")})` : undefined} />
+          : <path d={strokeData(strokeShape)} fill={shape.stroke} fillRule="nonzero"
+            transform={placed?.matrix ? `matrix(${[placed.matrix.a,placed.matrix.b,placed.matrix.c,placed.matrix.d,placed.matrix.e,placed.matrix.f].join(" ")})` : undefined} />)}
         {outline}
       </g>
     );
@@ -657,7 +664,7 @@ function ShapeNode({
     };
     const children = shape.children.map((child, index) => (
       <ShapeNode key={index} shape={child} uid={`${uid}-${index}`}
-        interactive={false} cursor={cursor} selected={false} onDown={() => undefined} outlineOnly={outlineOnly || !!styled} />
+        interactive={false} cursor={cursor} selected={false} onDown={() => undefined} outlineOnly={outlineOnly || !!styled} strokeMatrix={strokeMatrix} />
     ));
     const clipId = `${colorId}-mask`;
     const clipBox = shape.clip ? clipBounds ?? effectBounds({ kind: "Group", children: shape.clip }) : null;
@@ -689,7 +696,7 @@ function ShapeNode({
           <defs><mask id={clipId} maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" style={{ maskType: "alpha" }}
             x={clipBox!.x - 1} y={clipBox!.y - 1} width={clipBox!.w + 2} height={clipBox!.h + 2}>
             <g ref={clipContent}>{shape.clip.map((child, index) => <ShapeNode key={index} shape={child} uid={`${uid}-mask-${index}`}
-              interactive={false} cursor={cursor} selected={false} onDown={() => undefined} outlineOnly />)}</g>
+              interactive={false} cursor={cursor} selected={false} onDown={() => undefined} outlineOnly strokeMatrix={strokeMatrix} />)}</g>
           </mask></defs>
           <g mask={`url(#${clipId})`}>{content}</g>
         </> : content}
@@ -740,6 +747,7 @@ function ShapeNode({
                 <ShapeNode
                   key={childIndex}
                   shape={child}
+                  strokeMatrix={strokeMatrix ? composeAffine(strokeMatrix, affineFrom({ x: 0, y: 0 }, place.base.x, place.base.y, 1, 1, degrees)) : undefined}
                   uid={`${uid}-${index}-${childIndex}`}
                   outlineOnly={outlineOnly}
                   interactive={false}
@@ -816,6 +824,11 @@ function layerSvgTransform(transform: Transform, parent?: Affine | null): string
   return `${inherited}translate(${transform.x} ${transform.y}) rotate(${transform.rotation}) scale(${transform.scale})`;
 }
 
+function layerShapeMatrix(transform: Transform, parent?: Affine | null): Affine {
+  const local = affineFrom({ x: 0, y: 0 }, transform.x, transform.y, transform.scale, transform.scale, transform.rotation);
+  return parent ? composeAffine(parent, local) : local;
+}
+
 export function LayerContent({
   evaluated,
   transform,
@@ -836,6 +849,7 @@ export function LayerContent({
   children?: ReactNode;
 }) {
   const clipId = evaluated.mask ? `clip-${evaluated.id}` : undefined;
+  const strokeMatrix = layerShapeMatrix(transform, evaluated.parentMatrix);
   const body = (
     <g
       opacity={evaluated.opacity}
@@ -846,6 +860,7 @@ export function LayerContent({
         <ShapeNode
           key={index}
           shape={shape}
+          strokeMatrix={strokeMatrix}
           uid={`${evaluated.id}-${index}`}
           interactive={interactive}
           cursor={cursor}
@@ -860,8 +875,8 @@ export function LayerContent({
   if (!evaluated.mask || !clipId) {
     return body;
   }
-  const localMaskBounds = effectBounds({ kind: "Group", children: evaluated.mask.shapes });
-  const maskBounds = mapBounds(localMaskBounds, evaluated.mask.transform, evaluated.mask.parentMatrix);
+  const maskMatrix = layerShapeMatrix(evaluated.mask.transform, evaluated.mask.parentMatrix);
+  const maskBounds = effectBounds(bakeShape({ kind: "Group", children: evaluated.mask.shapes }, maskMatrix));
   return (
     <g mask={`url(#${clipId})`}>
       {body}
@@ -875,6 +890,7 @@ export function LayerContent({
               <ShapeNode
                 key={index}
                 shape={shape}
+                strokeMatrix={maskMatrix}
                 uid={`${clipId}-${index}`}
                 outlineOnly
                 interactive={false}
@@ -1977,6 +1993,7 @@ export default function Canvas() {
         );
       }
       const isActive = item.id === layer.id;
+      const strokeMatrix = layerShapeMatrix(item.transform, item.parentMatrix);
       const previewing = isActive && !faded && selPreview !== null;
       const pathed =
         isActive && !faded && nodePreview && tab.selected.length === 1
@@ -2031,11 +2048,11 @@ export default function Canvas() {
               entry.sceneId === tab.sceneId && entry.layerId === item.id && entry.frame === frame
             ).map((entry, index) => (
               <ShapeNode key={index} shape={entry.shape} uid={`ink-${index}`}
-                interactive={false} cursor={shapeCursor} selected={false} onDown={() => undefined} />
+                interactive={false} cursor={shapeCursor} selected={false} onDown={() => undefined} strokeMatrix={strokeMatrix} />
             ))}
             {isActive && !faded && shown && (
               <ShapeNode shape={shown} uid="draft" interactive={false} cursor={shapeCursor}
-                selected={false} onDown={() => undefined} />
+                selected={false} onDown={() => undefined} strokeMatrix={strokeMatrix} />
             )}
             {isActive && !faded && tab.tool === "pen" && penNodes.length > 0 && (
               <g pointerEvents="none">
@@ -2049,6 +2066,7 @@ export default function Canvas() {
                     width: tab.strokeWidth
                   }}
                   uid="pen"
+                  strokeMatrix={strokeMatrix}
                   interactive={false}
                   cursor="crosshair"
                   selected={false}
@@ -2093,6 +2111,7 @@ export default function Canvas() {
                     <ShapeNode
                       key={index}
                       shape={shape}
+                      strokeMatrix={composeAffine(strokeMatrix, matrix)}
                       uid={`sel-${index}`}
                       interactive={false}
                       cursor={shapeCursor}

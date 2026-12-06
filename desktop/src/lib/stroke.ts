@@ -9,6 +9,8 @@ const runtime = (globalThis as unknown as {
   StickMate: {
     strokeOutline(shape: Extract<Shape, { kind: "Path" }>): Point[][];
     nativeStroke(shape: PathShape): { nodes: PathNode[]; matrix: Affine | null } | null;
+    strokePlacement(shape: PathShape, matrix?: Affine | null): { shape: PathShape; matrix: Affine | null };
+    bakeShape(shape: Shape, matrix: Affine): Shape;
     mixStrokeStyle(a: StrokeStyle | null | undefined, b: StrokeStyle | null | undefined, t: number): StrokeStyle | null | undefined;
     strokeWidthAt(markers: WidthMarker[], position: number, left: boolean): number;
     strokeFrame(shape: PathShape, position: number): StrokeFrame | null;
@@ -20,6 +22,8 @@ const runtime = (globalThis as unknown as {
 
 export const strokeOutline = runtime.strokeOutline;
 export const nativeStroke = runtime.nativeStroke;
+export const strokePlacement = runtime.strokePlacement;
+export const bakeShape = runtime.bakeShape;
 export const mixStrokeStyle = runtime.mixStrokeStyle;
 export const strokeWidthAt = runtime.strokeWidthAt;
 export const strokeFrame = runtime.strokeFrame;

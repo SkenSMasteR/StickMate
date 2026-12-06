@@ -173,11 +173,12 @@ function painted(player: Player, frame: number): string[] {
 let log: unknown[][] = [];
 let ids = new Map<HTMLCanvasElement, number>();
 let filterPixelSource: ((width: number, height: number) => Uint8ClampedArray) | null = null;
+let currentTransform: Affine | null = null;
 
 function recorder(index: number, canvas: HTMLCanvasElement): CanvasRenderingContext2D {
   const target: Record<string, unknown> = {};
   target.canvas = canvas;
-  target.getTransform = () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 });
+  target.getTransform = () => currentTransform ?? { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
   target.createPattern = () => ({ setTransform: (matrix: Affine) => log.push([index, "patternTransform", matrix]) });
   target.measureText = (text: string) => ({
     width: text.length * 20, actualBoundingBoxLeft: 1, actualBoundingBoxRight: text.length * 20,
@@ -259,6 +260,7 @@ beforeEach(() => {
   log = [];
   ids = new Map();
   filterPixelSource = null;
+  currentTransform = null;
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (
     this: HTMLCanvasElement,
     kind: string
@@ -280,6 +282,20 @@ afterEach(() => {
 });
 
 describe("export runtime", () => {
+  test.each([1, 2])("non-scaling layer strokes retain export zoom %s", (scale) => {
+    const shape: Shape = { kind: "Path", nodes: [10, 50].map(x => ({ point: { x, y: 10 }, handle_in: null, handle_out: null })),
+      closed: false, fill: "none", stroke: "#000000", width: 4,
+      strokeStyle: { cap: "butt", join: "round", miterLimit: 3, scaleMode: "none", matrix: moved(0, 0), widths: [] } };
+    currentTransform = { a: 3 * scale, b: 0, c: 0, d: 3 * scale, e: 20 * scale, f: 20 * scale };
+    const { player } = mountPlayer(project({ scale, scenes: [scene("s", [layer("art", {
+      keys: [key(0, [shape], { transform: { x: 20, y: 20, rotation: 0, scale: 3, opacity: 1 } })]
+    })])] }));
+    log = [];
+    player.seek(0);
+    expect(log).toContainEqual([0, "transform", 1 / 3, -0, -0, 1 / 3, -20 / 3, -20 / 3]);
+    expect(log).toContainEqual([0, "moveTo", 50, 50]);
+    expect(log).toContainEqual([0, "set:lineWidth", 4]);
+  });
   test("default gradient placement tweens into an edited fill transform", () => {
     const start = { ...rect, gradient: { kind: "radial" as const, stops: [{ offset: 0, color: "#ff0000" }, { offset: 1, color: "#0000ff" }] } };
     const end = { ...start, gradient: { ...start.gradient, space: { matrix: { a: 50, b: 0, c: 0, d: 25, e: 75, f: 40 }, spread: "pad" as const, focal: 0.6 } } };

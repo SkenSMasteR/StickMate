@@ -36,6 +36,38 @@ function commit(label: string, value: number) {
 }
 
 describe("selection transforms", () => {
+  test("moving a non-scaling stroke keeps its preview and committed paint consistent", async () => {
+    const { doc } = await renderEditor();
+    const scene = doc.scenes[0], layer = scene.layers[0];
+    await docDraw(doc.id, scene.id, layer.id, 0, { kind: "Path", nodes: [10, 50].map(x => ({ point: { x, y: 10 }, handle_in: null, handle_out: null })),
+      closed: false, fill: "none", stroke: "#000000", width: 4,
+      strokeStyle: { cap: "butt", join: "round", miterLimit: 3, scaleMode: "none", matrix: { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }, widths: [] } });
+    await docSetTransform(doc.id, scene.id, layer.id, 0, { x: 20, y: 20, rotation: 0, scale: 3, opacity: 1 });
+    await act(async () => { await emit("editor-open", doc.id); });
+    await flush(); await press("v");
+    const selector = '[data-native-stroke="none"]';
+    await click(getCanvas().querySelector(selector)!, [100, 50]);
+    const base = { pointerId: 1, button: 0, buttons: 1, bubbles: true };
+    await act(async () => { fireEvent.pointerDown(getCanvas().querySelector(selector)!, { ...base, clientX: 100, clientY: 50 }); });
+    await act(async () => { fireEvent.pointerMove(getCanvas(), { ...base, clientX: 130, clientY: 50 }); });
+    const preview = getCanvas().querySelector(selector)!;
+    expect(preview.getAttribute("transform")).toContain("0.3333333333333333");
+    const previewPath = preview.getAttribute("d");
+    expect(source(doc.id)[0]).toMatchObject({ nodes: [{ point: { x: 10, y: 10 } }, { point: { x: 50, y: 10 } }] });
+    await act(async () => { fireEvent.pointerUp(getCanvas(), { ...base, buttons: 0, clientX: 130, clientY: 50 }); });
+    await waitFor(() => {
+      const shape = source(doc.id)[0];
+      if (shape.kind !== "Path") throw new Error("missing stroke");
+      expect(shape.nodes[0].point.x).toBeCloseTo(20);
+      expect(shape.nodes[1].point.x).toBeCloseTo(60);
+    });
+    await flush();
+    const numbers = (value: string | null) => value!.match(/-?\d+(?:\.\d+)?(?:e[-+]?\d+)?/gi)!.map(Number);
+    const before = numbers(previewPath), after = numbers(getCanvas().querySelector(selector)!.getAttribute("d"));
+    expect(after).toHaveLength(before.length);
+    after.forEach((value, index) => expect(value).toBeCloseTo(before[index]));
+  });
+
   test("numeric width uses symbol artwork and resizes an instance without changing its definition", async () => {
     const doc = await symbolScene();
     await click(getCanvas().querySelector("[data-group]")!, [100, 100]);

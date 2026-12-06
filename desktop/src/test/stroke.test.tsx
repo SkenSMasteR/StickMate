@@ -2,10 +2,11 @@ import { describe, expect, test } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import StrokeFields from "@/editor/StrokeFields";
+import { LayerContent } from "@/editor/Canvas";
 import { I18nProvider } from "@/i18n";
-import { gradientBox, gradientPlacement, shapeBounds } from "@/lib/document";
-import type { Shape, StrokeStyle } from "@/lib/document";
-import { editableStroke, insertWidthMarker, mixStrokeStyle, nativeStroke, replaceWidthMarker, strokeData, strokeFrame, strokeNearest, strokeOutline } from "@/lib/stroke";
+import { applyAffine, composeAffine, gradientBox, gradientPlacement, identityTransform, shapeBounds } from "@/lib/document";
+import type { Affine, EvalLayer, Shape, StrokeStyle } from "@/lib/document";
+import { editableStroke, insertWidthMarker, mixStrokeStyle, nativeStroke, replaceWidthMarker, strokeData, strokeFrame, strokeNearest, strokeOutline, strokePlacement } from "@/lib/stroke";
 import { transformShape } from "./backend";
 
 function style(patch: Partial<StrokeStyle> = {}): StrokeStyle {
@@ -17,6 +18,73 @@ function path(strokeStyle = style()): Extract<Shape, {kind:"Path"}> {
 }
 
 describe("stroke profiles", () => {
+  test("SVG compensates parented stroke widths while leaving editable fills in local coordinates", () => {
+    const shape = path();
+    const layer: EvalLayer = { id: "art", folder: false, opacity: 1, blend: "normal", effects: [], mask: null,
+      shapes: [shape], children: [], transform: { ...identityTransform, x: 20, y: 50, scale: 3 },
+      parentMatrix: { a: 2, b: 0.5, c: -0.25, d: 1, e: 10, f: 5 } };
+    const { container } = render(<svg><LayerContent evaluated={layer} transform={layer.transform} interactive={false}
+      cursor="default" selected={[]} onDown={() => undefined} /></svg>);
+    const stroke = container.querySelector('[data-native-stroke="none"]')!;
+    const values = stroke.getAttribute("transform")!.match(/-?\d+(?:\.\d+)?(?:e[-+]?\d+)?/gi)!.map(Number);
+    const inverse: Affine = { a: values[0], b: values[1], c: values[2], d: values[3], e: values[4], f: values[5] };
+    const placement = composeAffine(layer.parentMatrix!, { a: 3, b: 0, c: 0, d: 3, e: 20, f: 50 });
+    const result = composeAffine(placement, inverse);
+    [result.a, result.b, result.c, result.d, result.e, result.f].forEach((value, index) => expect(value).toBeCloseTo([1, 0, 0, 1, 0, 0][index]));
+    expect(stroke.getAttribute("stroke-width")).toBe("20");
+    expect(stroke.previousElementSibling?.getAttribute("d")).toContain("100");
+    expect(shape.nodes[1].point).toEqual({ x: 100, y: 0 });
+  });
+
+  test("shrinking a stroke mask keeps its full non-scaling painted bounds", () => {
+    const layer: EvalLayer = { id: "art", folder: false, opacity: 1, blend: "normal", effects: [], children: [], shapes: [], transform: identityTransform,
+      mask: { shapes: [path()], transform: { ...identityTransform, x: 20, y: 50, scale: 0.25 } } };
+    const { container } = render(<svg><LayerContent evaluated={layer} transform={layer.transform} interactive={false}
+      cursor="default" selected={[]} onDown={() => undefined} /></svg>);
+    const mask = container.querySelector("mask")!;
+    expect(Number(mask.getAttribute("y"))).toBeLessThanOrEqual(40);
+    expect(Number(mask.getAttribute("height"))).toBeGreaterThanOrEqual(20);
+  });
+
+  test("layer transforms move non-scaling paths without changing their painted width", () => {
+    const shape = path();
+    const before = JSON.stringify(shape);
+    for (const scale of [0.25, 3, 20]) {
+      const matrix = { a: scale, b: 0, c: 0, d: scale, e: 20, f: 50 };
+      const placed = strokePlacement(shape, matrix);
+      const points = strokeOutline(placed.shape).flat().map(point => applyAffine(matrix, applyAffine(placed.matrix!, point)));
+      const ys = points.map(point => point.y);
+      expect(Math.min(...ys)).toBeCloseTo(40);
+      expect(Math.max(...ys)).toBeCloseTo(60);
+      expect(nativeStroke(placed.shape)!.nodes[1].point.x).toBe(100 * scale + 20);
+    }
+    expect(JSON.stringify(shape)).toBe(before);
+  });
+
+  test("reflected and skewed layers retain asymmetric non-scaling widths", () => {
+    const shape = path(style({ widths: [0, 1].map(position => ({ position, left: 1, right: 0.25, corner: false })) }));
+    const matrix = { a: -2, b: 0, c: 0.5, d: 3, e: 200, f: 40 };
+    const placed = strokePlacement(shape, matrix);
+    const points = strokeOutline(placed.shape).flat().map(point => applyAffine(matrix, applyAffine(placed.matrix!, point)));
+    expect(Math.min(...points.map(point => point.y))).toBeCloseTo(35);
+    expect(Math.max(...points.map(point => point.y))).toBeCloseTo(60);
+    expect(Math.min(...points.map(point => point.x))).toBeCloseTo(0);
+    expect(Math.max(...points.map(point => point.x))).toBeCloseTo(200);
+  });
+
+  test("stroke placement preserves normal strokes and stays finite for collapsed layers", () => {
+    const normal = path(style({ scaleMode: "normal" }));
+    expect(strokePlacement(normal, { a: 3, b: 0, c: 0, d: 3, e: 20, f: 50 }).shape).toBe(normal);
+    const shape = path();
+    expect(strokePlacement(shape).shape).toBe(shape);
+    expect(strokePlacement(shape, { a: 0, b: 0, c: 0, d: 0, e: 20, f: 50 }).matrix).toBeNull();
+    const matrix = { a: 2, b: 0, c: 0, d: 3, e: 10, f: 0 };
+    const first = strokePlacement(shape, matrix);
+    matrix.e = 30;
+    expect(first.shape.nodes[0].point.x).toBe(10);
+    expect(strokePlacement(shape, matrix).shape.nodes[0].point.x).toBe(30);
+  });
+
   test("native uniform strokes preserve source curves under affine transforms", () => {
     const original = path(style({ scaleMode: "normal" }));
     original.nodes[0].handle_out = { x: 20, y: -30 };

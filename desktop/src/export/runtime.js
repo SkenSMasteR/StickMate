@@ -128,6 +128,21 @@
   }
 
   const nativeStrokeCache = new WeakMap();
+  const strokePlacementCache = new WeakMap();
+
+  function strokePlacement(shape, matrix) {
+    if (!matrix || shape.strokeStyle?.scaleMode !== "none" ||
+      matrix.a === 1 && matrix.b === 0 && matrix.c === 0 && matrix.d === 1) return { shape, matrix: null };
+    const determinant = matrix.a * matrix.d - matrix.b * matrix.c;
+    if (!Number.isFinite(determinant) || Math.abs(determinant) < 1e-12) return { shape, matrix: null };
+    const cached = strokePlacementCache.get(shape);
+    if (cached && ["a", "b", "c", "d", "e", "f"].every(key => cached.source[key] === matrix[key])) return cached.value;
+    const inverse = { a: matrix.d / determinant, b: -matrix.b / determinant, c: -matrix.c / determinant, d: matrix.a / determinant,
+      e: (matrix.c * matrix.f - matrix.d * matrix.e) / determinant, f: (matrix.b * matrix.e - matrix.a * matrix.f) / determinant };
+    const value = { shape: transformShape(shape, matrix, 1, 1, 0), matrix: inverse };
+    strokePlacementCache.set(shape, { source: { ...matrix }, value });
+    return value;
+  }
 
   function nativeStroke(shape) {
     if (nativeStrokeCache.has(shape)) return nativeStrokeCache.get(shape);
@@ -1936,6 +1951,9 @@
   }
 
   function devicePaintBounds(shape, matrix, ctx, stageScale, includeFilters = true) {
+    if (shape.kind === "Path" && shape.strokeStyle?.scaleMode === "none") {
+      return paintBounds({ ...transformShape(shape, matrix, 1, 1, 0), width: shape.width * stageScale }, ctx);
+    }
     if (shape.kind === "Group") {
       const bounds = unionPaintBounds(shape.children.map((child) => devicePaintBounds(child, matrix, ctx, stageScale)));
       if (!bounds || !includeFilters) return bounds;
@@ -2166,9 +2184,18 @@
       }
       if (shape.strokeStyle) {
         if (shape.stroke !== "none" && shape.width > 0) {
-          const native = outlineOnly ? null : nativeStroke(shape);
+          const frame = shape.strokeStyle.scaleMode === "none" ? ctx.getTransform() : null;
+          const placement = frame ? { a: frame.a / stageScale, b: frame.b / stageScale, c: frame.c / stageScale,
+            d: frame.d / stageScale, e: frame.e / stageScale, f: frame.f / stageScale } : null;
+          const placed = placement ? strokePlacement(shape, placement) : null;
+          const strokeShape = placed?.shape || shape;
+          const native = outlineOnly ? null : nativeStroke(strokeShape);
+          if (native || placed?.matrix) ctx.save();
+          if (placed?.matrix) {
+            const m = placed.matrix;
+            ctx.transform(m.a, m.b, m.c, m.d, m.e, m.f);
+          }
           if (native) {
-            ctx.save();
             if (native.matrix) {
               const m = native.matrix;
               ctx.transform(m.a,m.b,m.c,m.d,m.e,m.f);
@@ -2183,12 +2210,13 @@
           }
           ctx.fillStyle = ink(shape.stroke);
           ctx.beginPath();
-          for (const polygon of strokeOutline(shape)) {
+          for (const polygon of strokeOutline(strokeShape)) {
             ctx.moveTo(polygon[0].x, polygon[0].y);
             for (let i = 1; i < polygon.length; i++) ctx.lineTo(polygon[i].x, polygon[i].y);
             ctx.closePath();
           }
           ctx.fill("nonzero");
+          if (placed?.matrix) ctx.restore();
         }
       } else ctx.stroke();
       return;
@@ -2692,7 +2720,7 @@
     return player;
   }
 
-  const api = { load, audioPlan, createAudio, layerParentMatrix, strokeOutline, nativeStroke, strokeWidthAt, mixStrokeStyle, strokeFrame, strokeNearest, polygonVertices, gradientGeometry };
+  const api = { load, audioPlan, createAudio, layerParentMatrix, strokeOutline, nativeStroke, strokePlacement, bakeShape, strokeWidthAt, mixStrokeStyle, strokeFrame, strokeNearest, polygonVertices, gradientGeometry };
   root.StickMate = api;
   if (typeof module === "object" && module.exports) {
     module.exports = api;
