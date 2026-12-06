@@ -117,6 +117,51 @@ describe("evaluated frame buffer", () => {
     expect(buffer.read(12, 23)).toHaveLength(12);
   });
 
+  it("shares partial prefetches and waits for every missing frame", async () => {
+    const completions: Array<(value: EvalFrame[]) => void> = [];
+    const evaluate = vi.fn(() => new Promise<EvalFrame[]>(done => { completions.push(done); }));
+    const buffer = new FrameBuffer(evaluate);
+    const prefetch = buffer.load(10, 16);
+    let ready = false;
+    const foreground = buffer.load(10, 21).then(() => { ready = true; });
+    expect(evaluate.mock.calls).toEqual([[10, 16], [17, 21]]);
+    completions[1](frames(17, 21));
+    await Promise.resolve();
+    expect(ready).toBe(false);
+    completions[0](frames(10, 16));
+    await Promise.all([prefetch, foreground]);
+    expect(buffer.read(10, 21)).toHaveLength(12);
+  });
+
+  it("evaluates only the holes between cached and pending frames", async () => {
+    let complete!: (value: EvalFrame[]) => void;
+    const evaluate = vi.fn(async (start: number, end: number) => frames(start, end));
+    const buffer = new FrameBuffer(evaluate);
+    await buffer.load(14, 16);
+    evaluate.mockImplementationOnce(() => new Promise(done => { complete = done; }));
+    const prefetch = buffer.load(19, 21);
+    const foreground = buffer.load(10, 23);
+    expect(evaluate.mock.calls).toEqual([[14, 16], [19, 21], [10, 13], [17, 18], [22, 23]]);
+    complete(frames(19, 21));
+    await Promise.all([prefetch, foreground]);
+    expect(buffer.read(10, 23)).toHaveLength(14);
+  });
+
+  it("retries a failed shared range without reevaluating successful frames", async () => {
+    let fail!: (reason: Error) => void;
+    const evaluate = vi.fn(async (start: number, end: number) => frames(start, end));
+    evaluate.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const buffer = new FrameBuffer(evaluate);
+    const prefetch = buffer.load(10, 16);
+    const foreground = buffer.load(10, 21);
+    const settled = Promise.allSettled([prefetch, foreground]);
+    fail(new Error("busy"));
+    expect((await settled).map(result => result.status)).toEqual(["rejected", "rejected"]);
+    await buffer.load(10, 21);
+    expect(evaluate.mock.calls).toEqual([[10, 16], [17, 21], [10, 16]]);
+    expect(buffer.read(10, 21)).toHaveLength(12);
+  });
+
   it("evicts distant frames and retries failed requests", async () => {
     const evaluate = vi.fn(async (start: number, end: number) => frames(start, end));
     const buffer = new FrameBuffer(evaluate);

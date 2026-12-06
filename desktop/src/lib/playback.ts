@@ -58,24 +58,29 @@ export class PlaybackClock {
 
 export class FrameBuffer {
   private frames = new Map<number, EvalFrame>();
-  private requests = new Map<string, Promise<void>>();
+  private requests = new Map<number, Promise<void>>();
   private ranges: FrameRange[] = [{ start: 0, end: Infinity }];
 
   constructor(private evaluate: (start: number, end: number) => Promise<EvalFrame[]>) {}
 
   async load(start: number, end: number): Promise<void> {
-    while (start <= end && this.frames.has(start)) start++;
-    while (end >= start && this.frames.has(end)) end--;
-    if (start > end) return;
-    const key = `${start}:${end}`;
-    let request = this.requests.get(key);
-    if (!request) {
-      request = this.evaluate(start, end).then((frames) => {
+    const pending = new Set<Promise<void>>();
+    while (start <= end) {
+      if (this.frames.has(start)) { start++; continue; }
+      const existing = this.requests.get(start);
+      if (existing) { pending.add(existing); start++; continue; }
+      const from = start++;
+      while (start <= end && !this.frames.has(start) && !this.requests.has(start)) start++;
+      const to = start - 1;
+      const request = this.evaluate(from, to).then((frames) => {
         for (const frame of frames) if (this.contains(frame.frame)) this.frames.set(frame.frame, frame);
-      }).finally(() => { this.requests.delete(key); });
-      this.requests.set(key, request);
+      }).finally(() => {
+        for (let frame = from; frame <= to; frame++) this.requests.delete(frame);
+      });
+      for (let frame = from; frame <= to; frame++) this.requests.set(frame, request);
+      pending.add(request);
     }
-    await request;
+    await Promise.all(pending);
   }
 
   read(start = 0, end = Infinity): EvalFrame[] {
