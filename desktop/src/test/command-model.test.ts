@@ -203,6 +203,7 @@ describe("command model", () => {
       "layer.opacity",
       "layer.blend",
       "layer.mask",
+      "layer.guide",
       "scene.select",
       "scene.rename",
       "scene.move",
@@ -216,7 +217,7 @@ describe("command model", () => {
     ]) {
       expect(ids, id).toContain(id);
     }
-    expect(commands.length).toBe(118);
+    expect(commands.length).toBe(119);
     expect(commands.find((item) => item.id === "project.importAnimate")?.disabled).toBe(false);
     expect(commands.find((item) => item.id === "project.exportAnimate")?.disabled).toBe(false);
     for (const command of commands) {

@@ -34,6 +34,7 @@ import {
   docDuplicateScene,
   docErase,
   docEvaluate,
+  docSetLayerGuide,
   docMeasureShapes,
   docFlipShapes,
   docGet,
@@ -364,6 +365,7 @@ export interface Actions {
       masked?: boolean;
     }
   ) => void;
+  setLayerGuide: (layerId: string, guide: boolean) => void;
   moveLayer: (layerId: string, index: number, parentId?: string | null) => void;
   removeLayer: (layerId: string) => void;
   duplicateLayer: (layerId: string) => void;
@@ -621,7 +623,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       entry.docId === doc.id && acceptedInk.current.has(entry)
     ));
     if (evaluationBuffer.current?.doc !== doc || evaluationBuffer.current.sceneId !== scene.id) {
-      evaluationBuffer.current = { doc, sceneId: scene.id, buffer: new FrameBuffer((from, to) => docEvaluate(doc.id, scene.id, from, to)) };
+      evaluationBuffer.current = { doc, sceneId: scene.id, buffer: new FrameBuffer((from, to) => docEvaluate(doc.id, scene.id, from, to, true)) };
     }
     const buffer = evaluationBuffer.current.buffer;
     const retained = playback?.retained ?? [{ start, end }];
@@ -1286,6 +1288,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       edit((d, s) => docSetLayer(d.id, s.id, layerId, { name })),
     setLayerFlags: (layerId, patch) =>
       edit((d, s) => docSetLayer(d.id, s.id, layerId, patch)),
+    setLayerGuide: (layerId, guide) =>
+      edit((d, s) => docSetLayerGuide(d.id, s.id, layerId, guide)),
     moveLayer: (layerId, index, parentId) =>
       edit((d, s) => docMoveLayer(d.id, s.id, layerId, index, parentId ?? null)),
     removeLayer: (layerId) => {

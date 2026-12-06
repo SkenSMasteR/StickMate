@@ -2290,7 +2290,7 @@ fn validate_layer_masks(layers: &mut [Layer]) {
     for index in 1..layers.len() {
         let provider = mask_provider(layers, index);
         let provider_clipped = provider.is_none();
-        if layers[index].folder || layers[index].masked && provider_clipped {
+        if layers[index].folder || layers[index].guide || layers[index].masked && provider_clipped {
             layers[index].masked = false;
         }
     }
@@ -2303,8 +2303,10 @@ fn validate_layer_masks(layers: &mut [Layer]) {
 }
 
 fn mask_provider(layers: &[Layer], index: usize) -> Option<&Layer> {
-    let provider = layers[..index].iter().rev().find(|layer| !layer.masked)?;
-    (!provider.folder && (provider.mask_provider || !layers[index - 1].masked)).then_some(provider)
+    if layers[index].guide { return None; }
+    let previous = layers[..index].iter().rev().find(|layer| !layer.guide)?;
+    let provider = layers[..index].iter().rev().find(|layer| !layer.masked && !layer.guide)?;
+    (!provider.folder && (provider.mask_provider || !previous.masked)).then_some(provider)
 }
 
 pub(crate) fn validate_timeline_layers(layers: &mut Vec<Layer>) -> Result<(), String> {
@@ -2388,16 +2390,19 @@ fn set_layer_mask(
     for index in 0..layers.len() {
         if layers[index].id == layer_id {
             if masked {
+                if layers[index].guide { return Err("guide layers cannot be clipped".to_string()); }
                 if layers[index].folder {
                     return Err("folders cannot be clipped".to_string());
                 }
                 if index == 0 {
                     return Err("the top layer cannot be clipped".to_string());
                 }
-                if layers[index - 1].masked && mask_provider(layers, index).is_none() {
+                let previous = layers[..index].iter().rev().find(|layer| !layer.guide)
+                    .ok_or("clipping needs a published layer above")?;
+                if previous.masked && mask_provider(layers, index).is_none() {
                     return Err("a mask layer cannot itself be clipped".to_string());
                 }
-                if layers[index - 1].folder {
+                if previous.folder {
                     return Err("clipping needs a layer directly above".to_string());
                 }
             }
@@ -2568,16 +2573,18 @@ impl Document {
     }
 
     pub fn evaluate(&self, scene_id: &str, frame: u32) -> Result<EvalFrame, String> {
+        self.evaluate_with_guides(scene_id, frame, false)
+    }
+
+    fn evaluate_with_guides(&self, scene_id: &str, frame: u32, include_guides: bool) -> Result<EvalFrame, String> {
         let layers = self.timeline_layers(scene_id)?;
-        Ok(EvalFrame {
-            frame,
-            layers: evaluate_layers(
-                layers,
-                frame,
-                &self.symbols,
-                &mut Placements::default(),
-            ),
-        })
+        let mut book = Placements::default();
+        let evaluated = if include_guides {
+            evaluate_layers_in(layers, frame, &self.symbols, &mut book, &mut LayerParents::new(layers, frame), true)
+        } else {
+            evaluate_layers(layers, frame, &self.symbols, &mut book)
+        };
+        Ok(EvalFrame { frame, layers: evaluated })
     }
 }
 
@@ -2653,20 +2660,20 @@ fn evaluate_layers(
     symbols: &[Symbol],
     book: &mut Placements,
 ) -> Vec<EvalLayer> {
-    evaluate_layers_in(layers, frame, symbols, book, &mut LayerParents::new(layers, frame))
+    evaluate_layers_in(layers, frame, symbols, book, &mut LayerParents::new(layers, frame), false)
 }
 
-fn evaluate_layers_in(layers: &[Layer], frame: u32, symbols: &[Symbol], book: &mut Placements, parents: &mut LayerParents<'_>) -> Vec<EvalLayer> {
+fn evaluate_layers_in(layers: &[Layer], frame: u32, symbols: &[Symbol], book: &mut Placements, parents: &mut LayerParents<'_>, include_guides: bool) -> Vec<EvalLayer> {
     let mut evaluated = Vec::new();
     for (position, layer) in layers.iter().enumerate() {
-        if layer.mask_provider || layer.guide { continue; }
+        if layer.mask_provider || layer.guide && !include_guides { continue; }
         let mut item = if layer.folder {
-            match evaluate_folder(layer, frame, symbols, book, parents) {
+            match evaluate_folder(layer, frame, symbols, book, parents, include_guides) {
                 Some(item) => item,
                 None => continue,
             }
         } else {
-            match evaluate_layer(layer, frame) {
+            match layer.visible.then(|| evaluate_layer_content(layer, frame)).flatten() {
                 Some(item) => item,
                 None => continue,
             }
@@ -2695,17 +2702,19 @@ fn evaluate_folder(
     symbols: &[Symbol],
     book: &mut Placements,
     parents: &mut LayerParents<'_>,
+    include_guides: bool,
 ) -> Option<EvalLayer> {
     if !folder.visible {
         return None;
     }
-    let children = evaluate_layers_in(&folder.children, frame, symbols, book, parents);
+    let children = evaluate_layers_in(&folder.children, frame, symbols, book, parents, include_guides);
     if children.is_empty() {
         return None;
     }
     Some(EvalLayer {
         parent_matrix: None,
         id: folder.id.clone(),
+        guide: false,
         folder: true,
         opacity: folder.opacity.clamp(0.0, 1.0),
         blend: folder.blend,
@@ -2719,6 +2728,8 @@ fn evaluate_folder(
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EvalLayer {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guide: bool,
     #[serde(rename = "parentMatrix", skip_serializing_if = "Option::is_none")]
     pub parent_matrix: Option<Affine>,
     pub id: String,
@@ -3263,6 +3274,7 @@ fn evaluate_layer_content(layer: &Layer, frame: u32) -> Option<EvalLayer> {
     Some(EvalLayer {
         parent_matrix: None,
         id: layer.id.clone(),
+        guide: layer.guide,
         folder: false,
         opacity: (layer.opacity * transform.opacity).clamp(0.0, 1.0),
         blend: layer.blend,
@@ -4093,6 +4105,34 @@ impl DocStore {
             if let Some(effects) = effects {
                 layer.effects = effects.iter().map(Effect::sanitized).collect();
             }
+            validate_timeline_layers(layers)
+        })
+    }
+
+    pub fn set_layer_guide(&self, id: &str, scene_id: &str, layer_id: &str, guide: bool) -> Result<Document, String> {
+        self.edit_named(id, "layer_guide", |doc| {
+            let layers = doc.timeline_layers_mut(scene_id)?;
+            fn bindings(layers: &[Layer], out: &mut HashMap<String, String>) {
+                for (index, layer) in layers.iter().enumerate() {
+                    if layer.masked {
+                        if let Some(provider) = mask_provider(layers, index) { out.insert(layer.id.clone(), provider.id.clone()); }
+                    }
+                    bindings(&layer.children, out);
+                }
+            }
+            fn release_changed_masks(layers: &mut [Layer], previous: &HashMap<String, String>) {
+                let affected = (0..layers.len()).filter(|index| layers[*index].masked &&
+                    previous.get(&layers[*index].id).map(String::as_str) != mask_provider(layers, *index).map(|provider| provider.id.as_str())).collect::<Vec<_>>();
+                for index in affected { layers[index].masked = false; }
+                for layer in layers { release_changed_masks(&mut layer.children, previous); }
+            }
+            let mut previous = HashMap::new();
+            bindings(layers, &mut previous);
+            let (layer, _) = find_layer_mut(layers, layer_id).ok_or("unknown layer")?;
+            if layer.folder { return Err("folders cannot be guide layers".into()); }
+            layer.guide = guide;
+            if guide { layer.masked = false; layer.mask_provider = false; }
+            release_changed_masks(layers, &previous);
             validate_timeline_layers(layers)
         })
     }
@@ -5253,13 +5293,17 @@ impl DocStore {
         start_frame: u32,
         end_frame: u32,
     ) -> Result<Vec<EvalFrame>, String> {
+        self.evaluate_range_with_guides(id, scene_id, start_frame, end_frame, false)
+    }
+
+    fn evaluate_range_with_guides(&self, id: &str, scene_id: &str, start_frame: u32, end_frame: u32, include_guides: bool) -> Result<Vec<EvalFrame>, String> {
         if end_frame < start_frame || end_frame - start_frame > 600 {
             return Err("frame range is invalid".to_string());
         }
         let docs = self.docs.lock().map_err(locked)?;
         let state = docs.get(id).ok_or_else(|| "unknown document".to_string())?;
         (start_frame..=end_frame)
-            .map(|frame| state.doc.evaluate(scene_id, frame))
+            .map(|frame| state.doc.evaluate_with_guides(scene_id, frame, include_guides))
             .collect()
     }
 }
@@ -5459,6 +5503,11 @@ pub fn doc_set_layer(
     store.set_layer(
         &id, &scene_id, &layer_id, name, visible, locked, opacity, blend, effects, mask,
     )
+}
+
+#[tauri::command]
+pub fn doc_set_layer_guide(store: State<'_, DocStore>, id: String, scene_id: String, layer_id: String, guide: bool) -> Result<Document, String> {
+    store.set_layer_guide(&id, &scene_id, &layer_id, guide)
 }
 
 #[tauri::command]
@@ -5843,8 +5892,9 @@ pub fn doc_evaluate(
     scene_id: String,
     start_frame: u32,
     end_frame: u32,
+    include_guides: Option<bool>,
 ) -> Result<Vec<EvalFrame>, String> {
-    store.evaluate_range(&id, &scene_id, start_frame, end_frame)
+    store.evaluate_range_with_guides(&id, &scene_id, start_frame, end_frame, include_guides.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -5952,6 +6002,115 @@ mod tests {
         assert_eq!(fixture.doc.scenes[0].length(), 1);
         assert_eq!(fixture.target(&fixture.doc).keys.len(), 1);
         assert_eq!(fixture.store.list().expect("list").len(), 1);
+    }
+
+    #[test]
+    fn guide_layers_are_editable_preview_only_and_undoable() {
+        let fixture = Fixture::new("guide-layer");
+        let id = &fixture.doc.id;
+        fixture.store.draw(id, &fixture.scene, &fixture.layer, 0, stroke(10.0)).unwrap();
+        let doc = fixture.store.set_layer_guide(id, &fixture.scene, &fixture.layer, true).unwrap();
+        assert!(doc.scenes[0].layers[0].guide);
+        assert!(doc.evaluate(&fixture.scene, 0).unwrap().layers.is_empty());
+        let preview = fixture.store.evaluate_range_with_guides(id, &fixture.scene, 0, 0, true).unwrap();
+        assert!(preview[0].layers[0].guide);
+        assert_eq!(preview[0].layers[0].shapes, vec![stroke(10.0)]);
+        let restored: Document = serde_json::from_slice(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(restored.scenes[0].layers[0].guide);
+        let doc = fixture.store.undo(id).unwrap();
+        assert!(!doc.scenes[0].layers[0].guide);
+        assert_eq!(doc.evaluate(&fixture.scene, 0).unwrap().layers.len(), 1);
+        assert!(fixture.store.redo(id).unwrap().scenes[0].layers[0].guide);
+    }
+
+    #[test]
+    fn guides_cannot_be_clipped_and_folders_cannot_become_guides() {
+        let fixture = Fixture::new("guide-constraints");
+        let id = &fixture.doc.id;
+        fixture.store.set_layer_guide(id, &fixture.scene, &fixture.layer, true).unwrap();
+        assert_eq!(fixture.store.set_layer(id, &fixture.scene, &fixture.layer, None, None, None, None, None, None, Some(true)).unwrap_err(), "guide layers cannot be clipped");
+        let mut folder = Layer::new_folder("References".into());
+        folder.children.push(Layer::new("Reference".into()));
+        let folder_id = folder.id.clone();
+        let before = fixture.store.edit_named(id, "setup", |doc| {
+            doc.scenes[0].layers.push(folder);
+            Ok(())
+        }).unwrap();
+        assert_eq!(fixture.store.set_layer_guide(id, &fixture.scene, &folder_id, true).unwrap_err(), "folders cannot be guide layers");
+        assert_eq!(fixture.store.get(id).unwrap(), before);
+    }
+
+    #[test]
+    fn guide_visibility_and_folder_visibility_are_respected_in_preview() {
+        let fixture = Fixture::new("guide-visibility");
+        let mut doc = fixture.doc.clone();
+        let mut guide = Layer::new("Reference".into());
+        guide.guide = true;
+        guide.keys[0].shapes = vec![stroke(10.0)];
+        let mut folder = Layer::new_folder("References".into());
+        folder.children = vec![guide];
+        doc.scenes[0].layers = vec![folder];
+        assert_eq!(doc.evaluate_with_guides(&fixture.scene, 0, true).unwrap().layers[0].children.len(), 1);
+        doc.scenes[0].layers[0].children[0].visible = false;
+        assert!(doc.evaluate_with_guides(&fixture.scene, 0, true).unwrap().layers.is_empty());
+        doc.scenes[0].layers[0].children[0].visible = true;
+        doc.scenes[0].layers[0].visible = false;
+        assert!(doc.evaluate_with_guides(&fixture.scene, 0, true).unwrap().layers.is_empty());
+    }
+
+    #[test]
+    fn symbol_guide_artwork_stays_out_of_instances_even_in_editor_preview() {
+        let fixture = Fixture::new("symbol-guides");
+        let mut doc = fixture.doc.clone();
+        let mut guide = Layer::new("Reference".into());
+        guide.guide = true;
+        guide.keys[0].shapes = vec![stroke(1000.0)];
+        let mut art = Layer::new("Art".into());
+        art.keys[0].shapes = vec![stroke(10.0)];
+        doc.symbols.push(Symbol { id: "rig".into(), name: "Rig".into(), kind: SymbolKind::Graphic, layers: vec![guide, art] });
+        doc.scenes[0].layers[0].keys[0].shapes = vec![placed("rig", LoopMode::Loop, 0, true)];
+        let frame = doc.evaluate_with_guides(&fixture.scene, 0, true).unwrap();
+        let bounds = shape_bounds(&frame.layers[0].shapes[0]);
+        assert_eq!((bounds.x, bounds.w), (9.0, 2.0));
+        assert_eq!(doc.evaluate_with_guides("symbol:rig", 0, true).unwrap().layers.len(), 2);
+        assert_eq!(doc.evaluate("symbol:rig", 0).unwrap().layers.len(), 1);
+    }
+
+    #[test]
+    fn guide_layers_do_not_interrupt_masks_and_mask_conversion_releases_dependents() {
+        let fixture = Fixture::new("guide-masks");
+        let mut mask = Layer::new("Mask".into());
+        mask.mask_provider = true;
+        mask.keys[0].shapes = vec![stroke(10.0)];
+        let mask_id = mask.id.clone();
+        let mut guide = Layer::new("Guide".into());
+        guide.guide = true;
+        guide.keys[0].shapes = vec![stroke(100.0)];
+        let guide_id = guide.id.clone();
+        let mut child = Layer::new("Art".into());
+        child.masked = true;
+        child.keys[0].shapes = vec![stroke(10.0)];
+        fixture.store.edit_named(&fixture.doc.id, "setup", |doc| {
+            doc.scenes[0].layers = vec![mask, guide, child];
+            Ok(())
+        }).unwrap();
+        let doc = fixture.store.get(&fixture.doc.id).unwrap();
+        let frame = doc.evaluate(&fixture.scene, 0).unwrap();
+        assert_eq!(frame.layers.len(), 1);
+        assert!(frame.layers[0].mask.is_some());
+        let (xml, members) = crate::xfl::export_package(&doc);
+        let restored = crate::xfl_read::parse(&xml, "Restored", &members).unwrap().doc;
+        assert!(restored.evaluate(&restored.scenes[0].id, 0).unwrap().layers[0].mask.is_some());
+        let normal = fixture.store.set_layer_guide(&doc.id, &fixture.scene, &guide_id, false).unwrap();
+        assert!(!normal.scenes[0].layers[2].masked);
+        let doc = fixture.store.undo(&doc.id).unwrap();
+        assert!(doc.scenes[0].layers[1].guide);
+        assert!(doc.scenes[0].layers[2].masked);
+        let doc = fixture.store.set_layer_guide(&doc.id, &fixture.scene, &mask_id, true).unwrap();
+        assert!(!doc.scenes[0].layers[2].masked);
+        assert!(doc.evaluate(&fixture.scene, 0).unwrap().layers[0].mask.is_none());
+        let doc = fixture.store.undo(&doc.id).unwrap();
+        assert!(doc.scenes[0].layers[2].masked);
     }
 
     #[test]

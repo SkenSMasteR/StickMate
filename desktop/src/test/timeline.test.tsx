@@ -572,7 +572,7 @@ describe("loop range", () => {
       await press("space");
       await flush();
       expect(frameValue()).toBe("1");
-      expect(evaluate).toHaveBeenCalledWith(doc.id, doc.scenes[0].id, 12, 23);
+      expect(evaluate).toHaveBeenCalledWith(doc.id, doc.scenes[0].id, 12, 23, true);
       for (let i = 0; i < 12; i++) {
         await act(async () => { vi.advanceTimersByTime(1000 / 24); });
         await flush();
@@ -622,7 +622,7 @@ describe("loop range", () => {
       await press("space");
       await flush();
       expect(frameValue()).toBe("51");
-      expect(evaluate).toHaveBeenCalledWith(doc.id, doc.scenes[0].id, 2, 13);
+      expect(evaluate).toHaveBeenCalledWith(doc.id, doc.scenes[0].id, 2, 13, true);
       for (let i = 0; i < 5; i++) {
         await act(async () => { vi.advanceTimersByTime(1000 / 24); });
         await flush();

@@ -1405,11 +1405,14 @@
   }
 
   function maskProvider(layers, position) {
-    if (position === 0) return undefined;
-    let at = position - 1;
-    while (at >= 0 && layers[at].masked) at -= 1;
+    if (position === 0 || layers[position].guide) return undefined;
+    let previous = position - 1;
+    while (previous >= 0 && layers[previous].guide) previous -= 1;
+    if (previous < 0) return undefined;
+    let at = previous;
+    while (at >= 0 && (layers[at].masked || layers[at].guide)) at -= 1;
     const provider = layers[at];
-    return provider && !provider.folder && (provider.maskProvider || !layers[position - 1].masked) ? provider : undefined;
+    return provider && !provider.folder && (provider.maskProvider || !layers[previous].masked) ? provider : undefined;
   }
 
   function layerParents(layers, frame) {

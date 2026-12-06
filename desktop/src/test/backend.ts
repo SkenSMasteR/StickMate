@@ -118,7 +118,7 @@ function maskFrom(
 function validateLayerMasks(layers: Layer[]): void {
   for (let index = 1; index < layers.length; index += 1) {
     const clipped = !maskProvider(layers, index);
-    if (layers[index].folder || (layers[index].masked && clipped)) {
+    if (layers[index].folder || layers[index].guide || (layers[index].masked && clipped)) {
       layers[index].masked = false;
     }
   }
@@ -1152,10 +1152,13 @@ function setLayerMask(layers: Layer[], layerId: string, masked: boolean): void {
         if (index === 0) {
           throw new Error("the top layer cannot be clipped");
         }
-        if (layers[index - 1].masked && !maskProvider(layers, index)) {
+        if (layers[index].guide) throw new Error("guide layers cannot be clipped");
+        const previous = layers.slice(0, index).reverse().find(layer => !layer.guide);
+        if (!previous) throw new Error("clipping needs a published layer above");
+        if (previous.masked && !maskProvider(layers, index)) {
           throw new Error("a mask layer cannot itself be clipped");
         }
-        if (layers[index - 1].folder) {
+        if (previous.folder) {
           throw new Error("clipping needs a layer directly above");
         }
       }
@@ -1862,11 +1865,10 @@ function symbolShapes(
 }
 
 function maskProvider(layers: Layer[], position: number): Layer | undefined {
-  if (position === 0) return undefined;
-  let at = position - 1;
-  while (at >= 0 && layers[at].masked) at -= 1;
-  const provider = layers[at];
-  return provider && !provider.folder && (provider.maskProvider || !layers[position - 1].masked) ? provider : undefined;
+  if (position === 0 || layers[position].guide) return undefined;
+  const previous = layers.slice(0, position).reverse().find(layer => !layer.guide);
+  const provider = layers.slice(0, position).reverse().find(layer => !layer.masked && !layer.guide);
+  return provider && !provider.folder && (provider.maskProvider || !previous?.masked) ? provider : undefined;
 }
 
 function parentOf(layer: Layer, frame: number, roots: Layer[]): Affine | null {
@@ -1964,12 +1966,13 @@ function evaluateFolder(
   frame: number,
   symbols: SymbolDef[],
   book: Map<string, Shape[]>,
-  roots: Layer[]
+  roots: Layer[],
+  includeGuides = false
 ): EvalLayer | null {
   if (!folder.visible) {
     return null;
   }
-  const children = evaluateLayers(folder.children, frame, symbols, book, roots);
+  const children = evaluateLayers(folder.children, frame, symbols, book, roots, includeGuides);
   if (children.length === 0) {
     return null;
   }
@@ -1991,17 +1994,19 @@ function evaluateLayers(
   frame: number,
   symbols: SymbolDef[] = [],
   book: Map<string, Shape[]> = new Map(),
-  roots: Layer[] = layers
+  roots: Layer[] = layers,
+  includeGuides = false
 ): EvalLayer[] {
   const evaluated: EvalLayer[] = [];
   layers.forEach((item, position) => {
-    if (item.maskProvider || item.guide) return;
+    if (item.maskProvider || item.guide && !includeGuides) return;
     const evaluatedLayer = item.folder
-      ? evaluateFolder(item, frame, symbols, book, roots)
-      : evaluateLayer(item, frame);
+      ? evaluateFolder(item, frame, symbols, book, roots, includeGuides)
+      : evaluateLayer(includeGuides && item.guide ? { ...item, guide: false } : item, frame);
     if (!evaluatedLayer) {
       return;
     }
+    if (item.guide) evaluatedLayer.guide = true;
     if (!item.folder) {
       const elapsed = Math.max(0, frame - heldFrame(item, frame));
       evaluatedLayer.shapes = expandShapes(evaluatedLayer.shapes, elapsed, symbols, book);
@@ -2331,6 +2336,28 @@ mockIPC(
           openFolderTree(target.layers, a.folderId as string);
           validateSceneMasks(target);
         });
+      case "doc_set_layer_guide":
+        return edit(a.id as string, (doc) => {
+          const target = scene(doc, a.sceneId as string);
+          const item = anyLayer(doc, a.sceneId as string, a.layerId as string);
+          if (item.folder) throw new Error("folders cannot be guide layers");
+          const guide = Boolean(a.guide);
+          const previous = new Map<string, string>();
+          const capture = (layers: Layer[]) => layers.forEach((layer, index) => {
+            const provider = layer.masked && maskProvider(layers, index);
+            if (provider) previous.set(layer.id, provider.id);
+            capture(layer.children);
+          });
+          capture(target.layers);
+          item.guide = guide;
+          if (guide) { item.masked = false; item.maskProvider = false; }
+          const release = (layers: Layer[]) => {
+            const affected = layers.map((layer, index) => layer.masked && previous.get(layer.id) !== maskProvider(layers, index)?.id);
+            layers.forEach((layer, index) => { if (affected[index]) layer.masked = false; release(layer.children); });
+          };
+          release(target.layers);
+          validateSceneMasks(target);
+        }, "layer_guide");
       case "doc_set_layer":
         return edit(a.id as string, (doc) => {
           const target = scene(doc, a.sceneId as string);
@@ -2992,7 +3019,7 @@ mockIPC(
         for (let frame = start; frame <= end; frame += 1) {
           frames.push({
             frame,
-            layers: evaluateLayers(target.layers, frame, symbols, new Map())
+            layers: evaluateLayers(target.layers, frame, symbols, new Map(), target.layers, Boolean(a.includeGuides))
           });
         }
         return frames;

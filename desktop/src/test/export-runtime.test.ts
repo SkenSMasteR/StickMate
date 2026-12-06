@@ -282,6 +282,15 @@ afterEach(() => {
 });
 
 describe("export runtime", () => {
+  test("visible guide artwork stays out of playback without interrupting a published mask", () => {
+    const guide = layer("reference", { guide: true, keys: [key(0, [{ ...rect, x: 200 }])] });
+    const mask = layer("mask", { maskProvider: true });
+    const art = layer("art", { masked: true, keys: [key(0, [{ ...rect, x: 15 }])] });
+    const { player } = mountPlayer(project({ scenes: [scene("s", [mask, guide, art])] }));
+    log = [];
+    player.seek(0);
+    expect(log.filter(call => call[1] === "rect").map(call => call.slice(2))).toEqual([[15, 20, 30, 40], [10, 20, 30, 40]]);
+  });
   test.each([1, 2])("non-scaling layer strokes retain export zoom %s", (scale) => {
     const shape: Shape = { kind: "Path", nodes: [10, 50].map(x => ({ point: { x, y: 10 }, handle_in: null, handle_out: null })),
       closed: false, fill: "none", stroke: "#000000", width: 4,

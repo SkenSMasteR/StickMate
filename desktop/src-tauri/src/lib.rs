@@ -99,6 +99,7 @@ pub fn run() {
             document::doc_add_folder,
             document::doc_remove_folder,
             document::doc_set_layer,
+            document::doc_set_layer_guide,
             document::doc_remove_layer,
             document::doc_move_layer,
             document::doc_duplicate_layer,

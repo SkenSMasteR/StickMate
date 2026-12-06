@@ -981,13 +981,13 @@ pub fn export_layers(layers: &[Layer], library: &mut Library) -> Vec<XflLayer> {
                 out.kind = "guide".to_string();
             } else if layer.folder {
                 out.kind = "folder".to_string();
-            } else if layer.mask_provider || !layer.masked && flat
-                .get(index + 1)
+            } else if layer.mask_provider || !layer.masked && flat.iter().skip(index + 1)
+                .find(|(next, _)| !next.guide)
                 .is_some_and(|(next, _)| next.masked && !next.folder)
             {
                 out.kind = "mask".to_string();
             }
-            let mask_parent = layer.masked.then(|| flat[..index].iter().rposition(|(provider, _)| !provider.masked)).flatten();
+            let mask_parent = layer.masked.then(|| flat[..index].iter().rposition(|(provider, _)| !provider.masked && !provider.guide)).flatten();
             out.parent = match mask_parent {
                 Some(at) => Some(at),
                 None => match parent {

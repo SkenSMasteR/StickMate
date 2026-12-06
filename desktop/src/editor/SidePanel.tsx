@@ -17,6 +17,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Compass,
   FolderMinus,
   FolderPlus,
   Plus,
@@ -1293,6 +1294,11 @@ export default function SidePanel() {
       )}
 
       <Section title={t("editor.properties")}>
+        {!layer.folder && <div className="flex flex-col gap-1">
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={Boolean(layer.guide)}
+            onChange={(event) => actions.setLayerGuide(layer.id, event.target.checked)} />{t("editor.guideLayer")}</label>
+          <p className="text-[10px] text-muted-foreground">{t("editor.guideLayerHelp")}</p>
+        </div>}
         <div className="flex items-center justify-between text-xs">
           <span className="truncate text-muted-foreground">{layer.name}</span>
           <span className="text-muted-foreground">
@@ -1804,6 +1810,9 @@ export default function SidePanel() {
                 {item.effects.length > 0 && (
                   <span className="shrink-0 text-xs text-muted-foreground">fx</span>
                 )}
+                {!item.folder && <button type="button" title={t("editor.guideLayer")} aria-label={t("editor.guideLayer")}
+                  aria-pressed={Boolean(item.guide)} onClick={() => actions.setLayerGuide(item.id, !item.guide)}
+                  className={cn(iconButton, item.guide && "text-sky-500")}><Compass className="h-3.5 w-3.5" /></button>}
                 {item.folder ? (
                   <button
                     type="button"
@@ -1817,7 +1826,7 @@ export default function SidePanel() {
                 ) : (
                   <button
                     type="button"
-                    disabled={row.index === 0}
+                    disabled={row.index === 0 || item.guide}
                     aria-pressed={item.masked}
                     title={t("editor.layerMask")}
                     aria-label={t("editor.layerMask")}

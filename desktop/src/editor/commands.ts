@@ -89,9 +89,11 @@ function parameterCommands(
   const layers = scene?.layers ?? [];
   const scenes = doc?.scenes ?? [];
   const tree: CommandArgOption[] = [];
+  const leafOptions: CommandArgOption[] = [];
   const walk = (items: Layer[], depth: number) => {
     for (const item of items) {
       tree.push({ value: item.id, label: `${"\u2013 ".repeat(depth)}${item.name}` });
+      if (!item.folder) leafOptions.push(tree[tree.length - 1]);
       walk(item.children, depth + 1);
     }
   };
@@ -533,6 +535,18 @@ function parameterCommands(
           masked: String(values.masked) === "on"
         }),
       !scene
+    ),
+    prompt(
+      "layer.guide",
+      t("command.layerGuide"),
+      null,
+      [
+        { ...layerArg(), options: leafOptions, initial: layer && !layer.folder ? layer.id : leafOptions[0]?.value ?? "" },
+        { name: "guide", label: t("palette.arg.layerType"), kind: "choice", initial: layer?.guide ? "on" : "off",
+          options: [{ value: "on", label: t("editor.guideLayer") }, { value: "off", label: t("editor.normalLayer") }] }
+      ],
+      (values) => actions.setLayerGuide(String(values.layer), String(values.guide) === "on"),
+      !scene || leafOptions.length === 0
     ),
     prompt(
       "scene.select",

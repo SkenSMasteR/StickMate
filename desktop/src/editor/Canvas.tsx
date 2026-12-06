@@ -853,6 +853,8 @@ export function LayerContent({
   const body = (
     <g
       opacity={evaluated.opacity}
+      data-guide={evaluated.guide || undefined}
+      pointerEvents={evaluated.guide && !interactive ? "none" : undefined}
       style={layerStyle(evaluated.blend, evaluated.effects)}
       transform={layerSvgTransform(transform, evaluated.parentMatrix)}
     >

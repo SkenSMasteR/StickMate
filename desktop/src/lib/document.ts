@@ -1176,6 +1176,7 @@ export interface EvalMask {
 }
 
 export interface EvalLayer {
+  guide?: boolean;
   parentMatrix?: Affine | null;
   id: string;
   folder: boolean;
@@ -1400,6 +1401,10 @@ export function docSetLayer(
     effects: patch.effects ?? null,
     masked: patch.masked ?? null
   });
+}
+
+export function docSetLayerGuide(id: string, sceneId: string, layerId: string, guide: boolean): Promise<Document> {
+  return invoke<Document>("doc_set_layer_guide", { id, sceneId, layerId, guide });
 }
 
 export function docRemoveLayer(
@@ -1788,7 +1793,8 @@ export function docEvaluate(
   id: string,
   sceneId: string,
   startFrame: number,
-  endFrame: number
+  endFrame: number,
+  includeGuides = false
 ): Promise<EvalFrame[]> {
-  return invoke<EvalFrame[]>("doc_evaluate", { id, sceneId, startFrame, endFrame });
+  return invoke<EvalFrame[]>("doc_evaluate", { id, sceneId, startFrame, endFrame, includeGuides });
 }

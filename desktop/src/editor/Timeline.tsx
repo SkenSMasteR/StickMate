@@ -8,6 +8,7 @@ import {
   ChevronRight,
   ClipboardPaste,
   Copy,
+  Compass,
   CopyPlus,
   Diamond,
   Eye,
@@ -352,6 +353,7 @@ export default function Timeline({ bare }: { bare?: BareChrome | null }) {
               <div
                 key={item.id}
                 data-folder={item.folder}
+                data-guide={item.guide || undefined}
                 className={cn(
                   "flex items-center gap-1 border-b border-border/60 px-1",
                   item.id === layer.id && "bg-accent"
@@ -405,6 +407,9 @@ export default function Timeline({ bare }: { bare?: BareChrome | null }) {
                   >
                     {item.name}
                   </button>
+                  {item.guide && <span role="img" aria-label={t("editor.guideLayer")} title={t("editor.guideLayer")}>
+                    <Compass className="h-3 w-3 text-sky-500" />
+                  </span>}
                 </div>
               </div>
               );
