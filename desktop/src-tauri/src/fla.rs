@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -89,9 +89,35 @@ fn offsets(bytes: &[u8], eocd: usize) -> Option<(u64, u64)> {
     Some((u64_at(bytes, record + 40)?, u64_at(bytes, record + 48)?))
 }
 
-fn repair_index(bytes: &[u8]) -> Result<Vec<u8>, String> {
+struct ArchiveReader<'a> {
+    source: Cursor<&'a [u8]>,
+    index: u64,
+    size: [u8; 4],
+}
+
+impl Read for ArchiveReader<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let start = self.source.position();
+        let count = self.source.read(output)?;
+        for (offset, byte) in self.size.iter().enumerate() {
+            if let Some(relative) = (self.index + offset as u64).checked_sub(start) {
+                if relative < count as u64 {
+                    output[relative as usize] = *byte;
+                }
+            }
+        }
+        Ok(count)
+    }
+}
+
+impl Seek for ArchiveReader<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.source.seek(position)
+    }
+}
+
+fn repair_index(bytes: &[u8]) -> Result<ArchiveReader<'_>, String> {
     let eocd = eocd_start(bytes).ok_or_else(|| "the archive index is missing".to_string())?;
-    let comment = u16_at(bytes, eocd + 20) as u64;
     let (size, offset) = offsets(bytes, eocd).ok_or_else(|| "the archive index is missing".to_string())?;
     if offset == 0
         || offset >= eocd as u64
@@ -102,10 +128,13 @@ fn repair_index(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if size >= u64::from(u32::MAX) {
         return Err("zip64 archives are not supported".to_string());
     }
-    let mut out = bytes.to_vec();
-    let true_size = (eocd as u64) - offset - comment;
-    out[eocd + 12..eocd + 16].copy_from_slice(&(true_size as u32).to_le_bytes());
-    Ok(out)
+    let true_size = u32::try_from(eocd as u64 - offset)
+        .map_err(|_| "zip64 archives are not supported".to_string())?;
+    Ok(ArchiveReader {
+        source: Cursor::new(bytes),
+        index: (eocd + 12) as u64,
+        size: true_size.to_le_bytes(),
+    })
 }
 
 pub fn read_members(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -113,7 +142,7 @@ pub fn read_members(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         return Err("the file is not a .fla or .xfl archive".to_string());
     }
     let data = repair_index(bytes)?;
-    let mut archive = ZipArchive::new(Cursor::new(data))
+    let mut archive = ZipArchive::new(data)
         .map_err(|error| format!("the archive could not be opened: {error}"))?;
     let mut out = Vec::new();
     for index in 0..archive.len() {
@@ -447,8 +476,71 @@ mod tests {
         bump_size(&mut archive, 54);
         assert_eq!(read_members(&archive).expect("read"), sample_members());
         let eocd = eocd_start(&archive).expect("eocd");
-        let repaired = repair_index(&archive).expect("repair");
-        assert_eq!(u32_at(&archive, eocd + 12) - u32_at(&repaired, eocd + 12), 54);
+        let mut repaired = repair_index(&archive).expect("repair");
+        repaired.seek(SeekFrom::Start((eocd + 12) as u64)).expect("seek");
+        let mut size = [0; 4];
+        repaired.read_exact(&mut size).expect("size");
+        assert_eq!(u32_at(&archive, eocd + 12) - u32::from_le_bytes(size), 54);
+    }
+
+    #[test]
+    fn imports_archives_with_comments() {
+        let mut archive = write_members(&sample_members()).expect("write");
+        let eocd = eocd_start(&archive).expect("eocd");
+        let comment = b"animation archive";
+        archive[eocd + 20..eocd + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        archive.extend_from_slice(comment);
+        assert_eq!(read_members(&archive).expect("read"), sample_members());
+    }
+
+    #[test]
+    fn imports_archives_with_comments_larger_than_the_index() {
+        let mut archive = write_members(&sample_members()).expect("write");
+        let eocd = eocd_start(&archive).expect("eocd");
+        archive[eocd + 20..eocd + 22].copy_from_slice(&4096u16.to_le_bytes());
+        archive.extend_from_slice(&[b'x'; 4096]);
+        assert_eq!(read_members(&archive).expect("read"), sample_members());
+    }
+
+    #[test]
+    fn repaired_reader_borrows_the_archive_and_handles_split_reads() {
+        let expected = write_members(&sample_members()).expect("write");
+        let mut archive = expected.clone();
+        bump_size(&mut archive, 54);
+        for chunk in [1, 2, 3, 4, 5, 64, 1024] {
+            let mut reader = repair_index(&archive).expect("repair");
+            assert_eq!(reader.source.get_ref().as_ptr(), archive.as_ptr());
+            let mut actual = Vec::new();
+            let mut block = vec![0; chunk];
+            loop {
+                let count = reader.read(&mut block).expect("read");
+                if count == 0 { break; }
+                actual.extend_from_slice(&block[..count]);
+            }
+            assert_eq!(actual, expected);
+        }
+        let eocd = eocd_start(&archive).expect("eocd");
+        assert_eq!(u32_at(&archive, eocd + 12), u32_at(&expected, eocd + 12) + 54);
+    }
+
+    #[test]
+    fn repaired_reader_supports_seeking_across_the_patch_and_eof() {
+        let expected = write_members(&sample_members()).expect("write");
+        let mut archive = expected.clone();
+        bump_size(&mut archive, 54);
+        let eocd = eocd_start(&archive).expect("eocd");
+        let mut reader = repair_index(&archive).expect("repair");
+        reader.seek(SeekFrom::End(-11)).expect("seek");
+        let mut actual = [0; 6];
+        reader.read_exact(&mut actual).expect("read");
+        assert_eq!(actual, expected[eocd + 11..eocd + 17]);
+        reader.seek(SeekFrom::Current(-6)).expect("seek back");
+        reader.read_exact(&mut actual).expect("reread");
+        assert_eq!(actual, expected[eocd + 11..eocd + 17]);
+        reader.seek(SeekFrom::End(8)).expect("past eof");
+        assert_eq!(reader.read(&mut actual).expect("eof"), 0);
+        assert!(reader.seek(SeekFrom::Start(0)).is_ok());
+        assert!(reader.seek(SeekFrom::Current(-1)).is_err());
     }
 
     #[test]
