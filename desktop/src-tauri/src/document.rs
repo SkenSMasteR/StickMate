@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -3796,12 +3797,12 @@ impl DocStore {
     }
 
     fn write_document(&self, document: &Document, updated_at: u64) -> Result<(), String> {
-        let bytes = serde_json::to_vec(&RecoveryFile {
-            document,
-            updated_at,
+        write_atomic_with(&self.dir.join(format!("{}.json", document.id)), |file| {
+            let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+            serde_json::to_writer(&mut writer, &RecoveryFile { document, updated_at })
+                .map_err(|error| error.to_string())?;
+            writer.flush().map_err(|error| error.to_string())
         })
-        .map_err(|error| error.to_string())?;
-        write_atomic(&self.dir.join(format!("{}.json", document.id)), &bytes)
     }
 
     pub(crate) fn edit<F>(&self, id: &str, change: F) -> Result<Document, String>
@@ -5351,12 +5352,24 @@ fn read_recovery(path: &Path) -> Result<RecoveryFile, String> {
 }
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_with(target, |file| file.write_all(bytes).map_err(|error| error.to_string()))
+}
+
+fn write_atomic_with<F>(target: &Path, write: F) -> Result<(), String>
+where
+    F: FnOnce(&mut fs::File) -> Result<(), String>,
+{
     let temp = target.with_extension("tmp");
-    fs::write(&temp, bytes).map_err(|error| error.to_string())?;
-    fs::rename(&temp, target).map_err(|error| {
+    let result = (|| {
+        let mut file = fs::File::create(&temp).map_err(|error| error.to_string())?;
+        write(&mut file)?;
+        drop(file);
+        fs::rename(&temp, target).map_err(|error| error.to_string())
+    })();
+    if result.is_err() {
         let _ = fs::remove_file(&temp);
-        error.to_string()
-    })
+    }
+    result
 }
 
 #[tauri::command]
@@ -8174,6 +8187,48 @@ mod tests {
             .store
             .evaluate_range(&fixture.doc.id, &fixture.scene, 0, 601)
             .is_err());
+    }
+
+    #[test]
+    fn streamed_recovery_preserves_the_existing_json_format() {
+        let fixture = Fixture::new("streamed-recovery");
+        let wave = crate::sound::wave(&vec![0; 2 * 1024 * 1024], 44100, 1, 16).unwrap();
+        let doc = fixture.store.edit(&fixture.doc.id, |doc| {
+            doc.name = "Quotes \" and Unicode \u{1f58c}".into();
+            doc.sounds.push(crate::sound::SoundAsset {
+                id: "voice".into(), name: "Voice".into(),
+                source: crate::sound::source("wav", &wave).into(),
+                sample_rate: 44100, channels: 1, samples: 1048576,
+            });
+            Ok(())
+        }).unwrap();
+        let docs = fixture.store.docs.lock().unwrap();
+        let state = docs.get(&doc.id).unwrap();
+        let expected = serde_json::to_vec(&RecoveryFile { document: &doc, updated_at: state.updated_at }).unwrap();
+        assert!(expected.len() > 1024 * 1024);
+        let target = fixture.store.dir.join(format!("{}.json", doc.id));
+        assert_eq!(fs::read(&target).unwrap(), expected);
+        assert_eq!(read_recovery(&target).unwrap().document, doc);
+        assert!(!target.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn failed_streamed_writes_keep_the_previous_file_and_remove_partial_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("doc.json");
+        write_atomic(&target, b"previous recovery").unwrap();
+        let error = write_atomic_with(&target, |file| {
+            file.write_all(&vec![b'x'; 256 * 1024]).map_err(|error| error.to_string())?;
+            Err("serialization failed".into())
+        }).unwrap_err();
+        assert_eq!(error, "serialization failed");
+        assert_eq!(fs::read(&target).unwrap(), b"previous recovery");
+        assert!(!target.with_extension("tmp").exists());
+        let directory = dir.path().join("directory.json");
+        fs::create_dir(&directory).unwrap();
+        assert!(write_atomic(&directory, b"new recovery").is_err());
+        assert!(directory.is_dir());
+        assert!(!directory.with_extension("tmp").exists());
     }
 
     #[test]
