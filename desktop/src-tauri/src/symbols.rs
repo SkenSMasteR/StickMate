@@ -358,7 +358,7 @@ mod tests {
         source.store.edit(&source.doc.id, |doc| {
             let wave = crate::sound::wave(&[0, 0, 0, 0], 44100, 1, 16).unwrap();
             doc.sounds.push(crate::sound::SoundAsset { id: "sound".into(), name: "Voice".into(),
-                source: crate::sound::source("wav", &wave), sample_rate: 44100, channels: 1, samples: 2 });
+                source: crate::sound::source("wav", &wave).into(), sample_rate: 44100, channels: 1, samples: 2 });
             doc.symbols[1].layers[0].keys[0].sound = Some(crate::sound::SoundCue {
                 sound: "sound".into(), sync: crate::sound::SoundSync::Event, loops: 1, looping: false,
                 in_point: 0, out_point: None, effect: "none".into(), envelope: vec![],

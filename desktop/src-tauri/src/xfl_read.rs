@@ -109,7 +109,7 @@ impl Media<'_> {
             .unwrap_or((rate, channels, item.samples));
         if sample_rate == 0 || samples == 0 { return false; }
         self.sound_data.borrow_mut().push(crate::sound::SoundAsset {
-            id: name.to_string(), name: name.to_string(), source: crate::sound::source(kind, &bytes),
+            id: name.to_string(), name: name.to_string(), source: crate::sound::source(kind, &bytes).into(),
             sample_rate, channels, samples,
         });
         true

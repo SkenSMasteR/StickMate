@@ -1,12 +1,13 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SoundAsset {
     pub id: String,
     pub name: String,
-    pub source: String,
+    pub source: Arc<str>,
     pub sample_rate: u32,
     pub channels: u16,
     pub samples: u64,

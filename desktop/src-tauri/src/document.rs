@@ -3680,8 +3680,8 @@ pub struct ProjectSummary {
 }
 
 #[derive(Serialize, Deserialize)]
-struct RecoveryFile {
-    document: Document,
+struct RecoveryFile<D = Document> {
+    document: D,
     updated_at: u64,
 }
 
@@ -3792,12 +3792,16 @@ impl DocStore {
     }
 
     fn write(&self, state: &DocState) -> Result<(), String> {
+        self.write_document(&state.doc, state.updated_at)
+    }
+
+    fn write_document(&self, document: &Document, updated_at: u64) -> Result<(), String> {
         let bytes = serde_json::to_vec(&RecoveryFile {
-            document: state.doc.clone(),
-            updated_at: state.updated_at,
+            document,
+            updated_at,
         })
         .map_err(|error| error.to_string())?;
-        write_atomic(&self.dir.join(format!("{}.json", state.doc.id)), &bytes)
+        write_atomic(&self.dir.join(format!("{}.json", document.id)), &bytes)
     }
 
     pub(crate) fn edit<F>(&self, id: &str, change: F) -> Result<Document, String>
@@ -3813,24 +3817,16 @@ impl DocStore {
     {
         let mut docs = self.docs.lock().map_err(locked)?;
         let state = docs.get_mut(id).ok_or_else(|| "unknown document".to_string())?;
-        let before = state.doc.clone();
-        let mut next = before.clone();
+        let mut next = state.doc.clone();
         change(&mut next)?;
-        if name != "import_fla" { crate::symbols::validate_edit(&before, &next)?; }
+        if name != "import_fla" { crate::symbols::validate_edit(&state.doc, &next)?; }
         crate::morph::refresh(&mut next);
-        if next == before {
-            return Ok(before);
+        if next == state.doc {
+            return Ok(next);
         }
         let at = now();
-        self.write(&DocState {
-            doc: next.clone(),
-            undo: Vec::new(),
-            redo: Vec::new(),
-            current_name: name.to_string(),
-            current_at: at,
-            updated_at: at,
-        })?;
-        state.doc = next;
+        self.write_document(&next, at)?;
+        let before = std::mem::replace(&mut state.doc, next);
         state.undo.push(HistoryEntry {
             doc: before,
             name: state.current_name.clone(),
@@ -5089,34 +5085,36 @@ impl DocStore {
     pub fn undo(&self, id: &str) -> Result<Document, String> {
         let mut docs = self.docs.lock().map_err(locked)?;
         let state = docs.get_mut(id).ok_or_else(|| "unknown document".to_string())?;
-        let previous = state.undo.pop().ok_or_else(|| "nothing to undo".to_string())?;
+        let previous = state.undo.last().ok_or_else(|| "nothing to undo".to_string())?;
+        let at = now();
+        self.write_document(&previous.doc, at)?;
+        let previous = state.undo.pop().unwrap();
         state.redo.push(HistoryEntry {
-            doc: state.doc.clone(),
+            doc: std::mem::replace(&mut state.doc, previous.doc),
             name: state.current_name.clone(),
             at: state.current_at,
         });
-        state.doc = previous.doc;
         state.current_name = previous.name;
         state.current_at = previous.at;
-        state.updated_at = now();
-        self.write(state)?;
+        state.updated_at = at;
         Ok(state.doc.clone())
     }
 
     pub fn redo(&self, id: &str) -> Result<Document, String> {
         let mut docs = self.docs.lock().map_err(locked)?;
         let state = docs.get_mut(id).ok_or_else(|| "unknown document".to_string())?;
-        let next = state.redo.pop().ok_or_else(|| "nothing to redo".to_string())?;
+        let next = state.redo.last().ok_or_else(|| "nothing to redo".to_string())?;
+        let at = now();
+        self.write_document(&next.doc, at)?;
+        let next = state.redo.pop().unwrap();
         state.undo.push(HistoryEntry {
-            doc: state.doc.clone(),
+            doc: std::mem::replace(&mut state.doc, next.doc),
             name: state.current_name.clone(),
             at: state.current_at,
         });
-        state.doc = next.doc;
         state.current_name = next.name;
         state.current_at = next.at;
-        state.updated_at = now();
-        self.write(state)?;
+        state.updated_at = at;
         Ok(state.doc.clone())
     }
 
@@ -7503,6 +7501,69 @@ mod tests {
         assert!(!dir.join("broken.json").exists());
         assert!(store.take_problems().expect("report").is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edits_share_audio_and_preserve_replaced_audio_in_history() {
+        let fixture = Fixture::new("shared-audio");
+        let id = &fixture.doc.id;
+        let wave = crate::sound::wave(&[0; 8192], 44100, 1, 16).unwrap();
+        let added = fixture.store.edit(id, |doc| {
+            doc.sounds.push(crate::sound::SoundAsset {
+                id: "voice".into(), name: "Voice".into(),
+                source: crate::sound::source("wav", &wave).into(),
+                sample_rate: 44100, channels: 1, samples: 4096,
+            });
+            Ok(())
+        }).unwrap();
+        let drawn = fixture.store.draw(id, &fixture.scene, &fixture.layer, 0, stroke(10.0)).unwrap();
+        assert_eq!(added.sounds[0].source.as_ptr(), drawn.sounds[0].source.as_ptr());
+        {
+            let docs = fixture.store.docs.lock().unwrap();
+            let state = docs.get(id).unwrap();
+            assert_eq!(state.doc.sounds[0].source.as_ptr(), drawn.sounds[0].source.as_ptr());
+            assert_eq!(state.undo.last().unwrap().doc.sounds[0].source.as_ptr(), drawn.sounds[0].source.as_ptr());
+        }
+        let changed = fixture.store.edit(id, |doc| {
+            doc.sounds[0].source = crate::sound::source("wav", &crate::sound::wave(&[1; 8192], 44100, 1, 16).unwrap()).into();
+            Ok(())
+        }).unwrap();
+        assert_ne!(changed.sounds[0].source, drawn.sounds[0].source);
+        let undone = fixture.store.undo(id).unwrap();
+        assert_eq!(undone.sounds, drawn.sounds);
+        assert_eq!(undone.sounds[0].source.as_ptr(), drawn.sounds[0].source.as_ptr());
+        let redone = fixture.store.redo(id).unwrap();
+        assert_eq!(redone.sounds, changed.sounds);
+        assert_eq!(redone.sounds[0].source.as_ptr(), changed.sounds[0].source.as_ptr());
+        let recovered = DocStore::load(fixture.store.dir.clone()).get(id).unwrap();
+        assert_eq!(recovered, redone);
+        let json = serde_json::to_value(&redone).unwrap();
+        assert_eq!(json["sounds"][0]["source"].as_str().unwrap(), &*changed.sounds[0].source);
+    }
+
+    #[test]
+    fn failed_recovery_writes_preserve_edits_and_history() {
+        let fixture = Fixture::new("failed-recovery-write");
+        let id = &fixture.doc.id;
+        fixture.store.draw(id, &fixture.scene, &fixture.layer, 0, stroke(10.0)).unwrap();
+        fixture.store.draw(id, &fixture.scene, &fixture.layer, 0, stroke(20.0)).unwrap();
+        let before = fixture.store.undo(id).unwrap();
+        let history = serde_json::to_value(fixture.store.history(id).unwrap()).unwrap();
+        let current = || fixture.store.docs.lock().unwrap().get(id).unwrap().doc.clone();
+        let blocked = fixture.store.dir.join(format!("{id}.tmp"));
+        fs::create_dir(&blocked).unwrap();
+        assert!(fixture.store.draw(id, &fixture.scene, &fixture.layer, 0, stroke(30.0)).is_err());
+        assert_eq!(current(), before);
+        assert_eq!(serde_json::to_value(fixture.store.history(id).unwrap()).unwrap(), history);
+        assert!(fixture.store.undo(id).is_err());
+        assert_eq!(current(), before);
+        assert_eq!(serde_json::to_value(fixture.store.history(id).unwrap()).unwrap(), history);
+        assert!(fixture.store.redo(id).is_err());
+        assert_eq!(current(), before);
+        assert_eq!(serde_json::to_value(fixture.store.history(id).unwrap()).unwrap(), history);
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(fixture.target(&fixture.store.redo(id).unwrap()).keys[0].shapes.len(), 2);
+        assert_eq!(fixture.store.undo(id).unwrap(), before);
     }
 
     #[test]
