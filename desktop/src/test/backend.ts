@@ -2028,6 +2028,19 @@ export interface State {
 
 export const store = new Map<string, State>();
 const stepNames = new WeakMap<Document, string>();
+const resourceVersions = new WeakMap<Document, string>();
+
+function resourceVersion(doc: Document): string {
+  let version = resourceVersions.get(doc);
+  if (!version) { version = id("resources"); resourceVersions.set(doc, version); }
+  return version;
+}
+
+function copyResourceVersion(before: Document, after: Document): void {
+  const same = JSON.stringify(before.symbols) === JSON.stringify(after.symbols)
+    && JSON.stringify(before.sounds) === JSON.stringify(after.sounds);
+  resourceVersions.set(after, same ? resourceVersion(before) : id("resources"));
+}
 
 function state(docId: string): State {
   const found = store.get(docId);
@@ -2082,6 +2095,7 @@ function edit(docId: string, change: (doc: Document) => void, name?: string): Do
     current.undo.shift();
   }
   current.redo = [];
+  copyResourceVersion(current.doc, next);
   current.doc = next;
   current.updated_at = Date.now();
   if (name) {
@@ -2242,10 +2256,12 @@ mockIPC(
         return summary();
       case "doc_recovery_report":
         return [];
+      case "doc_get_update":
       case "doc_get": {
         const current = state(a.id as string);
         current.updated_at = Date.now();
-        return structuredClone(current.doc);
+        const document = structuredClone(current.doc);
+        return command === "doc_get" ? document : { document, resourceVersion: resourceVersion(current.doc), resourcesOmitted: false };
       }
       case "doc_close":
         store.delete(a.id as string);
@@ -2498,15 +2514,22 @@ mockIPC(
               ? null
               : cleanName(a.label as string);
         });
-      case "doc_draw":
+      case "doc_draw_update":
+      case "doc_draw": {
         validateShape(a.shape as Shape);
-        return edit(a.id as string, (doc) => {
+        const document = edit(a.id as string, (doc) => {
           const target = layer(doc, a.sceneId as string, a.layerId as string);
           writable(target);
           target.keys[keyAt(target, a.frame as number)].shapes.push(
             structuredClone(a.shape)
           );
         });
+        if (command === "doc_draw") return document;
+        const version = resourceVersion(document);
+        const resourcesOmitted = a.resourceVersion === version;
+        return { document: resourcesOmitted ? { ...document, sounds: [], symbols: [] } : document,
+          resourceVersion: version, resourcesOmitted };
+      }
       case "doc_set_keyframes": {
         const run = a.run as Shape[][];
         for (const shapes of run) {
@@ -2976,6 +2999,7 @@ mockIPC(
           throw new Error("nothing to undo");
         }
         current.redo.push(current.doc);
+        copyResourceVersion(current.doc, previous);
         current.doc = previous;
         current.updated_at = Date.now();
         return structuredClone(previous);
@@ -2987,6 +3011,7 @@ mockIPC(
           throw new Error("nothing to redo");
         }
         current.undo.push(current.doc);
+        copyResourceVersion(current.doc, next);
         current.doc = next;
         current.updated_at = Date.now();
         return structuredClone(next);

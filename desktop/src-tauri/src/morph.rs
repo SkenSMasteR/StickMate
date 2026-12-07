@@ -213,6 +213,15 @@ pub fn prepare(start: &[Shape], end: &[Shape]) -> Option<MorphTween> {
 }
 
 pub fn refresh(doc: &mut Document) {
+    fn stale(items: &[crate::document::Layer]) -> bool {
+        items.iter().any(|layer| stale(&layer.children) || layer.keys.iter().enumerate().any(|(index, key)| {
+            let Some(morph) = &key.morph else { return false; };
+            match layer.keys.get(index + 1) {
+                Some(next) => !key.tween || morph.source_start != key.shapes || morph.source_end != next.shapes,
+                None => true,
+            }
+        }))
+    }
     fn layers(items: &mut [crate::document::Layer]) {
         for layer in items {
             layers(&mut layer.children);
@@ -230,7 +239,9 @@ pub fn refresh(doc: &mut Document) {
         }
     }
     for scene in &mut doc.scenes { layers(&mut scene.layers); }
-    for symbol in &mut doc.symbols { layers(&mut symbol.layers); }
+    if doc.symbols.iter().any(|symbol| stale(&symbol.layers)) {
+        for symbol in &mut doc.symbols { layers(&mut symbol.layers); }
+    }
 }
 
 pub fn export_source(morph: &MorphTween) -> MorphSource {

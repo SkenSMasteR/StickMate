@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -2499,6 +2499,41 @@ impl Scene {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SymbolLibrary(Arc<Vec<Symbol>>);
+
+impl SymbolLibrary {
+    pub(crate) fn shares_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl From<Vec<Symbol>> for SymbolLibrary {
+    fn from(symbols: Vec<Symbol>) -> Self { Self(Arc::new(symbols)) }
+}
+
+impl std::ops::Deref for SymbolLibrary {
+    type Target = Vec<Symbol>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl std::ops::DerefMut for SymbolLibrary {
+    fn deref_mut(&mut self) -> &mut Self::Target { Arc::make_mut(&mut self.0) }
+}
+
+impl<'a> IntoIterator for &'a SymbolLibrary {
+    type Item = &'a Symbol;
+    type IntoIter = std::slice::Iter<'a, Symbol>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+
+impl<'a> IntoIterator for &'a mut SymbolLibrary {
+    type Item = &'a mut Symbol;
+    type IntoIter = std::slice::IterMut<'a, Symbol>;
+    fn into_iter(self) -> Self::IntoIter { self.iter_mut() }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2511,7 +2546,7 @@ pub struct Document {
     pub background: String,
     pub scenes: Vec<Scene>,
     #[serde(default)]
-    pub symbols: Vec<Symbol>,
+    pub symbols: SymbolLibrary,
 }
 
 impl Document {
@@ -3723,6 +3758,30 @@ struct DocState {
     current_name: String,
     current_at: u64,
     updated_at: u64,
+    resource_version: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentUpdate {
+    pub document: Document,
+    pub resource_version: String,
+    pub resources_omitted: bool,
+}
+
+fn same_resources(before: &Document, after: &Document) -> bool {
+    (before.symbols.shares_with(&after.symbols) || before.symbols == after.symbols)
+        && before.sounds == after.sounds
+}
+
+fn document_update(state: &DocState, resource_version: Option<&str>) -> DocumentUpdate {
+    let resources_omitted = resource_version == Some(state.resource_version.as_str());
+    let mut document = state.doc.clone();
+    if resources_omitted {
+        document.symbols = SymbolLibrary::default();
+        document.sounds.clear();
+    }
+    DocumentUpdate { document, resource_version: state.resource_version.clone(), resources_omitted }
 }
 
 pub struct DocStore {
@@ -3766,6 +3825,7 @@ impl DocStore {
                             current_name: "recovered_document".to_string(),
                             current_at: file.updated_at,
                             updated_at: file.updated_at,
+                            resource_version: new_id("resources"),
                         },
                     );
                 }
@@ -3816,6 +3876,13 @@ impl DocStore {
     where
         F: FnOnce(&mut Document) -> Result<(), String>,
     {
+        self.edit_named_with(id, name, change, |state| state.doc.clone())
+    }
+
+    fn edit_named_with<F, R>(&self, id: &str, name: &str, change: F, response: impl FnOnce(&DocState) -> R) -> Result<R, String>
+    where
+        F: FnOnce(&mut Document) -> Result<(), String>,
+    {
         let mut docs = self.docs.lock().map_err(locked)?;
         let state = docs.get_mut(id).ok_or_else(|| "unknown document".to_string())?;
         let mut next = state.doc.clone();
@@ -3823,9 +3890,10 @@ impl DocStore {
         if name != "import_fla" { crate::symbols::validate_edit(&state.doc, &next)?; }
         crate::morph::refresh(&mut next);
         if next == state.doc {
-            return Ok(next);
+            return Ok(response(state));
         }
         let at = now();
+        let changed_resources = !same_resources(&state.doc, &next);
         self.write_document(&next, at)?;
         let before = std::mem::replace(&mut state.doc, next);
         state.undo.push(HistoryEntry {
@@ -3840,7 +3908,8 @@ impl DocStore {
         state.current_name = name.to_string();
         state.current_at = at;
         state.updated_at = at;
-        Ok(state.doc.clone())
+        if changed_resources { state.resource_version = new_id("resources"); }
+        Ok(response(state))
     }
 
     pub fn create(
@@ -3865,13 +3934,14 @@ impl DocStore {
             fps,
             background,
             scenes: vec![Scene::new("Scene 1".to_string())],
-            symbols: Vec::new(),
+            symbols: Vec::new().into(),
         };
         let state = DocState {
             doc: doc.clone(),
             undo: Vec::new(),
             redo: Vec::new(),
             current_name: "new_document".to_string(),
+            resource_version: new_id("resources"),
             current_at: now(),
             updated_at: now(),
         };
@@ -3910,6 +3980,14 @@ impl DocStore {
         state.updated_at = now();
         self.write(state)?;
         Ok(state.doc.clone())
+    }
+
+    pub fn get_update(&self, id: &str) -> Result<DocumentUpdate, String> {
+        let mut docs = self.docs.lock().map_err(locked)?;
+        let state = docs.get_mut(id).ok_or_else(|| "unknown document".to_string())?;
+        state.updated_at = now();
+        self.write(state)?;
+        Ok(document_update(state, None))
     }
 
     pub fn close(&self, id: &str) -> Result<(), String> {
@@ -4321,6 +4399,14 @@ impl DocStore {
         frame: u32,
         shape: Shape,
     ) -> Result<Document, String> {
+        self.draw_with(id, scene_id, layer_id, frame, shape, |state| state.doc.clone())
+    }
+
+    pub fn draw_update(&self, id: &str, scene_id: &str, layer_id: &str, frame: u32, shape: Shape, resource_version: Option<&str>) -> Result<DocumentUpdate, String> {
+        self.draw_with(id, scene_id, layer_id, frame, shape, |state| document_update(state, resource_version))
+    }
+
+    fn draw_with<R>(&self, id: &str, scene_id: &str, layer_id: &str, frame: u32, shape: Shape, response: impl FnOnce(&DocState) -> R) -> Result<R, String> {
         validate(&shape)?;
         let step = match &shape {
             Shape::Stroke { .. } => "draw_stroke",
@@ -4334,13 +4420,13 @@ impl DocStore {
             Shape::Figure { .. } => "draw_figure",
             Shape::Instance { .. } => "draw_instance",
         };
-        self.edit_named(id, step, |doc| {
+        self.edit_named_with(id, step, |doc| {
             let layer = doc.leaf_mut(scene_id, layer_id)?;
             layer.writable()?;
             let index = layer.key_at(frame);
             layer.keys[index].shapes.push(shape);
             Ok(())
-        })
+        }, response)
     }
 
     pub fn set_keyframes(
@@ -5088,6 +5174,7 @@ impl DocStore {
         let state = docs.get_mut(id).ok_or_else(|| "unknown document".to_string())?;
         let previous = state.undo.last().ok_or_else(|| "nothing to undo".to_string())?;
         let at = now();
+        let changed_resources = !same_resources(&state.doc, &previous.doc);
         self.write_document(&previous.doc, at)?;
         let previous = state.undo.pop().unwrap();
         state.redo.push(HistoryEntry {
@@ -5098,6 +5185,7 @@ impl DocStore {
         state.current_name = previous.name;
         state.current_at = previous.at;
         state.updated_at = at;
+        if changed_resources { state.resource_version = new_id("resources"); }
         Ok(state.doc.clone())
     }
 
@@ -5106,6 +5194,7 @@ impl DocStore {
         let state = docs.get_mut(id).ok_or_else(|| "unknown document".to_string())?;
         let next = state.redo.last().ok_or_else(|| "nothing to redo".to_string())?;
         let at = now();
+        let changed_resources = !same_resources(&state.doc, &next.doc);
         self.write_document(&next.doc, at)?;
         let next = state.redo.pop().unwrap();
         state.undo.push(HistoryEntry {
@@ -5116,6 +5205,7 @@ impl DocStore {
         state.current_name = next.name;
         state.current_at = next.at;
         state.updated_at = at;
+        if changed_resources { state.resource_version = new_id("resources"); }
         Ok(state.doc.clone())
     }
 
@@ -5155,30 +5245,38 @@ impl DocStore {
         if index >= total {
             return Err("history step is out of range".to_string());
         }
+        let target = if index < state.undo.len() {
+            &state.undo[index].doc
+        } else if index > state.undo.len() {
+            &state.redo[total - index - 1].doc
+        } else {
+            &state.doc
+        };
+        let changed_resources = !same_resources(&state.doc, target);
+        let at = now();
+        self.write_document(target, at)?;
         while state.undo.len() > index {
             let previous = state.undo.pop().expect("history entry");
             state.redo.push(HistoryEntry {
-                doc: state.doc.clone(),
+                doc: std::mem::replace(&mut state.doc, previous.doc),
                 name: state.current_name.clone(),
                 at: state.current_at,
             });
-            state.doc = previous.doc;
             state.current_name = previous.name;
             state.current_at = previous.at;
         }
         while state.undo.len() < index {
             let next = state.redo.pop().expect("history entry");
             state.undo.push(HistoryEntry {
-                doc: state.doc.clone(),
+                doc: std::mem::replace(&mut state.doc, next.doc),
                 name: state.current_name.clone(),
                 at: state.current_at,
             });
-            state.doc = next.doc;
             state.current_name = next.name;
             state.current_at = next.at;
         }
-        state.updated_at = now();
-        self.write(state)?;
+        state.updated_at = at;
+        if changed_resources { state.resource_version = new_id("resources"); }
         Ok(state.doc.clone())
     }
 
@@ -5395,6 +5493,11 @@ pub fn doc_recovery_report(store: State<'_, DocStore>) -> Result<Vec<String>, St
 }
 
 #[tauri::command]
+pub fn doc_get_update(store: State<'_, DocStore>, id: String) -> Result<DocumentUpdate, String> {
+    store.get_update(&id)
+}
+
+#[tauri::command]
 pub fn doc_get(store: State<'_, DocStore>, id: String) -> Result<Document, String> {
     store.get(&id)
 }
@@ -5600,6 +5703,19 @@ pub fn doc_set_label(
     label: Option<String>,
 ) -> Result<Document, String> {
     store.set_label(&id, &scene_id, &layer_id, frame, label)
+}
+
+#[tauri::command]
+pub fn doc_draw_update(
+    store: State<'_, DocStore>,
+    id: String,
+    scene_id: String,
+    layer_id: String,
+    frame: u32,
+    shape: Shape,
+    resource_version: Option<String>,
+) -> Result<DocumentUpdate, String> {
+    store.draw_update(&id, &scene_id, &layer_id, frame, shape, resource_version.as_deref())
 }
 
 #[tauri::command]
@@ -7517,6 +7633,101 @@ mod tests {
     }
 
     #[test]
+    fn compact_drawing_replies_preserve_saved_resources_and_history() {
+        let fixture = Fixture::new("compact-draw");
+        let id = &fixture.doc.id;
+        fixture.store.create_symbol(id, "Character".into(), SymbolKind::Graphic).unwrap();
+        let wave = crate::sound::wave(&[0; 8192], 44100, 1, 16).unwrap();
+        fixture.store.edit(id, |doc| {
+            doc.sounds.push(crate::sound::SoundAsset { id: "voice".into(), name: "Voice".into(),
+                source: crate::sound::source("wav", &wave).into(), sample_rate: 44100, channels: 1, samples: 4096 });
+            Ok(())
+        }).unwrap();
+        let fetched = fixture.store.get_update(id).unwrap();
+        assert!(!fetched.resources_omitted);
+        assert_eq!(fetched.document.symbols.len(), 1);
+        assert_eq!(fetched.document.sounds.len(), 1);
+        let first = fixture.store.draw_update(id, &fixture.scene, &fixture.layer, 0, stroke(1.0), None).unwrap();
+        assert_eq!(first.resource_version, fetched.resource_version);
+        assert!(!first.resources_omitted);
+        let next = fixture.store.draw_update(id, &fixture.scene, &fixture.layer, 0, stroke(2.0), Some(&first.resource_version)).unwrap();
+        assert!(next.resources_omitted);
+        assert!(next.document.symbols.is_empty() && next.document.sounds.is_empty());
+        assert_eq!(next.document.scenes[0].layers[0].keys[0].shapes.len(), 2);
+        let full = fixture.store.get(id).unwrap();
+        assert_eq!(full.symbols, first.document.symbols);
+        assert_eq!(full.sounds, first.document.sounds);
+        assert!(serde_json::to_vec(&next).unwrap().len() < serde_json::to_vec(&full).unwrap().len() / 4);
+        assert_eq!(DocStore::load(fixture.store.dir.clone()).get(id).unwrap(), full);
+        fixture.store.undo(id).unwrap();
+        let after_undo = fixture.store.draw_update(id, &fixture.scene, &fixture.layer, 0, stroke(3.0), Some(&first.resource_version)).unwrap();
+        assert!(after_undo.resources_omitted);
+        fixture.store.edit(id, |doc| { doc.sounds[0].name = "Renamed".into(); Ok(()) }).unwrap();
+        let audio_changed = fixture.store.draw_update(id, &fixture.scene, &fixture.layer, 0, stroke(4.0), Some(&first.resource_version)).unwrap();
+        assert!(!audio_changed.resources_omitted);
+        assert_eq!(audio_changed.document.sounds[0].name, "Renamed");
+        let reloaded = DocStore::load(fixture.store.dir.clone());
+        assert!(!reloaded.draw_update(id, &fixture.scene, &fixture.layer, 0, stroke(4.0), Some(&first.resource_version)).unwrap().resources_omitted);
+    }
+
+    #[test]
+    fn resource_versions_follow_library_edits_and_history_changes() {
+        let fixture = Fixture::new("resource-history");
+        let id = &fixture.doc.id;
+        let doc = fixture.store.create_symbol(id, "Character".into(), SymbolKind::Graphic).unwrap();
+        let symbol = &doc.symbols[0].id;
+        let version = || fixture.store.docs.lock().unwrap().get(id).unwrap().resource_version.clone();
+        let initial = version();
+        fixture.store.draw(id, &fixture.scene, &fixture.layer, 0, stroke(1.0)).unwrap();
+        assert_eq!(version(), initial);
+        fixture.store.set_symbol(id, symbol, "Changed".into(), SymbolKind::Graphic).unwrap();
+        let changed = version();
+        assert_ne!(changed, initial);
+        fixture.store.undo(id).unwrap();
+        let undone = version();
+        assert_ne!(undone, changed);
+        fixture.store.redo(id).unwrap();
+        let redone = version();
+        assert_ne!(redone, undone);
+        fixture.store.jump(id, 2).unwrap();
+        let jumped = version();
+        assert_ne!(jumped, redone);
+        let saved = fixture.store.checkpoint_save(id, "Before".into()).unwrap();
+        fixture.store.set_symbol(id, symbol, "Again".into(), SymbolKind::Graphic).unwrap();
+        fixture.store.checkpoint_restore(id, &saved.id).unwrap();
+        assert_ne!(version(), jumped);
+        let reply = fixture.store.draw_update(id, &fixture.scene, &fixture.layer, 0, stroke(2.0), Some(&initial)).unwrap();
+        assert!(!reply.resources_omitted);
+        let symbol_layer = reply.document.symbols[0].layers[0].id.clone();
+        let edited = fixture.store.draw_update(id, &format!("symbol:{symbol}"), &symbol_layer, 0, stroke(3.0), Some(&reply.resource_version)).unwrap();
+        assert!(!edited.resources_omitted);
+        assert_eq!(edited.document.symbols[0].layers[0].keys[0].shapes.len(), 1);
+    }
+
+    #[test]
+    fn scene_edits_share_the_library_and_symbol_edits_preserve_undo() {
+        let fixture = Fixture::new("shared-library");
+        let id = &fixture.doc.id;
+        let library = fixture.store.create_symbol(id, "Character".into(), SymbolKind::Graphic).unwrap();
+        let symbol = library.symbols[0].id.clone();
+        let drawn = fixture.store.draw(id, &fixture.scene, &fixture.layer, 0, stroke(10.0)).unwrap();
+        assert_eq!(drawn.symbols.as_ptr(), library.symbols.as_ptr());
+        {
+            let docs = fixture.store.docs.lock().unwrap();
+            let state = docs.get(id).unwrap();
+            assert_eq!(state.doc.symbols.as_ptr(), library.symbols.as_ptr());
+            assert_eq!(state.undo.last().unwrap().doc.symbols.as_ptr(), library.symbols.as_ptr());
+        }
+        let changed = fixture.store.draw(id, &format!("symbol:{symbol}"), &library.symbols[0].layers[0].id, 0, stroke(20.0)).unwrap();
+        assert_ne!(changed.symbols.as_ptr(), library.symbols.as_ptr());
+        assert!(library.symbols[0].layers[0].keys[0].shapes.is_empty());
+        assert_eq!(changed.symbols[0].layers[0].keys[0].shapes.len(), 1);
+        assert_eq!(fixture.store.undo(id).unwrap().symbols, library.symbols);
+        assert_eq!(fixture.store.redo(id).unwrap().symbols, changed.symbols);
+        assert_eq!(DocStore::load(fixture.store.dir.clone()).get(id).unwrap(), changed);
+    }
+
+    #[test]
     fn edits_share_audio_and_preserve_replaced_audio_in_history() {
         let fixture = Fixture::new("shared-audio");
         let id = &fixture.doc.id;
@@ -7572,6 +7783,9 @@ mod tests {
         assert_eq!(current(), before);
         assert_eq!(serde_json::to_value(fixture.store.history(id).unwrap()).unwrap(), history);
         assert!(fixture.store.redo(id).is_err());
+        assert_eq!(current(), before);
+        assert_eq!(serde_json::to_value(fixture.store.history(id).unwrap()).unwrap(), history);
+        assert!(fixture.store.jump(id, 0).is_err());
         assert_eq!(current(), before);
         assert_eq!(serde_json::to_value(fixture.store.history(id).unwrap()).unwrap(), history);
         fs::remove_dir(&blocked).unwrap();
@@ -12529,7 +12743,7 @@ mod tests {
             name: "Guy".to_string(),
             kind: SymbolKind::MovieClip,
             layers,
-        }];
+        }].into();
         let stored = serde_json::to_value(&doc).expect("json");
         assert_eq!(stored["symbols"][0]["kind"], "movieClip");
         let restored: Document = serde_json::from_value(stored).expect("read");
@@ -12782,7 +12996,7 @@ mod tests {
     fn a_placement_draws_its_library_artwork() {
         let fixture = Fixture::new("expand");
         let mut doc = fixture.doc.clone();
-        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(5.0)])])])];
+        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(5.0)])])])].into();
         doc.scenes[0].layers[0].keys[0].shapes = vec![placement(
             "y1",
             Some(Affine {
@@ -12802,7 +13016,7 @@ mod tests {
     fn a_scaled_placement_scales_its_artwork() {
         let fixture = Fixture::new("expand-scale");
         let mut doc = fixture.doc.clone();
-        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(10.0)])])])];
+        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(10.0)])])])].into();
         doc.scenes[0].layers[0].keys[0].shapes = vec![placement(
             "y1",
             Some(Affine {
@@ -12822,7 +13036,7 @@ mod tests {
     fn a_flipped_placement_mirrors_its_artwork() {
         let fixture = Fixture::new("expand-flip");
         let mut doc = fixture.doc.clone();
-        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(10.0)])])])];
+        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(10.0)])])])].into();
         doc.scenes[0].layers[0].keys[0].shapes = vec![placement(
             "y1",
             Some(Affine {
@@ -12856,7 +13070,7 @@ mod tests {
                 1,
                 vec![held(0, vec![ellipse_shape(0.0, 0.0, 10.0, 10.0)])],
             )],
-        )];
+        )].into();
         let matrix = affine_from(&Point { x: 0.0, y: 0.0 }, 0.0, 0.0, 1.0, 1.0, 30.0);
         doc.scenes[0].layers[0].keys[0].shapes = vec![placement("y1", Some(matrix.clone()))];
         let frame = doc.evaluate(&doc.scenes[0].id.clone(), 0).expect("evaluate");
@@ -12886,7 +13100,7 @@ mod tests {
                 3,
                 vec![held(0, vec![plate(0.0)]), held(2, vec![plate(40.0)])],
             )],
-        )];
+        )].into();
         doc.scenes[0].layers[0].keys[0].shapes =
             vec![placed("y1", LoopMode::PlayOnce, 0, true)];
         doc.scenes[0].layers[0].length = 12;
@@ -12917,7 +13131,7 @@ mod tests {
                     held(2, vec![plate(20.0)]),
                 ],
             )],
-        )];
+        )].into();
         doc.scenes[0].layers[0].keys[0].shapes =
             vec![placed("y1", LoopMode::Loop, 1, true)];
         doc.scenes[0].layers[0].length = 12;
@@ -12935,7 +13149,7 @@ mod tests {
         doc.symbols = vec![symbol(
             "y1",
             vec![ink_layer("s1", 1.0, 3, vec![held(0, vec![plate(0.0)]), held(2, vec![plate(40.0)])])],
-        )];
+        )].into();
         doc.scenes[0].layers[0].keys[0].shapes =
             vec![placed("y1", LoopMode::SingleFrame, 2, true)];
         doc.scenes[0].layers[0].length = 12;
@@ -12953,7 +13167,7 @@ mod tests {
     fn a_hidden_placement_draws_nothing() {
         let fixture = Fixture::new("expand-hidden");
         let mut doc = fixture.doc.clone();
-        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(5.0)])])])];
+        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(5.0)])])])].into();
         doc.scenes[0].layers[0].keys[0].shapes = vec![placed("y1", LoopMode::Loop, 0, false)];
         let scene = doc.scenes[0].id.clone();
         let frame = doc.evaluate(&scene, 0).expect("evaluate");
@@ -12972,7 +13186,7 @@ mod tests {
             ink_layer("sibling", 1.0, 1, vec![held(0, vec![plate(5.0)])]),
             inner,
         ];
-        doc.symbols = vec![symbol("y1", vec![outer])];
+        doc.symbols = vec![symbol("y1", vec![outer])].into();
         doc.scenes[0].layers[0].keys[0].shapes = vec![placed("y1", LoopMode::Loop, 0, true)];
         let scene = &doc.scenes[0].id;
         let frame = doc.evaluate(scene, 0).expect("evaluate");
@@ -13001,7 +13215,7 @@ mod tests {
         hidden.visible = false;
         hidden.children.push(ink_layer("long", 1.0, 4, vec![held(0, vec![plate(30.0)])]));
         outer.children = vec![inner, hidden];
-        doc.symbols = vec![symbol("y1", vec![outer])];
+        doc.symbols = vec![symbol("y1", vec![outer])].into();
         let layer = &mut doc.scenes[0].layers[0];
         layer.length = 4;
         layer.keys[0].shapes = vec![placed("y1", LoopMode::Loop, 1, true)];
@@ -13017,7 +13231,7 @@ mod tests {
     fn a_placement_without_its_symbol_keeps_the_reference() {
         let fixture = Fixture::new("expand-missing");
         let mut doc = fixture.doc.clone();
-        doc.symbols = Vec::new();
+        doc.symbols = Vec::new().into();
         doc.scenes[0].layers[0].keys[0].shapes = vec![placed("y1", LoopMode::Loop, 0, true)];
         let scene = doc.scenes[0].id.clone();
         let shapes = drawn(&doc.evaluate(&scene, 0).expect("evaluate").layers);
@@ -13034,7 +13248,7 @@ mod tests {
                 "y2",
                 vec![ink_layer("s2", 1.0, 1, vec![held(0, vec![placed("y1", LoopMode::Loop, 0, true)])])],
             ),
-        ];
+        ].into();
         doc.scenes[0].layers[0].keys[0].shapes = vec![placed("y2", LoopMode::Loop, 0, true)];
         let scene = doc.scenes[0].id.clone();
         assert_eq!(
@@ -13055,7 +13269,7 @@ mod tests {
                 1,
                 vec![held(0, vec![plate(5.0), placed("y1", LoopMode::Loop, 0, true)])],
             )],
-        )];
+        )].into();
         doc.scenes[0].layers[0].keys[0].shapes = vec![placed("y1", LoopMode::Loop, 0, true)];
         let scene = doc.scenes[0].id.clone();
         assert_eq!(
@@ -13068,7 +13282,7 @@ mod tests {
     fn a_symbol_layer_dims_its_ink() {
         let fixture = Fixture::new("expand-opacity");
         let mut doc = fixture.doc.clone();
-        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 0.5, 1, vec![held(0, vec![plate(5.0)])])])];
+        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 0.5, 1, vec![held(0, vec![plate(5.0)])])])].into();
         doc.scenes[0].layers[0].keys[0].shapes = vec![placed("y1", LoopMode::Loop, 0, true)];
         let scene = doc.scenes[0].id.clone();
         assert_eq!(
@@ -13086,7 +13300,7 @@ mod tests {
         let mut back = front.clone();
         back.id = "back".into();
         let mut doc = Fixture::new("shared-symbol-mask").doc.clone();
-        doc.symbols = vec![symbol("y1", vec![mask, front, back])];
+        doc.symbols = vec![symbol("y1", vec![mask, front, back])].into();
         let mut instance = placed("y1", LoopMode::Loop, 0, true);
         if let Shape::Instance { matrix, .. } = &mut instance {
             *matrix = Some(Affine { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: 20.0, f: 0.0 });
@@ -13120,7 +13334,7 @@ mod tests {
         let mut filtered = placed("y1", LoopMode::SingleFrame, 0, true);
         if let Shape::Instance { filters, .. } = &mut filtered { filters.push(glow.clone()); }
         let mut doc = Fixture::new("symbol-filters").doc.clone();
-        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(5.0)])])])];
+        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(5.0)])])])].into();
         doc.scenes[0].layers[0].keys[0].shapes = vec![filtered, placed("y1", LoopMode::SingleFrame, 0, true)];
         let evaluated = doc.evaluate(&doc.scenes[0].id, 0).expect("evaluate");
         let [Shape::Group { filters, children, .. }, Shape::Group { filters: plain, .. }] = evaluated.layers[0].shapes.as_slice() else { panic!("placements") };
@@ -13141,7 +13355,7 @@ mod tests {
         assert_eq!(middle.mult, [0.5; 4]);
         assert_eq!(middle.offset, [127.5, 64.0, 0.0, 0.0]);
         let mut doc = Fixture::new("symbol-colors").doc.clone();
-        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(5.0)])])])];
+        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(5.0)])])])].into();
         doc.scenes[0].layers[0].keys[0].shapes = vec![last, first.clone()];
         let evaluated = doc.evaluate(&doc.scenes[0].id, 0).expect("evaluate");
         let [Shape::Group { clip: _, filters: _, color: Some(_), children }, Shape::Group { color: None, .. }] = evaluated.layers[0].shapes.as_slice() else { panic!("isolated instances") };
@@ -13187,7 +13401,7 @@ mod tests {
         }
         let mut folder = Layer::new_folder("Foreground".into());
         folder.children = vec![ink_layer("front", 1.0, 1, vec![held(0, vec![front])])];
-        doc.symbols = vec![symbol("y1", vec![folder, ink_layer("back", 1.0, 1, vec![held(0, vec![back])])])];
+        doc.symbols = vec![symbol("y1", vec![folder, ink_layer("back", 1.0, 1, vec![held(0, vec![back])])])].into();
         doc.scenes[0].layers[0].keys[0].shapes = vec![placed("y1", LoopMode::SingleFrame, 0, true)];
         let frame = doc.evaluate(&doc.scenes[0].id, 0).expect("evaluate");
         assert_eq!(ink_of(&drawn(&frame.layers)), vec!["#0000ff", "#ff0000"]);
@@ -13197,7 +13411,7 @@ mod tests {
     fn two_placements_of_one_symbol_keep_two_slots() {
         let fixture = Fixture::new("expand-slots");
         let mut doc = fixture.doc.clone();
-        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(5.0)])])])];
+        doc.symbols = vec![symbol("y1", vec![ink_layer("s1", 1.0, 1, vec![held(0, vec![plate(5.0)])])])].into();
         doc.scenes[0].layers[0].keys[0].shapes = vec![
             placed("y1", LoopMode::Loop, 0, true),
             placed("y1", LoopMode::Loop, 0, true),

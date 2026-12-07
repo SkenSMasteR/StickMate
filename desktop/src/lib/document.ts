@@ -1309,8 +1309,13 @@ export function docRecoveryReport(): Promise<string[]> {
   return invoke<string[]>("doc_recovery_report");
 }
 
-export function docGet(id: string): Promise<Document> {
-  return invoke<Document>("doc_get", { id });
+export async function docGet(id: string): Promise<Document> {
+  const reply = await invoke<DocumentUpdate>("doc_get_update", { id });
+  if (reply.resourcesOmitted || reply.document.id !== id) {
+    throw new Error("Document reply is missing its resources");
+  }
+  drawingResources.set(reply.document, reply.resourceVersion);
+  return reply.document;
 }
 
 export function docClose(id: string): Promise<void> {
@@ -1485,6 +1490,35 @@ export function docSetLabel(
   label: string | null
 ): Promise<Document> {
   return invoke<Document>("doc_set_label", { id, sceneId, layerId, frame, label });
+}
+
+const drawingResources = new WeakMap<Document, string>();
+
+interface DocumentUpdate {
+  document: Document;
+  resourceVersion: string;
+  resourcesOmitted: boolean;
+}
+
+export async function docDrawUpdate(
+  document: Document,
+  sceneId: string,
+  layerId: string,
+  frame: number,
+  shape: Shape
+): Promise<Document> {
+  const known = drawingResources.get(document);
+  const reply = await invoke<DocumentUpdate>("doc_draw_update", {
+    id: document.id, sceneId, layerId, frame, shape, resourceVersion: known ?? null
+  });
+  if (reply.document.id !== document.id || (reply.resourcesOmitted && (!known || reply.resourceVersion !== known))) {
+    throw new Error("Drawing reply does not match the cached document resources");
+  }
+  const next = reply.resourcesOmitted
+    ? { ...reply.document, sounds: document.sounds, symbols: document.symbols }
+    : reply.document;
+  drawingResources.set(next, reply.resourceVersion);
+  return next;
 }
 
 export function docDraw(

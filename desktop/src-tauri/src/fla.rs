@@ -454,7 +454,7 @@ mod tests {
                 name: "Scene 1".to_string(),
                 layers: Vec::new(),
             }],
-            symbols: Vec::new(),
+            symbols: Vec::new().into(),
         }
     }
 
@@ -786,7 +786,7 @@ mod tests {
         assert!(!warnings.iter().any(|text| text.starts_with("placed images")));
         assert!(!warnings.iter().any(|text| text.starts_with("stick figures")));
         assert!(!warnings.iter().any(|text| text.starts_with("symbol instances")));
-        doc.symbols = vec![dot_symbol()];
+        doc.symbols = vec![dot_symbol()].into();
         doc.scenes[0].layers[0].keys.push(placement_key());
         assert_eq!(
             export_warnings(&doc),
@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn placements_survive_the_export_and_import() {
         let mut doc = document("Rigged");
-        doc.symbols = vec![dot_symbol()];
+        doc.symbols = vec![dot_symbol()].into();
         doc.scenes[0].layers = vec![plain_layer()];
         doc.scenes[0].layers[0].keys.push(placement_key());
         assert!(export_warnings(&doc).is_empty());

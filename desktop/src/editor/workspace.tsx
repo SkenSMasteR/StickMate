@@ -30,7 +30,7 @@ import {
   docDelete,
   docDeleteShapes,
   docDetachArt,
-  docDraw,
+  docDrawUpdate,
   docDuplicateScene,
   docErase,
   docEvaluate,
@@ -994,7 +994,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       const entry = { docId: d.id, sceneId: s.id, layerId: l.id, frame, shape };
       inkRef.current = [...inkRef.current, entry];
       setPendingInk(inkRef.current);
-      return docDraw(d.id, s.id, l.id, frame, shape).then((next) => {
+      return docDrawUpdate(d, s.id, l.id, frame, shape).then((next) => {
         acceptedInk.current.add(entry);
         return next;
       }).catch((error) => {
@@ -1021,7 +1021,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       }
       const count = heldKey(layer, frame)?.shapes.length ?? 0;
       const place = (image: MediaInfo) =>
-        edit((d, s, l) => docDraw(d.id, s.id, l.id, frame, bitmapAt(d.width, d.height, image)));
+        edit((d, s, l) => docDrawUpdate(d, s.id, l.id, frame, bitmapAt(d.width, d.height, image)));
       void askImageOpen()
         .then((path) => (path === null ? null : mediaRead(path)))
         .then((image) => (image === null ? Promise.resolve(false) : place(image)))

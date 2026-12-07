@@ -38,7 +38,7 @@ fn graph(doc: &Document) -> HashMap<String, HashSet<String>> {
 }
 
 pub(crate) fn validate_edit(before: &Document, next: &Document) -> Result<(), String> {
-    if before.symbols == next.symbols { return Ok(()); }
+    if before.symbols.shares_with(&next.symbols) || before.symbols == next.symbols { return Ok(()); }
     let old = graph(before);
     let new = graph(next);
     for (owner, refs) in &new {

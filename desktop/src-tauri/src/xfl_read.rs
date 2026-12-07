@@ -733,7 +733,7 @@ fn document(
         fps: frame_rate(root, notes),
         background: background(root),
         scenes,
-        symbols,
+        symbols: symbols.into(),
     }
 }
 
@@ -2129,7 +2129,7 @@ mod tests {
                     children: Vec::new(),
                 }],
             }],
-            symbols: Vec::new(),
+            symbols: Vec::new().into(),
         }
     }
 
@@ -3682,7 +3682,7 @@ mod tests {
                     children: Vec::new(),
                 }],
             }],
-            symbols: Vec::new(),
+            symbols: Vec::new().into(),
         }
     }
 }

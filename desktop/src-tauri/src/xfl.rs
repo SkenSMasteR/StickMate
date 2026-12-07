@@ -1741,7 +1741,7 @@ mod tests {
                 name: "Scene 1".to_string(),
                 layers: vec![layer(vec![key(0, shapes)], 1)],
             }],
-            symbols: Vec::new(),
+            symbols: Vec::new().into(),
         }
     }
 

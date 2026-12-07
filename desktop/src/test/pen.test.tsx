@@ -75,10 +75,10 @@ const base = { pointerId: 1, button: 0, buttons: 1, bubbles: true };
 describe("pen tool", () => {
   it("keeps a lifted stylus stroke visible while drawing the next stroke", async () => {
     const { doc } = await renderEditor();
-    const save = documents.docDraw;
+    const save = documents.docDrawUpdate;
     let resume!: () => void;
     const delay = new Promise<void>((resolve) => { resume = resolve; });
-    const pending = vi.spyOn(documents, "docDraw").mockImplementation(async (...args) => {
+    const pending = vi.spyOn(documents, "docDrawUpdate").mockImplementation(async (...args) => {
       await delay;
       return save(...args);
     });
