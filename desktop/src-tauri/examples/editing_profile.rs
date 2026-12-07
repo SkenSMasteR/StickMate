@@ -14,15 +14,30 @@ fn report(stage: &str, elapsed_ms: f64, bytes: usize, step: bool) {
 }
 
 fn main() {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let step = args.iter().any(|arg| arg == "--step");
-    for input in args.iter().filter(|arg| *arg != "--step") {
-        let path = Path::new(input);
+    let mut args = std::env::args().skip(1);
+    let mut inputs = Vec::new();
+    let mut step = false;
+    let mut document = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--step" => step = true,
+            "--document" => document = Some(args.next().expect("document output path is required")),
+            _ => inputs.push(arg),
+        }
+    }
+    assert!(document.is_none() || inputs.len() == 1, "document output requires exactly one input");
+    for input in inputs {
+        let path = Path::new(&input);
         let dir = tempfile::tempdir().unwrap();
         let (id, scene) = {
             let members = fla::read_members(&fs::read(path).unwrap()).unwrap();
             let xml = String::from_utf8(fla::member_bytes(&members, xfl::DOM_DOCUMENT).unwrap()).unwrap();
             let doc = xfl_read::parse(&xml, "Profile", &members).unwrap().doc;
+            if let Some(output) = &document {
+                let mut file = BufWriter::new(fs::File::create(output).unwrap());
+                serde_json::to_writer(&mut file, &doc).unwrap();
+                file.flush().unwrap();
+            }
             let recovery = Recovery { document: &doc, updated_at: 1 };
             let mut file = BufWriter::new(fs::File::create(dir.path().join(format!("{}.json", doc.id))).unwrap());
             serde_json::to_writer(&mut file, &recovery).unwrap();

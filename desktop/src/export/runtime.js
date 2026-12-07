@@ -2441,9 +2441,17 @@
     }
   }
 
-  function createAudio(project) {
+  const audioResources = new WeakMap();
+
+  function createAudio(project, previous) {
     const plan = audioPlan(project);
+    const assets = [...new Map(plan.map((event) => [event.asset.id, event.asset])).values()];
     const buffers = new Map();
+    const resources = new Map();
+    for (const asset of assets) {
+      const pending = audioResources.get(previous)?.get(asset.source);
+      if (pending) resources.set(asset.source, pending);
+    }
     const active = new Set();
     let context = null;
     let output = null;
@@ -2460,10 +2468,13 @@
       for (const source of active) { try { source.stop(); } catch {} }
       active.clear();
     };
-    const ready = () => prepared || (prepared = Promise.all([...new Map(plan.map((event) => [event.asset.id, event.asset])).values()].map(async (asset) => {
-      buffers.set(asset.id, await decodeSound(asset));
+    const ready = () => prepared || (prepared = Promise.all(assets.map(async (asset) => {
+      let pending = resources.get(asset.source);
+      if (!pending) { pending = decodeSound(asset); resources.set(asset.source, pending); }
+      try { buffers.set(asset.id, await pending); }
+      catch (error) { if (resources.get(asset.source) === pending) resources.delete(asset.source); throw error; }
     })).catch((error) => { prepared = null; throw error; }));
-    return {
+    const audio = {
       hasSounds: plan.length > 0,
       ready,
       stop,
@@ -2497,6 +2508,8 @@
       },
       dispose() { stop(); if (context) context.close(); }
     };
+    audioResources.set(audio, resources);
+    return audio;
   }
 
   function load(project) {

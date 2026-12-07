@@ -2,14 +2,16 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { emit } from "@tauri-apps/api/event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { store } from "./backend";
-import { flush, press, renderEditor } from "./utils";
+import { drag, flush, getCanvas, press, renderEditor } from "./utils";
 
 const audio = vi.hoisted(() => ({ hasSounds: true, current: null as number | null,
   ready: vi.fn(), start: vi.fn(), stop: vi.fn(), setMuted: vi.fn(), dispose: vi.fn(),
   position: () => audio.current }));
-vi.mock("@/lib/timeline-audio", () => ({ createTimelineAudio: () => audio }));
+const createAudio = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/timeline-audio", () => ({ createTimelineAudio: createAudio }));
 
 beforeEach(() => {
+  createAudio.mockImplementation(() => audio);
   audio.current = null;
   audio.ready.mockResolvedValue(undefined);
   audio.start.mockImplementation(async (position: number) => { audio.current = position; });
@@ -27,7 +29,18 @@ async function openAudioProject() {
     loops: 1, looping: false, effect: "none", envelope: [] };
   await act(async () => { await emit("editor-open", doc.id); });
   await waitFor(() => expect(screen.getByLabelText("Sound cue: music")).toBeTruthy());
+  return doc;
 }
+
+test("drawing hands reusable audio to the updated controller", async () => {
+  createAudio.mockImplementation(() => ({ ...audio }));
+  const doc = await openAudioProject();
+  const previous = createAudio.mock.results[createAudio.mock.results.length - 1].value;
+  await drag(getCanvas(), [[20, 20], [40, 40]]);
+  await waitFor(() => expect(store.get(doc.id)!.doc.scenes[0].layers[0].keys[0].shapes).toHaveLength(1));
+  expect(createAudio.mock.lastCall?.[2]).toBe(previous);
+  expect(audio.dispose).toHaveBeenCalled();
+});
 
 test("audio cues are visible and transport mute changes the output gain", async () => {
   await openAudioProject();

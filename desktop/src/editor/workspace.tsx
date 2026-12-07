@@ -583,15 +583,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const futureOnion = tab?.futureOnion ?? true;
   const playing = tab?.playing ?? false;
   const audioRef = useRef<TimelineAudio | null>(null);
+  const reusableAudioRef = useRef<TimelineAudio | null>(null);
   const audioRequestRef = useRef(0);
   const pendingAudioRef = useRef<number | null>(null);
   const audioFrameRef = useRef(frame);
   useEffect(() => {
-    if (!doc || !scene) return;
-    const audio = createTimelineAudio(scene.id.startsWith("symbol:") ? { ...doc, scenes: [scene] } : doc, scene.id);
+    if (!doc || !scene) { reusableAudioRef.current = null; return; }
+    const previous = reusableAudioRef.current;
+    reusableAudioRef.current = null;
+    const audio = createTimelineAudio(scene.id.startsWith("symbol:") ? { ...doc, scenes: [scene] } : doc, scene.id, previous ?? undefined);
     audioRef.current = audio;
     audio.ready().catch((error) => toast.error(String(error)));
-    return () => { audio.dispose(); if (audioRef.current === audio) audioRef.current = null; };
+    return () => { reusableAudioRef.current = audio; audio.dispose(); if (audioRef.current === audio) audioRef.current = null; };
   }, [doc, scene]);
 
   useEffect(() => {

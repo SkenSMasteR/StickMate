@@ -12,10 +12,10 @@ export interface TimelineAudio {
   dispose(): void;
 }
 
-export function createTimelineAudio(project: Document, sceneId?: string): TimelineAudio {
+export function createTimelineAudio(project: Document, sceneId?: string, previous?: TimelineAudio): TimelineAudio {
   const runtime = (globalThis as typeof globalThis & {
-    StickMate: { createAudio(project: unknown): TimelineAudio };
+    StickMate: { createAudio(project: unknown, previous?: TimelineAudio): TimelineAudio };
   }).StickMate;
   return runtime.createAudio({ ...project, scenes: sceneId ? project.scenes.filter((scene) => scene.id === sceneId) : project.scenes,
-    startFrame: 0, endFrame: null });
+    startFrame: 0, endFrame: null }, previous);
 }
