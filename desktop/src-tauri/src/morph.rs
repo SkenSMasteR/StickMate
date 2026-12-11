@@ -240,7 +240,9 @@ pub fn refresh(doc: &mut Document) {
     }
     for scene in &mut doc.scenes { layers(&mut scene.layers); }
     if doc.symbols.iter().any(|symbol| stale(&symbol.layers)) {
-        for symbol in &mut doc.symbols { layers(&mut symbol.layers); }
+        for symbol in &mut doc.symbols {
+            if stale(&symbol.layers) { layers(&mut symbol.layers); }
+        }
     }
 }
 

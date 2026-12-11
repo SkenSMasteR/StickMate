@@ -305,7 +305,7 @@ pub struct Symbol {
     pub name: String,
     #[serde(default)]
     pub kind: SymbolKind,
-    pub layers: Vec<Layer>,
+    pub layers: SymbolLayers,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2499,6 +2499,43 @@ impl Scene {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SymbolLayers(Arc<Vec<Layer>>);
+
+impl SymbolLayers {
+    pub(crate) fn shares_with(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+
+impl PartialEq for SymbolLayers {
+    fn eq(&self, other: &Self) -> bool { self.shares_with(other) || self.0 == other.0 }
+}
+
+impl From<Vec<Layer>> for SymbolLayers {
+    fn from(layers: Vec<Layer>) -> Self { Self(Arc::new(layers)) }
+}
+
+impl std::ops::Deref for SymbolLayers {
+    type Target = Vec<Layer>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl std::ops::DerefMut for SymbolLayers {
+    fn deref_mut(&mut self) -> &mut Self::Target { Arc::make_mut(&mut self.0) }
+}
+
+impl<'a> IntoIterator for &'a SymbolLayers {
+    type Item = &'a Layer;
+    type IntoIter = std::slice::Iter<'a, Layer>;
+    fn into_iter(self) -> Self::IntoIter { self.iter() }
+}
+
+impl<'a> IntoIterator for &'a mut SymbolLayers {
+    type Item = &'a mut Layer;
+    type IntoIter = std::slice::IterMut<'a, Layer>;
+    fn into_iter(self) -> Self::IntoIter { self.iter_mut() }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SymbolLibrary(Arc<Vec<Symbol>>);
@@ -2560,7 +2597,7 @@ impl Document {
     pub(crate) fn timeline_layers(&self, timeline: &str) -> Result<&Vec<Layer>, String> {
         if let Some(id) = timeline.strip_prefix("symbol:") {
             self.symbols.iter().find(|symbol| symbol.id == id)
-                .map(|symbol| &symbol.layers).ok_or_else(|| "unknown symbol".to_string())
+                .map(|symbol| &*symbol.layers).ok_or_else(|| "unknown symbol".to_string())
         } else {
             Ok(&self.scenes[self.scene_index(timeline)?].layers)
         }
@@ -2569,7 +2606,7 @@ impl Document {
     pub(crate) fn timeline_layers_mut(&mut self, timeline: &str) -> Result<&mut Vec<Layer>, String> {
         if let Some(id) = timeline.strip_prefix("symbol:") {
             self.symbols.iter_mut().find(|symbol| symbol.id == id)
-                .map(|symbol| &mut symbol.layers).ok_or_else(|| "unknown symbol".to_string())
+                .map(|symbol| &mut *symbol.layers).ok_or_else(|| "unknown symbol".to_string())
         } else {
             let index = self.scene_index(timeline)?;
             Ok(&mut self.scenes[index].layers)
@@ -6244,7 +6281,7 @@ mod tests {
         guide.keys[0].shapes = vec![stroke(1000.0)];
         let mut art = Layer::new("Art".into());
         art.keys[0].shapes = vec![stroke(10.0)];
-        doc.symbols.push(Symbol { id: "rig".into(), name: "Rig".into(), kind: SymbolKind::Graphic, layers: vec![guide, art] });
+        doc.symbols.push(Symbol { id: "rig".into(), name: "Rig".into(), kind: SymbolKind::Graphic, layers: vec![guide, art].into() });
         doc.scenes[0].layers[0].keys[0].shapes = vec![placed("rig", LoopMode::Loop, 0, true)];
         let frame = doc.evaluate_with_guides(&fixture.scene, 0, true).unwrap();
         let bounds = shape_bounds(&frame.layers[0].shapes[0]);
@@ -7680,6 +7717,68 @@ mod tests {
         assert!(!dir.join("broken.json").exists());
         assert!(store.take_problems().expect("report").is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symbol_history_shares_only_unchanged_artwork() {
+        let fixture = Fixture::new("symbol-layer-sharing");
+        let id = &fixture.doc.id;
+        fixture.store.create_symbol(id, "Character".into(), SymbolKind::Graphic).unwrap();
+        let before = fixture.store.create_symbol(id, "Other".into(), SymbolKind::Graphic).unwrap();
+        let renamed = fixture.store.set_symbol(id, &before.symbols[0].id, "Renamed".into(), SymbolKind::Graphic).unwrap();
+        for (old, new) in before.symbols.iter().zip(renamed.symbols.iter()) {
+            assert!(old.layers.shares_with(&new.layers));
+        }
+        let timeline = format!("symbol:{}", before.symbols[0].id);
+        let layer = &before.symbols[0].layers[0].id;
+        let edited = fixture.store.draw(id, &timeline, layer, 0, stroke(1.0)).unwrap();
+        assert!(!edited.symbols[0].layers.shares_with(&before.symbols[0].layers));
+        assert!(edited.symbols[1].layers.shares_with(&before.symbols[1].layers));
+        assert!(before.symbols[0].layers[0].keys[0].shapes.is_empty());
+        let undone = fixture.store.undo(id).unwrap();
+        assert_eq!(undone, renamed);
+        assert!(undone.symbols[0].layers.shares_with(&renamed.symbols[0].layers));
+        let redone = fixture.store.redo(id).unwrap();
+        assert_eq!(redone, edited);
+        assert!(redone.symbols[0].layers.shares_with(&edited.symbols[0].layers));
+        let root_edit = fixture.store.draw(id, &fixture.scene, &fixture.layer, 0, stroke(2.0)).unwrap();
+        assert!(root_edit.symbols.shares_with(&redone.symbols));
+        let json = serde_json::to_value(&root_edit).unwrap();
+        assert!(json["symbols"][0]["layers"].is_array());
+        let restored: Document = serde_json::from_value(json).unwrap();
+        assert_eq!(restored, root_edit);
+        assert!(!restored.symbols[0].layers.shares_with(&root_edit.symbols[0].layers));
+        assert_eq!(DocStore::load(fixture.store.dir.clone()).get(id).unwrap(), root_edit);
+    }
+
+    #[test]
+    fn refreshing_a_symbol_morph_keeps_other_artwork_shared() {
+        let fixture = Fixture::new("symbol-morph-sharing");
+        let id = &fixture.doc.id;
+        fixture.store.create_symbol(id, "Character".into(), SymbolKind::Graphic).unwrap();
+        let initial = fixture.store.create_symbol(id, "Other".into(), SymbolKind::Graphic).unwrap();
+        let path = |y: f64| Shape::Path { stroke_style: None,
+            nodes: [0.0, 20.0].iter().map(|&x| PathNode { point: Point { x, y }, handle_in: None, handle_out: None }).collect(),
+            closed: false, fill: "none".into(), stroke: "#000000".into(), width: 2.0, gradient: None };
+        for symbol in &initial.symbols {
+            let timeline = format!("symbol:{}", symbol.id);
+            let layer = &symbol.layers[0].id;
+            fixture.store.draw(id, &timeline, layer, 0, path(0.0)).unwrap();
+            fixture.store.keyframe(id, &timeline, layer, 10, true).unwrap();
+            fixture.store.draw(id, &timeline, layer, 10, path(20.0)).unwrap();
+            fixture.store.set_tween(id, &timeline, layer, 0, true, None).unwrap();
+        }
+        let before = fixture.store.get(id).unwrap();
+        let timeline = format!("symbol:{}", before.symbols[0].id);
+        let layer = &before.symbols[0].layers[0].id;
+        let edited = fixture.store.replace_shape(id, &timeline, layer, 10, 0, path(50.0)).unwrap();
+        assert!(!edited.symbols[0].layers.shares_with(&before.symbols[0].layers));
+        assert!(edited.symbols[1].layers.shares_with(&before.symbols[1].layers));
+        let morph = edited.symbols[0].layers[0].keys[0].morph.as_ref().unwrap();
+        assert_eq!(morph.source_end, vec![path(50.0)]);
+        assert_eq!(before.symbols[0].layers[0].keys[0].morph.as_ref().unwrap().source_end, vec![path(20.0)]);
+        assert_eq!(fixture.store.undo(id).unwrap(), before);
+        assert_eq!(fixture.store.redo(id).unwrap(), edited);
     }
 
     #[test]
@@ -12937,7 +13036,7 @@ mod tests {
             id: "y1".to_string(),
             name: "Guy".to_string(),
             kind: SymbolKind::MovieClip,
-            layers,
+            layers: layers.into(),
         }].into();
         let stored = serde_json::to_value(&doc).expect("json");
         assert_eq!(stored["symbols"][0]["kind"], "movieClip");
@@ -13137,7 +13236,7 @@ mod tests {
             id: id.to_string(),
             name: "Hero".to_string(),
             kind: SymbolKind::Graphic,
-            layers,
+            layers: layers.into(),
         }
     }
 

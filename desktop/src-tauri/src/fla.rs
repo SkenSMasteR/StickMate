@@ -708,7 +708,7 @@ mod tests {
                 }],
                 folder: false,
                 children: Vec::new(),
-            }],
+            }].into(),
         }
     }
 

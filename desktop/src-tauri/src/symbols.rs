@@ -101,7 +101,7 @@ impl DocStore {
     pub(crate) fn create_symbol(&self, id: &str, name: String, kind: SymbolKind) -> Result<Document, String> {
         self.edit_named(id, "create_symbol", |doc| {
             let name = symbol_name(doc, &name, None)?;
-            doc.symbols.push(Symbol { id: new_id("y"), name, kind, layers: vec![Layer::new("Layer 1".into())] });
+            doc.symbols.push(Symbol { id: new_id("y"), name, kind, layers: vec![Layer::new("Layer 1".into())].into() });
             Ok(())
         })
     }
@@ -183,7 +183,7 @@ impl DocStore {
             shapes.insert(first, instance(&symbol_id, origin));
             let mut layer = Layer::new("Layer 1".into());
             layer.keys[0].shapes = converted;
-            doc.symbols.push(Symbol { id: symbol_id, name, kind, layers: vec![layer] });
+            doc.symbols.push(Symbol { id: symbol_id, name, kind, layers: vec![layer].into() });
             Ok(())
         })
     }
@@ -323,6 +323,7 @@ mod tests {
         let copy = &doc.symbols[1];
         assert_eq!(copy.name, "Head copy");
         assert_ne!(copy.layers[0].id, a.layers[0].id);
+        assert!(!copy.layers.shares_with(&doc.symbols[0].layers));
         f.store.draw(&f.doc.id, &format!("symbol:{}", copy.id), &copy.layers[0].id, 0, rect(50.0)).unwrap();
         let doc = f.store.get(&f.doc.id).unwrap();
         assert_eq!(doc.symbols[0].layers[0].keys[0].shapes.len(), 1);

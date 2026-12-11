@@ -242,7 +242,7 @@ fn symbol(
         id: id.to_string(),
         name: root.attr("name").unwrap_or(stem).to_string(),
         kind: symbol_kind(root.attr("symbolType")),
-        layers,
+        layers: layers.into(),
     })
 }
 
