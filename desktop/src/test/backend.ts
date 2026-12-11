@@ -2029,6 +2029,7 @@ export interface State {
 export const store = new Map<string, State>();
 const stepNames = new WeakMap<Document, string>();
 const resourceVersions = new WeakMap<Document, string>();
+const soundsVersions = new WeakMap<Document, string>();
 
 function resourceVersion(doc: Document): string {
   let version = resourceVersions.get(doc);
@@ -2036,10 +2037,17 @@ function resourceVersion(doc: Document): string {
   return version;
 }
 
+function soundsVersion(doc: Document): string {
+  let version = soundsVersions.get(doc);
+  if (!version) { version = id("sounds"); soundsVersions.set(doc, version); }
+  return version;
+}
+
 function copyResourceVersion(before: Document, after: Document): void {
-  const same = JSON.stringify(before.symbols) === JSON.stringify(after.symbols)
-    && JSON.stringify(before.sounds) === JSON.stringify(after.sounds);
+  const sameSounds = JSON.stringify(before.sounds) === JSON.stringify(after.sounds);
+  const same = JSON.stringify(before.symbols) === JSON.stringify(after.symbols) && sameSounds;
   resourceVersions.set(after, same ? resourceVersion(before) : id("resources"));
+  soundsVersions.set(after, sameSounds ? soundsVersion(before) : id("sounds"));
 }
 
 function state(docId: string): State {
@@ -2261,7 +2269,8 @@ mockIPC(
         const current = state(a.id as string);
         current.updated_at = Date.now();
         const document = structuredClone(current.doc);
-        return command === "doc_get" ? document : { document, resourceVersion: resourceVersion(current.doc), resourcesOmitted: false };
+        return command === "doc_get" ? document : { document, resourceVersion: resourceVersion(current.doc), resourcesOmitted: false,
+          soundsVersion: soundsVersion(current.doc), soundsOmitted: false };
       }
       case "doc_close":
         store.delete(a.id as string);
@@ -2527,8 +2536,10 @@ mockIPC(
         if (command === "doc_draw") return document;
         const version = resourceVersion(document);
         const resourcesOmitted = a.resourceVersion === version;
-        return { document: resourcesOmitted ? { ...document, sounds: [], symbols: [] } : document,
-          resourceVersion: version, resourcesOmitted };
+        const audioVersion = soundsVersion(document);
+        const soundsOmitted = resourcesOmitted || a.soundsVersion === audioVersion;
+        return { document: { ...document, symbols: resourcesOmitted ? [] : document.symbols, sounds: soundsOmitted ? [] : document.sounds },
+          resourceVersion: version, resourcesOmitted, soundsVersion: audioVersion, soundsOmitted };
       }
       case "doc_set_keyframes": {
         const run = a.run as Shape[][];

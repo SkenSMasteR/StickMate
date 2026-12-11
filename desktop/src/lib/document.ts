@@ -1311,10 +1311,10 @@ export function docRecoveryReport(): Promise<string[]> {
 
 export async function docGet(id: string): Promise<Document> {
   const reply = await invoke<DocumentUpdate>("doc_get_update", { id });
-  if (reply.resourcesOmitted || reply.document.id !== id) {
+  if (reply.resourcesOmitted || reply.soundsOmitted || reply.document.id !== id) {
     throw new Error("Document reply is missing its resources");
   }
-  drawingResources.set(reply.document, reply.resourceVersion);
+  drawingResources.set(reply.document, { resources: reply.resourceVersion, sounds: reply.soundsVersion });
   return reply.document;
 }
 
@@ -1492,12 +1492,14 @@ export function docSetLabel(
   return invoke<Document>("doc_set_label", { id, sceneId, layerId, frame, label });
 }
 
-const drawingResources = new WeakMap<Document, string>();
+const drawingResources = new WeakMap<Document, { resources: string; sounds?: string }>();
 
 interface DocumentUpdate {
   document: Document;
   resourceVersion: string;
   resourcesOmitted: boolean;
+  soundsVersion?: string;
+  soundsOmitted?: boolean;
 }
 
 export async function docDrawUpdate(
@@ -1509,15 +1511,17 @@ export async function docDrawUpdate(
 ): Promise<Document> {
   const known = drawingResources.get(document);
   const reply = await invoke<DocumentUpdate>("doc_draw_update", {
-    id: document.id, sceneId, layerId, frame, shape, resourceVersion: known ?? null
+    id: document.id, sceneId, layerId, frame, shape, resourceVersion: known?.resources ?? null,
+    soundsVersion: known?.sounds ?? null
   });
-  if (reply.document.id !== document.id || (reply.resourcesOmitted && (!known || reply.resourceVersion !== known))) {
+  if (reply.document.id !== document.id || (reply.resourcesOmitted && (!known || reply.resourceVersion !== known.resources))
+    || (!reply.resourcesOmitted && reply.soundsOmitted && (!known?.sounds || reply.soundsVersion !== known.sounds))) {
     throw new Error("Drawing reply does not match the cached document resources");
   }
   const next = reply.resourcesOmitted
     ? { ...reply.document, sounds: document.sounds, symbols: document.symbols }
-    : reply.document;
-  drawingResources.set(next, reply.resourceVersion);
+    : reply.soundsOmitted ? { ...reply.document, sounds: document.sounds } : reply.document;
+  drawingResources.set(next, { resources: reply.resourceVersion, sounds: reply.soundsVersion });
   return next;
 }
 

@@ -3759,6 +3759,7 @@ struct DocState {
     current_at: u64,
     updated_at: u64,
     resource_version: String,
+    sounds_version: String,
 }
 
 #[derive(Serialize)]
@@ -3767,6 +3768,8 @@ pub struct DocumentUpdate {
     pub document: Document,
     pub resource_version: String,
     pub resources_omitted: bool,
+    pub sounds_version: String,
+    pub sounds_omitted: bool,
 }
 
 fn same_resources(before: &Document, after: &Document) -> bool {
@@ -3774,14 +3777,16 @@ fn same_resources(before: &Document, after: &Document) -> bool {
         && before.sounds == after.sounds
 }
 
-fn document_update(state: &DocState, resource_version: Option<&str>) -> DocumentUpdate {
+fn document_update(state: &DocState, resource_version: Option<&str>, sounds_version: Option<&str>) -> DocumentUpdate {
     let resources_omitted = resource_version == Some(state.resource_version.as_str());
+    let sounds_omitted = resources_omitted || sounds_version == Some(state.sounds_version.as_str());
     let mut document = state.doc.clone();
     if resources_omitted {
         document.symbols = SymbolLibrary::default();
-        document.sounds.clear();
     }
-    DocumentUpdate { document, resource_version: state.resource_version.clone(), resources_omitted }
+    if sounds_omitted { document.sounds.clear(); }
+    DocumentUpdate { document, resource_version: state.resource_version.clone(), resources_omitted,
+        sounds_version: state.sounds_version.clone(), sounds_omitted }
 }
 
 pub struct DocStore {
@@ -3826,6 +3831,7 @@ impl DocStore {
                             current_at: file.updated_at,
                             updated_at: file.updated_at,
                             resource_version: new_id("resources"),
+                            sounds_version: new_id("sounds"),
                         },
                     );
                 }
@@ -3894,6 +3900,7 @@ impl DocStore {
         }
         let at = now();
         let changed_resources = !same_resources(&state.doc, &next);
+        let changed_sounds = state.doc.sounds != next.sounds;
         self.write_document(&next, at)?;
         let before = std::mem::replace(&mut state.doc, next);
         state.undo.push(HistoryEntry {
@@ -3909,6 +3916,7 @@ impl DocStore {
         state.current_at = at;
         state.updated_at = at;
         if changed_resources { state.resource_version = new_id("resources"); }
+        if changed_sounds { state.sounds_version = new_id("sounds"); }
         Ok(response(state))
     }
 
@@ -3942,6 +3950,7 @@ impl DocStore {
             redo: Vec::new(),
             current_name: "new_document".to_string(),
             resource_version: new_id("resources"),
+            sounds_version: new_id("sounds"),
             current_at: now(),
             updated_at: now(),
         };
@@ -3987,7 +3996,7 @@ impl DocStore {
         let state = docs.get_mut(id).ok_or_else(|| "unknown document".to_string())?;
         state.updated_at = now();
         self.write(state)?;
-        Ok(document_update(state, None))
+        Ok(document_update(state, None, None))
     }
 
     pub fn close(&self, id: &str) -> Result<(), String> {
@@ -4403,7 +4412,11 @@ impl DocStore {
     }
 
     pub fn draw_update(&self, id: &str, scene_id: &str, layer_id: &str, frame: u32, shape: Shape, resource_version: Option<&str>) -> Result<DocumentUpdate, String> {
-        self.draw_with(id, scene_id, layer_id, frame, shape, |state| document_update(state, resource_version))
+        self.draw_update_parts(id, scene_id, layer_id, frame, shape, resource_version, None)
+    }
+
+    pub fn draw_update_parts(&self, id: &str, scene_id: &str, layer_id: &str, frame: u32, shape: Shape, resource_version: Option<&str>, sounds_version: Option<&str>) -> Result<DocumentUpdate, String> {
+        self.draw_with(id, scene_id, layer_id, frame, shape, |state| document_update(state, resource_version, sounds_version))
     }
 
     fn draw_with<R>(&self, id: &str, scene_id: &str, layer_id: &str, frame: u32, shape: Shape, response: impl FnOnce(&DocState) -> R) -> Result<R, String> {
@@ -5175,6 +5188,7 @@ impl DocStore {
         let previous = state.undo.last().ok_or_else(|| "nothing to undo".to_string())?;
         let at = now();
         let changed_resources = !same_resources(&state.doc, &previous.doc);
+        let changed_sounds = state.doc.sounds != previous.doc.sounds;
         self.write_document(&previous.doc, at)?;
         let previous = state.undo.pop().unwrap();
         state.redo.push(HistoryEntry {
@@ -5186,6 +5200,7 @@ impl DocStore {
         state.current_at = previous.at;
         state.updated_at = at;
         if changed_resources { state.resource_version = new_id("resources"); }
+        if changed_sounds { state.sounds_version = new_id("sounds"); }
         Ok(state.doc.clone())
     }
 
@@ -5195,6 +5210,7 @@ impl DocStore {
         let next = state.redo.last().ok_or_else(|| "nothing to redo".to_string())?;
         let at = now();
         let changed_resources = !same_resources(&state.doc, &next.doc);
+        let changed_sounds = state.doc.sounds != next.doc.sounds;
         self.write_document(&next.doc, at)?;
         let next = state.redo.pop().unwrap();
         state.undo.push(HistoryEntry {
@@ -5206,6 +5222,7 @@ impl DocStore {
         state.current_at = next.at;
         state.updated_at = at;
         if changed_resources { state.resource_version = new_id("resources"); }
+        if changed_sounds { state.sounds_version = new_id("sounds"); }
         Ok(state.doc.clone())
     }
 
@@ -5253,6 +5270,7 @@ impl DocStore {
             &state.doc
         };
         let changed_resources = !same_resources(&state.doc, target);
+        let changed_sounds = state.doc.sounds != target.sounds;
         let at = now();
         self.write_document(target, at)?;
         while state.undo.len() > index {
@@ -5277,6 +5295,7 @@ impl DocStore {
         }
         state.updated_at = at;
         if changed_resources { state.resource_version = new_id("resources"); }
+        if changed_sounds { state.sounds_version = new_id("sounds"); }
         Ok(state.doc.clone())
     }
 
@@ -5714,8 +5733,9 @@ pub fn doc_draw_update(
     frame: u32,
     shape: Shape,
     resource_version: Option<String>,
+    sounds_version: Option<String>,
 ) -> Result<DocumentUpdate, String> {
-    store.draw_update(&id, &scene_id, &layer_id, frame, shape, resource_version.as_deref())
+    store.draw_update_parts(&id, &scene_id, &layer_id, frame, shape, resource_version.as_deref(), sounds_version.as_deref())
 }
 
 #[tauri::command]
@@ -7633,6 +7653,71 @@ mod tests {
     }
 
     #[test]
+    fn symbol_updates_reuse_audio_without_changing_legacy_replies() {
+        let fixture = Fixture::new("symbol-audio");
+        let id = &fixture.doc.id;
+        let symbol_doc = fixture.store.create_symbol(id, "Character".into(), SymbolKind::Graphic).unwrap();
+        let timeline = format!("symbol:{}", symbol_doc.symbols[0].id);
+        let layer = &symbol_doc.symbols[0].layers[0].id;
+        let wave = crate::sound::wave(&[0; 8192], 44100, 1, 16).unwrap();
+        fixture.store.edit(id, |doc| {
+            doc.sounds.push(crate::sound::SoundAsset { id: "voice".into(), name: "Voice".into(),
+                source: crate::sound::source("wav", &wave).into(), sample_rate: 44100, channels: 1, samples: 4096 });
+            Ok(())
+        }).unwrap();
+        let initial = fixture.store.get_update(id).unwrap();
+        assert!(!initial.sounds_omitted);
+        let changed = fixture.store.draw_update_parts(id, &timeline, layer, 0, stroke(1.0),
+            Some(&initial.resource_version), Some(&initial.sounds_version)).unwrap();
+        assert!(!changed.resources_omitted && changed.sounds_omitted);
+        assert!(changed.document.sounds.is_empty());
+        assert_eq!(changed.document.symbols[0].layers[0].keys[0].shapes.len(), 1);
+        assert_eq!(changed.sounds_version, initial.sounds_version);
+        let legacy = fixture.store.draw_update(id, &timeline, layer, 0, stroke(2.0), Some(&changed.resource_version)).unwrap();
+        assert!(!legacy.resources_omitted && !legacy.sounds_omitted);
+        assert_eq!(legacy.document.sounds, initial.document.sounds);
+        let full = fixture.store.get(id).unwrap();
+        assert_eq!(full.sounds, initial.document.sounds);
+        assert_eq!(DocStore::load(fixture.store.dir.clone()).get(id).unwrap(), full);
+    }
+
+    #[test]
+    fn audio_cache_versions_follow_history_and_checkpoint_restoration() {
+        let fixture = Fixture::new("audio-versions");
+        let id = &fixture.doc.id;
+        let wave = crate::sound::wave(&[0; 4], 44100, 1, 16).unwrap();
+        fixture.store.edit(id, |doc| {
+            doc.sounds.push(crate::sound::SoundAsset { id: "voice".into(), name: "Voice".into(),
+                source: crate::sound::source("wav", &wave).into(), sample_rate: 44100, channels: 1, samples: 2 });
+            Ok(())
+        }).unwrap();
+        let initial = fixture.store.get_update(id).unwrap();
+        let version = || fixture.store.docs.lock().unwrap().get(id).unwrap().sounds_version.clone();
+        fixture.store.draw(id, &fixture.scene, &fixture.layer, 0, stroke(1.0)).unwrap();
+        assert_eq!(version(), initial.sounds_version);
+        fixture.store.edit(id, |doc| { doc.sounds[0].name = "Changed".into(); Ok(()) }).unwrap();
+        let changed = version();
+        assert_ne!(changed, initial.sounds_version);
+        fixture.store.undo(id).unwrap();
+        let undone = version();
+        assert_ne!(undone, changed);
+        fixture.store.redo(id).unwrap();
+        let redone = version();
+        assert_ne!(redone, undone);
+        fixture.store.jump(id, 2).unwrap();
+        let jumped = version();
+        assert_ne!(jumped, redone);
+        let checkpoint = fixture.store.checkpoint_save(id, "Before".into()).unwrap();
+        fixture.store.edit(id, |doc| { doc.sounds[0].name = "Again".into(); Ok(()) }).unwrap();
+        fixture.store.checkpoint_restore(id, &checkpoint.id).unwrap();
+        assert_ne!(version(), jumped);
+        let reply = fixture.store.draw_update_parts(id, &fixture.scene, &fixture.layer, 0, stroke(2.0),
+            Some(&initial.resource_version), Some(&initial.sounds_version)).unwrap();
+        assert!(!reply.sounds_omitted);
+        assert_eq!(reply.document.sounds[0].name, "Voice");
+    }
+
+    #[test]
     fn compact_drawing_replies_preserve_saved_resources_and_history() {
         let fixture = Fixture::new("compact-draw");
         let id = &fixture.doc.id;
@@ -7774,6 +7859,12 @@ mod tests {
         let before = fixture.store.undo(id).unwrap();
         let history = serde_json::to_value(fixture.store.history(id).unwrap()).unwrap();
         let current = || fixture.store.docs.lock().unwrap().get(id).unwrap().doc.clone();
+        let versions = || {
+            let docs = fixture.store.docs.lock().unwrap();
+            let state = docs.get(id).unwrap();
+            (state.resource_version.clone(), state.sounds_version.clone())
+        };
+        let original_versions = versions();
         let blocked = fixture.store.dir.join(format!("{id}.tmp"));
         fs::create_dir(&blocked).unwrap();
         assert!(fixture.store.draw(id, &fixture.scene, &fixture.layer, 0, stroke(30.0)).is_err());
@@ -7788,6 +7879,14 @@ mod tests {
         assert!(fixture.store.jump(id, 0).is_err());
         assert_eq!(current(), before);
         assert_eq!(serde_json::to_value(fixture.store.history(id).unwrap()).unwrap(), history);
+        let wave = crate::sound::wave(&[0; 4], 44100, 1, 16).unwrap();
+        assert!(fixture.store.edit(id, |doc| {
+            doc.sounds.push(crate::sound::SoundAsset { id: "voice".into(), name: "Voice".into(),
+                source: crate::sound::source("wav", &wave).into(), sample_rate: 44100, channels: 1, samples: 2 });
+            Ok(())
+        }).is_err());
+        assert_eq!(current(), before);
+        assert_eq!(versions(), original_versions);
         fs::remove_dir(&blocked).unwrap();
         assert_eq!(fixture.target(&fixture.store.redo(id).unwrap()).keys[0].shapes.len(), 2);
         assert_eq!(fixture.store.undo(id).unwrap(), before);

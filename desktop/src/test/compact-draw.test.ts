@@ -11,10 +11,10 @@ const document = (): Document => ({ id: "drawing", name: "Drawing", width: 100, 
   symbols: [{ id: "symbol", name: "Character", kind: "graphic", layers: [] }] });
 const draw = (doc: Document) => docDrawUpdate(doc, "scene", "layer", 0, stroke);
 
-async function cached() {
+async function cached(soundsVersion?: string) {
   const doc = document();
   const full = structuredClone(doc);
-  invoke.mockResolvedValueOnce({ document: full, resourceVersion: "first", resourcesOmitted: false });
+  invoke.mockResolvedValueOnce({ document: full, resourceVersion: "first", resourcesOmitted: false, soundsVersion, soundsOmitted: false });
   const next = await draw(doc);
   expect(invoke.mock.lastCall?.[1].resourceVersion).toBeNull();
   invoke.mockClear();
@@ -54,6 +54,36 @@ test("mismatched compact resources are rejected", async () => {
   const doc = await cached();
   invoke.mockResolvedValueOnce({ document: { ...doc, sounds: [], symbols: [] }, resourceVersion: "different", resourcesOmitted: true });
   await expect(draw(doc)).rejects.toThrow("does not match");
+});
+
+test("symbol changes accept fresh library data while retaining unchanged audio", async () => {
+  const doc = await cached("audio");
+  const symbols = [{ ...doc.symbols![0], name: "Edited" }];
+  invoke.mockResolvedValueOnce({ document: { ...doc, symbols, sounds: [] }, resourceVersion: "changed", resourcesOmitted: false,
+    soundsVersion: "audio", soundsOmitted: true });
+  const next = await draw(doc);
+  expect(next.symbols).toBe(symbols);
+  expect(next.sounds).toBe(doc.sounds);
+  expect(invoke.mock.lastCall?.[1].soundsVersion).toBe("audio");
+});
+
+test("audio-only omissions require the matching audio version", async () => {
+  const doc = await cached("audio");
+  invoke.mockResolvedValueOnce({ document: { ...doc, sounds: [] }, resourceVersion: "changed", resourcesOmitted: false,
+    soundsVersion: "different", soundsOmitted: true });
+  await expect(draw(doc)).rejects.toThrow("does not match");
+});
+
+test("replaced audio becomes the resource used by later symbol changes", async () => {
+  const doc = await cached("audio");
+  const sounds = [{ ...doc.sounds![0], source: "data:audio/wav;base64,AQ==" }];
+  invoke.mockResolvedValueOnce({ document: { ...doc, sounds }, resourceVersion: "changed", resourcesOmitted: false,
+    soundsVersion: "replacement", soundsOmitted: false });
+  const replaced = await draw(doc);
+  expect(replaced.sounds).toBe(sounds);
+  invoke.mockResolvedValueOnce({ document: { ...replaced, sounds: [], name: "Symbol edit" }, resourceVersion: "again", resourcesOmitted: false,
+    soundsVersion: "replacement", soundsOmitted: true });
+  expect((await draw(replaced)).sounds).toBe(sounds);
 });
 
 test("opening a project primes resources for its first stroke", async () => {

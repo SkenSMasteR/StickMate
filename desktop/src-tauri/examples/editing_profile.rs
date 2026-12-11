@@ -1,5 +1,5 @@
 use std::{fs, io::{self, BufReader, BufWriter, Write}, path::Path, time::Instant};
-use stickmate_lib::{document::{DocStore, Point, Shape}, fla, xfl, xfl_read};
+use stickmate_lib::{document::{DocStore, Document, Layer, Point, Shape}, fla, xfl, xfl_read};
 
 #[derive(serde::Serialize)]
 struct Recovery<'a> {
@@ -23,21 +23,34 @@ fn profile_reply<T: serde::Serialize>(reply: T, started: Instant, step: bool) {
     report("settled", 0.0, 0, step);
 }
 
+fn timeline_layers<'a>(doc: &'a Document, timeline: &str) -> &'a [Layer] {
+    if let Some(symbol) = timeline.strip_prefix("symbol:") {
+        &doc.symbols.iter().find(|item| item.id == symbol).unwrap().layers
+    } else {
+        &doc.scenes.iter().find(|item| item.id == timeline).unwrap().layers
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut inputs = Vec::new();
     let mut step = false;
     let mut compact = false;
+    let mut audio_cache = false;
+    let mut symbol = false;
     let mut document = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--step" => step = true,
             "--compact" => compact = true,
+            "--audio-cache" => audio_cache = true,
+            "--symbol" => symbol = true,
             "--document" => document = Some(args.next().expect("document output path is required")),
             _ => inputs.push(arg),
         }
     }
     assert!(document.is_none() || inputs.len() == 1, "document output requires exactly one input");
+    assert!(!audio_cache || compact, "audio caching requires compact replies");
     for input in inputs {
         let path = Path::new(&input);
         let dir = tempfile::tempdir().unwrap();
@@ -54,11 +67,21 @@ fn main() {
             let mut file = BufWriter::new(fs::File::create(dir.path().join(format!("{}.json", doc.id))).unwrap());
             serde_json::to_writer(&mut file, &recovery).unwrap();
             file.flush().unwrap();
-            (doc.id.clone(), doc.scenes[0].id.clone(), doc.sounds.len(), doc.symbols.len())
+            let scene = if symbol { format!("symbol:{}", doc.symbols.first().expect("symbol profiling requires a library").id) }
+                else { doc.scenes[0].id.clone() };
+            (doc.id.clone(), scene, doc.sounds.len(), doc.symbols.len())
         };
         let store = DocStore::load(dir.path().to_path_buf());
-        let layer = store.add_layer(&id, &scene, "Timing".into(), None).unwrap().scenes[0].layers[0].id.clone();
-        let mut resource_version = compact.then(|| store.get_update(&id).unwrap().resource_version);
+        let layer = {
+            let added = store.add_layer(&id, &scene, "Timing".into(), None).unwrap();
+            timeline_layers(&added, &scene)[0].id.clone()
+        };
+        let mut sounds_version = None;
+        let mut resource_version = compact.then(|| {
+            let reply = store.get_update(&id).unwrap();
+            if audio_cache { sounds_version = Some(reply.sounds_version); }
+            reply.resource_version
+        });
         report("ready", 0.0, 0, step);
         for index in 0..3 {
             let started = Instant::now();
@@ -67,8 +90,9 @@ fn main() {
                 color: "#000000".into(), width: 2.0,
             };
             if compact {
-                let reply = store.draw_update(&id, &scene, &layer, 0, shape, resource_version.as_deref()).unwrap();
+                let reply = store.draw_update_parts(&id, &scene, &layer, 0, shape, resource_version.as_deref(), sounds_version.as_deref()).unwrap();
                 resource_version = Some(reply.resource_version.clone());
+                if audio_cache { sounds_version = Some(reply.sounds_version.clone()); }
                 profile_reply(reply, started, step);
             } else {
                 profile_reply(store.draw(&id, &scene, &layer, 0, shape).unwrap(), started, step);
@@ -76,16 +100,21 @@ fn main() {
         }
         let started = Instant::now();
         let undone = store.undo(&id).unwrap();
-        assert_eq!(undone.scenes[0].layers[0].keys[0].shapes.len(), 2);
+        assert_eq!(timeline_layers(&undone, &scene)[0].keys[0].shapes.len(), 2);
         drop(undone);
         report("undo", started.elapsed().as_secs_f64() * 1000.0, 0, step);
         let started = Instant::now();
         let redone = store.redo(&id).unwrap();
-        assert_eq!(redone.scenes[0].layers[0].keys[0].shapes.len(), 3);
+        assert_eq!(timeline_layers(&redone, &scene)[0].keys[0].shapes.len(), 3);
         drop(redone);
         report("redo", started.elapsed().as_secs_f64() * 1000.0, 0, step);
         let recovered: serde_json::Value = serde_json::from_reader(BufReader::new(fs::File::open(dir.path().join(format!("{id}.json"))).unwrap())).unwrap();
-        assert_eq!(recovered["document"]["scenes"][0]["layers"][0]["keys"][0]["shapes"].as_array().unwrap().len(), 3);
+        let recovered_timeline = if let Some(symbol) = scene.strip_prefix("symbol:") {
+            recovered["document"]["symbols"].as_array().unwrap().iter().find(|item| item["id"].as_str() == Some(symbol)).unwrap()
+        } else {
+            recovered["document"]["scenes"].as_array().unwrap().iter().find(|item| item["id"].as_str() == Some(scene.as_str())).unwrap()
+        };
+        assert_eq!(recovered_timeline["layers"][0]["keys"][0]["shapes"].as_array().unwrap().len(), 3);
         assert_eq!(recovered["document"]["sounds"].as_array().map_or(0, Vec::len), sound_count);
         assert_eq!(recovered["document"]["symbols"].as_array().unwrap().len(), symbol_count);
         println!("{}", serde_json::json!({ "stage": "verified", "file": path.file_name().unwrap().to_string_lossy() }));
