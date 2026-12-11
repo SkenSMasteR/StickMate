@@ -4,6 +4,7 @@ import Titlebar from "@/app/Titlebar";
 import { useI18n } from "@/i18n";
 import { useConfirm } from "@/lib/confirm";
 import { usePrefs } from "@/lib/prefs";
+import { PanelSnapshotCache } from "@/lib/panel-sync";
 import {
   emitPanelChanged,
   emitPanelClosed,
@@ -53,7 +54,7 @@ export default function DetachedPanel() {
   const [paletteCommand, setPaletteCommand] = useState<string | null>(null);
   const docsRef = useRef(docs);
   docsRef.current = docs;
-  const lastSent = useRef<string | null>(null);
+  const lastSent = useRef(new PanelSnapshotCache());
 
   const openPalette = useCallback((commandId?: string) => {
     setPaletteCommand(commandId ?? null);
@@ -124,17 +125,17 @@ export default function DetachedPanel() {
 
   useEffect(() => {
     if (!panel || !activeId) {
+      lastSent.current.clear();
       return;
     }
     const doc = docs[activeId];
     if (!doc) {
+      lastSent.current.clear();
       return;
     }
-    const json = JSON.stringify(doc);
-    if (lastSent.current === json) {
+    if (!lastSent.current.shouldSend(activeId, doc, true)) {
       return;
     }
-    lastSent.current = json;
     void emitPanelChanged(activeId, doc);
   }, [docs, activeId, panel]);
 

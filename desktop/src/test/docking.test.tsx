@@ -307,6 +307,55 @@ describe("detaching", () => {
 });
 
 describe("detached panel window", () => {
+  test("docked editing sends no panel document snapshots", async () => {
+    const sent = await capture<{ id: string; doc: Document }>("panel-doc");
+    const { doc } = await renderEditor();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: en["command.insertFrame"] }));
+    });
+    await waitFor(() => expect(store.get(doc.id)!.doc.scenes[0].layers[0].length).toBe(2));
+    await flush();
+    expect(sent.payloads).toHaveLength(0);
+    sent.stop();
+  }, 30000);
+
+  test("a ready panel receives edits until it closes", async () => {
+    const { doc } = await renderEditor();
+    const sent = await capture<{ id: string; doc: Document }>("panel-doc");
+    await act(async () => { await emit("panel-ready", "timeline"); });
+    await waitFor(() => expect(sent.payloads.some((payload) => payload.id === doc.id)).toBe(true));
+    await panelMenu("side");
+    await choose(en["panel.hide"]);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: en["command.insertFrame"] }));
+    });
+    await waitFor(() => expect(sent.payloads.some((payload) => payload.doc.scenes[0].layers[0].length === 2)).toBe(true));
+    await act(async () => { await emit("panel-closed", "timeline"); });
+    await flush();
+    const count = sent.payloads.length;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: en["command.insertFrame"] }));
+    });
+    await waitFor(() => expect(store.get(doc.id)!.doc.scenes[0].layers[0].length).toBe(3));
+    await waitFor(() => expect(screen.getByText("/ 3")).toBeTruthy());
+    await flush();
+    expect(sent.payloads).toHaveLength(count);
+    sent.stop();
+  }, 30000);
+
+  test("panels follow a return to an unchanged project", async () => {
+    const { doc } = await renderEditor();
+    const other = await docNew("Other", 800, 600, 24, "#ffffff");
+    const sent = await capture<{ id: string; doc: Document }>("panel-doc");
+    await act(async () => { await emit("panel-ready", "timeline"); });
+    await waitFor(() => expect(sent.payloads[sent.payloads.length - 1]?.id).toBe(doc.id));
+    await act(async () => { await emit("editor-open", other.id); });
+    await waitFor(() => expect(sent.payloads[sent.payloads.length - 1]?.id).toBe(other.id));
+    await act(async () => { await emit("editor-open", doc.id); });
+    await waitFor(() => expect(sent.payloads[sent.payloads.length - 1]?.id).toBe(doc.id));
+    sent.stop();
+  }, 30000);
+
   test("adopts the broadcast document and reports edits back", async () => {
     const doc = await docNew("Test", 800, 600, 24, "#ffffff");
     const changed = await capture<{ id: string; doc: Document }>("panel-changed");

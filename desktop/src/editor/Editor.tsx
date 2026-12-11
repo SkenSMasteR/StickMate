@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { useI18n } from "@/i18n";
 import { useConfirm } from "@/lib/confirm";
 import { usePrefs } from "@/lib/prefs";
+import { PanelSnapshotCache } from "@/lib/panel-sync";
 import { cn } from "@/lib/utils";
 import {
   cloneLayout,
@@ -80,7 +81,17 @@ export default function Editor() {
   idsRef.current = ids;
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
-  const lastSent = useRef(new Map<string, string>());
+  const lastSent = useRef(new PanelSnapshotCache());
+  const readyPanels = useRef(new Set<PanelId>());
+  const configuredPanels = useRef<PanelId[]>([]);
+
+  useEffect(() => {
+    for (const panel of configuredPanels.current) {
+      if (!layout.detached.includes(panel)) readyPanels.current.delete(panel);
+    }
+    configuredPanels.current = layout.detached;
+    if (!layout.detached.length && !readyPanels.current.size) lastSent.current.clear();
+  }, [layout.detached]);
 
   const openPalette = useCallback((commandId?: string) => {
     setPaletteCommand(commandId ?? null);
@@ -146,6 +157,7 @@ export default function Editor() {
   );
 
   const reattach = useCallback((panel: PanelId) => {
+    readyPanels.current.delete(panel);
     const origin = origins.current.get(panel);
     origins.current.delete(panel);
     setLayout((prev) => reattachLayout(prev, panel, origin?.zone, origin?.index));
@@ -202,20 +214,21 @@ export default function Editor() {
 
   useEffect(() => {
     if (!doc || !activeId) {
+      lastSent.current.clear();
       return;
     }
-    const json = JSON.stringify(doc);
-    if (lastSent.current.get(activeId) === json) {
+    const enabled = Boolean(layoutRef.current.detached.length || readyPanels.current.size);
+    if (!lastSent.current.shouldSend(activeId, doc, enabled)) {
       return;
     }
-    lastSent.current.set(activeId, json);
     void emitPanelDoc(activeId, doc);
   }, [doc, activeId]);
 
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
-    void onPanelReady(() => {
+    void onPanelReady((panel) => {
+      readyPanels.current.add(panel);
       const id = activeIdRef.current;
       const current = id ? docsRef.current[id] : null;
       if (id && current) {
