@@ -37,6 +37,7 @@ fn main() {
     let mut step = false;
     let mut compact = false;
     let mut audio_cache = false;
+    let mut symbol_updates = false;
     let mut symbol = false;
     let mut document = None;
     while let Some(arg) = args.next() {
@@ -44,6 +45,7 @@ fn main() {
             "--step" => step = true,
             "--compact" => compact = true,
             "--audio-cache" => audio_cache = true,
+            "--symbol-updates" => symbol_updates = true,
             "--symbol" => symbol = true,
             "--document" => document = Some(args.next().expect("document output path is required")),
             _ => inputs.push(arg),
@@ -51,6 +53,7 @@ fn main() {
     }
     assert!(document.is_none() || inputs.len() == 1, "document output requires exactly one input");
     assert!(!audio_cache || compact, "audio caching requires compact replies");
+    assert!(!symbol_updates || compact, "symbol updates require compact replies");
     for input in inputs {
         let path = Path::new(&input);
         let dir = tempfile::tempdir().unwrap();
@@ -90,7 +93,11 @@ fn main() {
                 color: "#000000".into(), width: 2.0,
             };
             if compact {
-                let reply = store.draw_update_parts(&id, &scene, &layer, 0, shape, resource_version.as_deref(), sounds_version.as_deref()).unwrap();
+                let reply = if symbol_updates {
+                    store.draw_update_delta(&id, &scene, &layer, 0, shape, resource_version.as_deref(), sounds_version.as_deref())
+                } else {
+                    store.draw_update_parts(&id, &scene, &layer, 0, shape, resource_version.as_deref(), sounds_version.as_deref())
+                }.unwrap();
                 resource_version = Some(reply.resource_version.clone());
                 if audio_cache { sounds_version = Some(reply.sounds_version.clone()); }
                 profile_reply(reply, started, step);

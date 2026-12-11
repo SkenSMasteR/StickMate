@@ -2526,6 +2526,8 @@ mockIPC(
       case "doc_draw_update":
       case "doc_draw": {
         validateShape(a.shape as Shape);
+        const before = state(a.id as string).doc;
+        const baseVersion = resourceVersion(before);
         const document = edit(a.id as string, (doc) => {
           const target = layer(doc, a.sceneId as string, a.layerId as string);
           writable(target);
@@ -2538,8 +2540,14 @@ mockIPC(
         const resourcesOmitted = a.resourceVersion === version;
         const audioVersion = soundsVersion(document);
         const soundsOmitted = resourcesOmitted || a.soundsVersion === audioVersion;
-        return { document: { ...document, symbols: resourcesOmitted ? [] : document.symbols, sounds: soundsOmitted ? [] : document.sounds },
-          resourceVersion: version, resourcesOmitted, soundsVersion: audioVersion, soundsOmitted };
+        const oldSymbols = before.symbols ?? [];
+        const newSymbols = document.symbols ?? [];
+        const symbolUpdate = a.symbolUpdates && !resourcesOmitted && a.resourceVersion === baseVersion
+          && oldSymbols.length === newSymbols.length && oldSymbols.every((symbol, index) => symbol.id === newSymbols[index].id)
+          ? { baseVersion, symbols: newSymbols.filter((symbol, index) => JSON.stringify(symbol) !== JSON.stringify(oldSymbols[index])) }
+          : undefined;
+        return { document: { ...document, symbols: resourcesOmitted || symbolUpdate ? [] : document.symbols, sounds: soundsOmitted ? [] : document.sounds },
+          resourceVersion: version, resourcesOmitted, soundsVersion: audioVersion, soundsOmitted, symbolUpdate };
       }
       case "doc_set_keyframes": {
         const run = a.run as Shape[][];

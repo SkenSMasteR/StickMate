@@ -1311,7 +1311,7 @@ export function docRecoveryReport(): Promise<string[]> {
 
 export async function docGet(id: string): Promise<Document> {
   const reply = await invoke<DocumentUpdate>("doc_get_update", { id });
-  if (reply.resourcesOmitted || reply.soundsOmitted || reply.document.id !== id) {
+  if (reply.resourcesOmitted || reply.soundsOmitted || reply.symbolUpdate || reply.document.id !== id) {
     throw new Error("Document reply is missing its resources");
   }
   drawingResources.set(reply.document, { resources: reply.resourceVersion, sounds: reply.soundsVersion });
@@ -1500,6 +1500,7 @@ interface DocumentUpdate {
   resourcesOmitted: boolean;
   soundsVersion?: string;
   soundsOmitted?: boolean;
+  symbolUpdate?: { baseVersion: string; symbols: SymbolDef[] };
 }
 
 export async function docDrawUpdate(
@@ -1512,15 +1513,31 @@ export async function docDrawUpdate(
   const known = drawingResources.get(document);
   const reply = await invoke<DocumentUpdate>("doc_draw_update", {
     id: document.id, sceneId, layerId, frame, shape, resourceVersion: known?.resources ?? null,
-    soundsVersion: known?.sounds ?? null
+    soundsVersion: known?.sounds ?? null, symbolUpdates: true
   });
   if (reply.document.id !== document.id || (reply.resourcesOmitted && (!known || reply.resourceVersion !== known.resources))
     || (!reply.resourcesOmitted && reply.soundsOmitted && (!known?.sounds || reply.soundsVersion !== known.sounds))) {
     throw new Error("Drawing reply does not match the cached document resources");
   }
-  const next = reply.resourcesOmitted
+  let next = reply.resourcesOmitted
     ? { ...reply.document, sounds: document.sounds, symbols: document.symbols }
     : reply.soundsOmitted ? { ...reply.document, sounds: document.sounds } : reply.document;
+  if (reply.symbolUpdate) {
+    const base = document.symbols ?? [];
+    const ids = new Set(base.map(symbol => symbol.id));
+    const replacements = new Map<string, SymbolDef>();
+    if (reply.resourcesOmitted || !known || reply.symbolUpdate.baseVersion !== known.resources
+      || reply.document.symbols?.length || ids.size !== base.length) {
+      throw new Error("Drawing reply does not match the cached document resources");
+    }
+    for (const symbol of reply.symbolUpdate.symbols) {
+      if (!ids.has(symbol.id) || replacements.has(symbol.id)) {
+        throw new Error("Drawing reply does not match the cached document resources");
+      }
+      replacements.set(symbol.id, symbol);
+    }
+    next = { ...next, symbols: base.map(symbol => replacements.get(symbol.id) ?? symbol) };
+  }
   drawingResources.set(next, { resources: reply.resourceVersion, sounds: reply.soundsVersion });
   return next;
 }

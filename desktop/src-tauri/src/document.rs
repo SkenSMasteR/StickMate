@@ -3770,6 +3770,15 @@ pub struct DocumentUpdate {
     pub resources_omitted: bool,
     pub sounds_version: String,
     pub sounds_omitted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_update: Option<SymbolUpdate>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SymbolUpdate {
+    pub base_version: String,
+    pub symbols: Vec<Symbol>,
 }
 
 fn same_resources(before: &Document, after: &Document) -> bool {
@@ -3786,7 +3795,7 @@ fn document_update(state: &DocState, resource_version: Option<&str>, sounds_vers
     }
     if sounds_omitted { document.sounds.clear(); }
     DocumentUpdate { document, resource_version: state.resource_version.clone(), resources_omitted,
-        sounds_version: state.sounds_version.clone(), sounds_omitted }
+        sounds_version: state.sounds_version.clone(), sounds_omitted, symbol_update: None }
 }
 
 pub struct DocStore {
@@ -3882,10 +3891,10 @@ impl DocStore {
     where
         F: FnOnce(&mut Document) -> Result<(), String>,
     {
-        self.edit_named_with(id, name, change, |state| state.doc.clone())
+        self.edit_named_with(id, name, change, |state, _, _| state.doc.clone())
     }
 
-    fn edit_named_with<F, R>(&self, id: &str, name: &str, change: F, response: impl FnOnce(&DocState) -> R) -> Result<R, String>
+    fn edit_named_with<F, R>(&self, id: &str, name: &str, change: F, response: impl FnOnce(&DocState, &Document, &str) -> R) -> Result<R, String>
     where
         F: FnOnce(&mut Document) -> Result<(), String>,
     {
@@ -3896,8 +3905,9 @@ impl DocStore {
         if name != "import_fla" { crate::symbols::validate_edit(&state.doc, &next)?; }
         crate::morph::refresh(&mut next);
         if next == state.doc {
-            return Ok(response(state));
+            return Ok(response(state, &state.doc, &state.resource_version));
         }
+        let resource_version = state.resource_version.clone();
         let at = now();
         let changed_resources = !same_resources(&state.doc, &next);
         let changed_sounds = state.doc.sounds != next.sounds;
@@ -3917,7 +3927,7 @@ impl DocStore {
         state.updated_at = at;
         if changed_resources { state.resource_version = new_id("resources"); }
         if changed_sounds { state.sounds_version = new_id("sounds"); }
-        Ok(response(state))
+        Ok(response(state, &state.undo.last().unwrap().doc, &resource_version))
     }
 
     pub fn create(
@@ -4408,7 +4418,7 @@ impl DocStore {
         frame: u32,
         shape: Shape,
     ) -> Result<Document, String> {
-        self.draw_with(id, scene_id, layer_id, frame, shape, |state| state.doc.clone())
+        self.draw_with(id, scene_id, layer_id, frame, shape, |state, _, _| state.doc.clone())
     }
 
     pub fn draw_update(&self, id: &str, scene_id: &str, layer_id: &str, frame: u32, shape: Shape, resource_version: Option<&str>) -> Result<DocumentUpdate, String> {
@@ -4416,10 +4426,25 @@ impl DocStore {
     }
 
     pub fn draw_update_parts(&self, id: &str, scene_id: &str, layer_id: &str, frame: u32, shape: Shape, resource_version: Option<&str>, sounds_version: Option<&str>) -> Result<DocumentUpdate, String> {
-        self.draw_with(id, scene_id, layer_id, frame, shape, |state| document_update(state, resource_version, sounds_version))
+        self.draw_with(id, scene_id, layer_id, frame, shape, |state, _, _| document_update(state, resource_version, sounds_version))
     }
 
-    fn draw_with<R>(&self, id: &str, scene_id: &str, layer_id: &str, frame: u32, shape: Shape, response: impl FnOnce(&DocState) -> R) -> Result<R, String> {
+    pub fn draw_update_delta(&self, id: &str, scene_id: &str, layer_id: &str, frame: u32, shape: Shape, resource_version: Option<&str>, sounds_version: Option<&str>) -> Result<DocumentUpdate, String> {
+        self.draw_with(id, scene_id, layer_id, frame, shape, |state, before, base_version| {
+            let mut reply = document_update(state, resource_version, sounds_version);
+            if !reply.resources_omitted && resource_version == Some(base_version)
+                && before.symbols.len() == state.doc.symbols.len()
+                && before.symbols.iter().zip(state.doc.symbols.iter()).all(|(old, new)| old.id == new.id) {
+                let symbols = before.symbols.iter().zip(state.doc.symbols.iter())
+                    .filter(|(old, new)| old != new).map(|(_, new)| new.clone()).collect();
+                reply.symbol_update = Some(SymbolUpdate { base_version: base_version.to_string(), symbols });
+                reply.document.symbols = SymbolLibrary::default();
+            }
+            reply
+        })
+    }
+
+    fn draw_with<R>(&self, id: &str, scene_id: &str, layer_id: &str, frame: u32, shape: Shape, response: impl FnOnce(&DocState, &Document, &str) -> R) -> Result<R, String> {
         validate(&shape)?;
         let step = match &shape {
             Shape::Stroke { .. } => "draw_stroke",
@@ -5734,8 +5759,13 @@ pub fn doc_draw_update(
     shape: Shape,
     resource_version: Option<String>,
     sounds_version: Option<String>,
+    symbol_updates: Option<bool>,
 ) -> Result<DocumentUpdate, String> {
-    store.draw_update_parts(&id, &scene_id, &layer_id, frame, shape, resource_version.as_deref(), sounds_version.as_deref())
+    if symbol_updates.unwrap_or(false) {
+        store.draw_update_delta(&id, &scene_id, &layer_id, frame, shape, resource_version.as_deref(), sounds_version.as_deref())
+    } else {
+        store.draw_update_parts(&id, &scene_id, &layer_id, frame, shape, resource_version.as_deref(), sounds_version.as_deref())
+    }
 }
 
 #[tauri::command]
@@ -7650,6 +7680,72 @@ mod tests {
         assert!(!dir.join("broken.json").exists());
         assert!(store.take_problems().expect("report").is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_symbol_replies_reconstruct_the_complete_document() {
+        let fixture = Fixture::new("symbol-updates");
+        let id = &fixture.doc.id;
+        fixture.store.create_symbol(id, "Character".into(), SymbolKind::Graphic).unwrap();
+        fixture.store.create_symbol(id, "Other".into(), SymbolKind::Graphic).unwrap();
+        let initial = fixture.store.get_update(id).unwrap();
+        let timeline = format!("symbol:{}", initial.document.symbols[0].id);
+        let layer = &initial.document.symbols[0].layers[0].id;
+        let reply = fixture.store.draw_update_delta(id, &timeline, layer, 0, stroke(1.0),
+            Some(&initial.resource_version), Some(&initial.sounds_version)).unwrap();
+        assert!(!reply.resources_omitted && reply.sounds_omitted);
+        assert!(reply.document.symbols.is_empty());
+        let update = reply.symbol_update.unwrap();
+        assert_eq!(update.base_version, initial.resource_version);
+        assert_eq!(update.symbols.len(), 1);
+        assert_eq!(update.symbols[0].id, initial.document.symbols[0].id);
+        assert_ne!(reply.resource_version, initial.resource_version);
+        let mut hydrated = reply.document;
+        hydrated.symbols = initial.document.symbols.clone();
+        for replacement in update.symbols {
+            let target = hydrated.symbols.iter_mut().find(|symbol| symbol.id == replacement.id).unwrap();
+            *target = replacement;
+        }
+        hydrated.sounds = initial.document.sounds.clone();
+        assert_eq!(hydrated, fixture.store.get(id).unwrap());
+        let next = fixture.store.draw_update_delta(id, &timeline, layer, 0, stroke(2.0),
+            Some(&reply.resource_version), Some(&reply.sounds_version)).unwrap();
+        assert_eq!(next.symbol_update.as_ref().unwrap().symbols[0].layers[0].keys[0].shapes.len(), 2);
+        let full = fixture.store.get(id).unwrap();
+        assert_eq!(full.symbols[1], initial.document.symbols[1]);
+        assert_eq!(DocStore::load(fixture.store.dir.clone()).get(id).unwrap(), full);
+        assert_eq!(fixture.store.undo(id).unwrap(), hydrated);
+        assert_eq!(fixture.store.redo(id).unwrap(), full);
+    }
+
+    #[test]
+    fn stale_symbol_versions_and_legacy_callers_receive_complete_libraries() {
+        let fixture = Fixture::new("symbol-fallback");
+        let id = &fixture.doc.id;
+        fixture.store.create_symbol(id, "Character".into(), SymbolKind::Graphic).unwrap();
+        let initial = fixture.store.get_update(id).unwrap();
+        let timeline = format!("symbol:{}", initial.document.symbols[0].id);
+        let layer = &initial.document.symbols[0].layers[0].id;
+        fixture.store.draw_update_delta(id, &timeline, layer, 0, stroke(1.0),
+            Some(&initial.resource_version), Some(&initial.sounds_version)).unwrap();
+        let stale = fixture.store.draw_update_delta(id, &timeline, layer, 0, stroke(2.0),
+            Some(&initial.resource_version), Some(&initial.sounds_version)).unwrap();
+        assert!(stale.symbol_update.is_none());
+        assert_eq!(stale.document.symbols[0].layers[0].keys[0].shapes.len(), 2);
+        let legacy = fixture.store.draw_update_parts(id, &timeline, layer, 0, stroke(3.0),
+            Some(&stale.resource_version), Some(&stale.sounds_version)).unwrap();
+        assert!(legacy.symbol_update.is_none());
+        assert_eq!(legacy.document.symbols[0].layers[0].keys[0].shapes.len(), 3);
+        fixture.store.undo(id).unwrap();
+        let after_undo = fixture.store.draw_update_delta(id, &timeline, layer, 0, stroke(4.0),
+            Some(&legacy.resource_version), Some(&legacy.sounds_version)).unwrap();
+        assert!(after_undo.symbol_update.is_none());
+        assert_eq!(after_undo.document.symbols[0].layers[0].keys[0].shapes.len(), 3);
+        let reloaded = DocStore::load(fixture.store.dir.clone());
+        let after_reload = reloaded.draw_update_delta(id, &timeline, layer, 0, stroke(5.0),
+            Some(&after_undo.resource_version), Some(&after_undo.sounds_version)).unwrap();
+        assert!(after_reload.symbol_update.is_none());
+        assert_eq!(after_reload.document.symbols[0].layers[0].keys[0].shapes.len(), 4);
     }
 
     #[test]

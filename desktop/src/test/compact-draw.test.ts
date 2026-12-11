@@ -67,6 +67,58 @@ test("symbol changes accept fresh library data while retaining unchanged audio",
   expect(invoke.mock.lastCall?.[1].soundsVersion).toBe("audio");
 });
 
+test("symbol updates replace changed entries and preserve untouched library objects", async () => {
+  const doc = await cached("audio");
+  const untouched = { ...doc.symbols![0], id: "untouched" };
+  doc.symbols!.push(untouched);
+  const changed = { ...doc.symbols![0], name: "Edited" };
+  invoke.mockResolvedValueOnce({ document: { ...doc, symbols: [], sounds: [] }, resourceVersion: "changed", resourcesOmitted: false,
+    soundsVersion: "audio", soundsOmitted: true, symbolUpdate: { baseVersion: "first", symbols: [changed] } });
+  const next = await draw(doc);
+  expect(next.symbols).toEqual([changed, untouched]);
+  expect(next.symbols![0]).toBe(changed);
+  expect(next.symbols![1]).toBe(untouched);
+  expect(next.sounds).toBe(doc.sounds);
+  expect(doc.symbols![0].name).toBe("Character");
+  expect(invoke.mock.lastCall?.[1].symbolUpdates).toBe(true);
+  invoke.mockResolvedValueOnce({ document: { ...next, symbols: [], sounds: [] }, resourceVersion: "changed", resourcesOmitted: true });
+  expect((await draw(next)).symbols).toBe(next.symbols);
+});
+
+test.each([
+  { baseVersion: "stale", symbols: [] },
+  { baseVersion: "first", symbols: [{ id: "missing", name: "Unknown", kind: "graphic", layers: [] }] },
+  { baseVersion: "first", symbols: [document().symbols![0], document().symbols![0]] }
+])("invalid symbol updates cannot corrupt the cached library: %j", async symbolUpdate => {
+  const doc = await cached("audio");
+  invoke.mockResolvedValueOnce({ document: { ...doc, symbols: [], sounds: [] }, resourceVersion: "changed", resourcesOmitted: false,
+    soundsVersion: "audio", soundsOmitted: true, symbolUpdate });
+  await expect(draw(doc)).rejects.toThrow("does not match");
+  expect(doc.symbols![0].name).toBe("Character");
+});
+
+test("opening a project requires a complete library", async () => {
+  const doc = document();
+  invoke.mockResolvedValueOnce({ document: { ...doc, symbols: [] }, resourceVersion: "first", resourcesOmitted: false,
+    symbolUpdate: { baseVersion: "old", symbols: doc.symbols } });
+  await expect(docGet(doc.id)).rejects.toThrow("missing its resources");
+});
+
+test("a late symbol update uses its own base after another reply replaces the library", async () => {
+  const doc = await cached("audio");
+  let release!: (value: unknown) => void;
+  invoke.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  const first = draw(doc);
+  const replacement = { ...doc.symbols![0], name: "Replacement" };
+  invoke.mockResolvedValueOnce({ document: { ...doc, symbols: [replacement] }, resourceVersion: "second", resourcesOmitted: false });
+  const second = await draw(doc);
+  const earlier = { ...doc.symbols![0], name: "Earlier" };
+  release({ document: { ...doc, symbols: [], sounds: [] }, resourceVersion: "earlier", resourcesOmitted: false,
+    soundsVersion: "audio", soundsOmitted: true, symbolUpdate: { baseVersion: "first", symbols: [earlier] } });
+  expect((await first).symbols![0]).toBe(earlier);
+  expect(second.symbols![0]).toBe(replacement);
+});
+
 test("audio-only omissions require the matching audio version", async () => {
   const doc = await cached("audio");
   invoke.mockResolvedValueOnce({ document: { ...doc, sounds: [] }, resourceVersion: "changed", resourcesOmitted: false,
