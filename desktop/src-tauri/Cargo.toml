@@ -19,7 +19,7 @@ tauri-plugin-updater = "2"
 quick-xml = "0.42"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 semver = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["sync", "time"] }

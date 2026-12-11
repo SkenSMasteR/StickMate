@@ -10,6 +10,7 @@ mod library_clip;
 pub mod morph;
 mod path;
 mod prefs;
+mod recovery;
 mod rig;
 mod shapes;
 #[cfg(test)]

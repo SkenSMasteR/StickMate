@@ -38,6 +38,7 @@ fn main() {
     let mut compact = false;
     let mut audio_cache = false;
     let mut symbol_updates = false;
+    let mut verify_recovery = false;
     let mut symbol = false;
     let mut document = None;
     while let Some(arg) = args.next() {
@@ -46,6 +47,7 @@ fn main() {
             "--compact" => compact = true,
             "--audio-cache" => audio_cache = true,
             "--symbol-updates" => symbol_updates = true,
+            "--verify-recovery" => verify_recovery = true,
             "--symbol" => symbol = true,
             "--document" => document = Some(args.next().expect("document output path is required")),
             _ => inputs.push(arg),
@@ -124,6 +126,10 @@ fn main() {
         assert_eq!(recovered_timeline["layers"][0]["keys"][0]["shapes"].as_array().unwrap().len(), 3);
         assert_eq!(recovered["document"]["sounds"].as_array().map_or(0, Vec::len), sound_count);
         assert_eq!(recovered["document"]["symbols"].as_array().unwrap().len(), symbol_count);
+        if verify_recovery {
+            let expected = serde_json::to_value(store.get(&id).unwrap()).unwrap();
+            assert!(recovered["document"] == expected, "recovered document differs from current data");
+        }
         println!("{}", serde_json::json!({ "stage": "verified", "file": path.file_name().unwrap().to_string_lossy() }));
     }
 }

@@ -2499,29 +2499,52 @@ impl Scene {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct SymbolLayers(Arc<Vec<Layer>>);
+#[derive(Clone, Debug, Default)]
+pub struct SymbolLayers(Arc<SymbolLayerData>);
+
+#[derive(Clone, Debug, Default)]
+struct SymbolLayerData {
+    layers: Vec<Layer>,
+    recovery: crate::recovery::LayerCache,
+}
 
 impl SymbolLayers {
     pub(crate) fn shares_with(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+
+    pub(crate) fn serialize_recovery<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.recovery.serialize(&self.0.layers, serializer)
+    }
 }
 
 impl PartialEq for SymbolLayers {
-    fn eq(&self, other: &Self) -> bool { self.shares_with(other) || self.0 == other.0 }
+    fn eq(&self, other: &Self) -> bool { self.shares_with(other) || self.0.layers == other.0.layers }
 }
 
 impl From<Vec<Layer>> for SymbolLayers {
-    fn from(layers: Vec<Layer>) -> Self { Self(Arc::new(layers)) }
+    fn from(layers: Vec<Layer>) -> Self { Self(Arc::new(SymbolLayerData { layers, recovery: Default::default() })) }
 }
 
 impl std::ops::Deref for SymbolLayers {
     type Target = Vec<Layer>;
-    fn deref(&self) -> &Self::Target { &self.0 }
+    fn deref(&self) -> &Self::Target { &self.0.layers }
 }
 
 impl std::ops::DerefMut for SymbolLayers {
-    fn deref_mut(&mut self) -> &mut Self::Target { Arc::make_mut(&mut self.0) }
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let data = Arc::make_mut(&mut self.0);
+        data.recovery.clear();
+        &mut data.layers
+    }
+}
+
+impl Serialize for SymbolLayers {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { self.0.layers.serialize(serializer) }
+}
+
+impl<'de> Deserialize<'de> for SymbolLayers {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<Layer>::deserialize(deserializer).map(Self::from)
+    }
 }
 
 impl<'a> IntoIterator for &'a SymbolLayers {
@@ -3911,7 +3934,7 @@ impl DocStore {
     fn write_document(&self, document: &Document, updated_at: u64) -> Result<(), String> {
         write_atomic_with(&self.dir.join(format!("{}.json", document.id)), |file| {
             let mut writer = BufWriter::with_capacity(1024 * 1024, file);
-            serde_json::to_writer(&mut writer, &RecoveryFile { document, updated_at })
+            crate::recovery::write(&mut writer, document, updated_at)
                 .map_err(|error| error.to_string())?;
             writer.flush().map_err(|error| error.to_string())
         })

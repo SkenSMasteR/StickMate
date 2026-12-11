@@ -2,12 +2,72 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+#[derive(Clone, Debug)]
+pub struct SoundSource(Arc<SourceData>);
+
+#[derive(Debug)]
+enum SourceData {
+    Json(Box<serde_json::value::RawValue>),
+    Text(Box<str>),
+}
+
+impl From<String> for SoundSource {
+    fn from(mut source: String) -> Self {
+        let data = if source.bytes().any(|byte| byte < 0x20 || byte == b'"' || byte == b'\\') {
+            SourceData::Text(source.into_boxed_str())
+        } else {
+            source.reserve_exact(2);
+            source.insert(0, '"');
+            source.push('"');
+            SourceData::Json(serde_json::value::RawValue::from_string(source).expect("source is a JSON string"))
+        };
+        Self(Arc::new(data))
+    }
+}
+
+impl From<&str> for SoundSource {
+    fn from(source: &str) -> Self { source.to_string().into() }
+}
+
+impl std::ops::Deref for SoundSource {
+    type Target = str;
+    fn deref(&self) -> &Self::Target {
+        match &*self.0 {
+            SourceData::Json(raw) => &raw.get()[1..raw.get().len() - 1],
+            SourceData::Text(text) => text,
+        }
+    }
+}
+
+impl AsRef<str> for SoundSource {
+    fn as_ref(&self) -> &str { self }
+}
+
+impl PartialEq for SoundSource {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) || self.as_ref() == other.as_ref() }
+}
+
+impl Serialize for SoundSource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &*self.0 {
+            SourceData::Json(raw) => raw.serialize(serializer),
+            SourceData::Text(text) => text.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SoundSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SoundAsset {
     pub id: String,
     pub name: String,
-    pub source: Arc<str>,
+    pub source: SoundSource,
     pub sample_rate: u32,
     pub channels: u16,
     pub samples: u64,
@@ -95,6 +155,54 @@ pub fn wave(pcm: &[u8], sample_rate: u32, channels: u16, bits: u16) -> Option<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_sources_preserve_string_encoding_and_clone_without_copying() {
+        let mut values = vec![String::new(), "data:audio/wav;base64,AA+/==".into(),
+            "Unicode 🖌 \u{2028}\u{2029}".into(), "slash \\ and quote \"".into(),
+            "\"},\"injected\":true".into()];
+        values.extend((0u8..32).map(|byte| format!("before{}after", char::from(byte))));
+        for value in values {
+            let source: SoundSource = value.clone().into();
+            assert_eq!(&*source, value);
+            assert_eq!(serde_json::to_vec(&source).unwrap(), serde_json::to_vec(&value).unwrap());
+            assert_eq!(serde_json::to_string_pretty(&source).unwrap(), serde_json::to_string_pretty(&value).unwrap());
+            assert_eq!(serde_json::to_value(&source).unwrap(), serde_json::Value::String(value.clone()));
+            let restored: SoundSource = serde_json::from_slice(&serde_json::to_vec(&value).unwrap()).unwrap();
+            assert_eq!(restored, source);
+            let cloned = source.clone();
+            assert_eq!(source.as_ptr(), cloned.as_ptr());
+        }
+    }
+
+    #[test]
+    fn legacy_escaped_sources_decode_and_non_strings_are_rejected() {
+        for json in [r#""data:audio/wav;base64,AA\/==""#, r#""\u0061\u002f\u0022\n""#] {
+            let expected: String = serde_json::from_str(json).unwrap();
+            let source: SoundSource = serde_json::from_str(json).unwrap();
+            assert_eq!(&*source, expected);
+            assert_eq!(serde_json::to_vec(&source).unwrap(), serde_json::to_vec(&expected).unwrap());
+        }
+        for json in ["null", "true", "42", "[]", "{}"] {
+            assert!(serde_json::from_str::<SoundSource>(json).is_err());
+        }
+    }
+
+    #[test]
+    fn encoded_sources_keep_wave_payloads_and_asset_json_compatible() {
+        let pcm = [0, 1, 2, 3];
+        let bytes = wave(&pcm, 44100, 1, 16).unwrap();
+        let text = source("wav", &bytes);
+        let legacy = serde_json::json!({ "id": "voice", "name": "Voice", "source": text,
+            "sampleRate": 44100, "channels": 1, "samples": 2 });
+        let asset: SoundAsset = serde_json::from_value(legacy.clone()).unwrap();
+        asset.validate().unwrap();
+        assert_eq!(payload(&asset.source).unwrap(), bytes);
+        assert_eq!(serde_json::to_value(&asset).unwrap(), legacy);
+        let restored: SoundAsset = serde_json::from_slice(&serde_json::to_vec(&asset).unwrap()).unwrap();
+        let decoded = payload(&restored.source).unwrap();
+        assert_eq!(wave_data(&decoded), Some((44100, 1, 16, pcm.as_slice())));
+    }
 
     #[test]
     fn wave_header_preserves_sample_rate_channels_and_odd_length_pcm() {
