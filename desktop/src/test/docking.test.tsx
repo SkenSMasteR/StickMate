@@ -4,7 +4,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { mockWindows } from "@tauri-apps/api/mocks";
 import App from "@/App";
 import en from "@/i18n/en.json";
-import { docNew } from "@/lib/document";
+import { docInsertFrame, docNew } from "@/lib/document";
 import type { Document } from "@/lib/document";
 import { destroyPanelWindow, openPanelWindow } from "@/lib/windows";
 import { store } from "./backend";
@@ -376,6 +376,23 @@ describe("detached panel window", () => {
     );
     expect((screen.getByLabelText(en["editor.frame"]) as HTMLInputElement).value).toBe("2");
     changed.stop();
+  }, 30000);
+
+  test("returning to a cached project activates its timeline and edits", async () => {
+    const first = await docNew("First", 800, 600, 24, "#ffffff");
+    const other = await docNew("Other", 800, 600, 24, "#ffffff");
+    const second = await docInsertFrame(other.id, other.scenes[0].id, other.scenes[0].layers[0].id, 0);
+    await mountDetached(first);
+    await waitFor(() => expect(screen.getByText("/ 1")).toBeTruthy());
+    await act(async () => { await emit("panel-doc", { id: second.id, doc: second }); });
+    await waitFor(() => expect(screen.getByText("/ 2")).toBeTruthy());
+    await act(async () => { await emit("panel-doc", { id: first.id, doc: first }); });
+    await waitFor(() => expect(screen.getByText("/ 1")).toBeTruthy());
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: en["command.insertFrame"] }));
+    });
+    await waitFor(() => expect(store.get(first.id)!.doc.scenes[0].layers[0].length).toBe(2));
+    expect(store.get(second.id)!.doc.scenes[0].layers[0].length).toBe(2);
   }, 30000);
 
   test("Reattach emits panel-closed and destroys the window", async () => {

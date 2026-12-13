@@ -106,6 +106,7 @@ export default function DetachedPanel() {
     let unlisten: (() => void) | undefined;
     void onPanelDoc(({ id, doc }) => {
       if (JSON.stringify(docsRef.current[id]) === JSON.stringify(doc)) {
+        activate(id);
         return;
       }
       void open(id);
@@ -121,7 +122,7 @@ export default function DetachedPanel() {
       cancelled = true;
       unlisten?.();
     };
-  }, [panel, open]);
+  }, [panel, open, activate]);
 
   useEffect(() => {
     if (!panel || !activeId) {
