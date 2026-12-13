@@ -1341,7 +1341,7 @@ fn frame_xml(frame: &XflFrame, indent: &str) -> String {
     let mut elements = String::new();
     write_elements(&mut elements, "elements", &frame.elements, &format!("{indent}     "));
     let label = match &frame.label {
-        Some(name) => format!("{indent}     <FrameLabel name=\"{}\"/>\n", escape(name)),
+        Some(name) => format!(" name=\"{}\" labelType=\"name\"", escape(name)),
         None => String::new(),
     };
     let (mode, tween) = if frame.tween {
@@ -1373,7 +1373,7 @@ fn frame_xml(frame: &XflFrame, indent: &str) -> String {
     };
     let morph = frame.morph.as_ref().filter(|_| frame.tween).map(|source| morph_xml(source, &format!("{indent}     "))).unwrap_or_default();
     format!(
-        "{indent}<DOMFrame index=\"{}\" duration=\"{}\" keyMode=\"{mode}\"{parent}{tween}{sound_flags}>\n{envelope}{easing}{morph}{elements}{label}{indent}</DOMFrame>\n",
+        "{indent}<DOMFrame index=\"{}\" duration=\"{}\" keyMode=\"{mode}\"{parent}{tween}{sound_flags}{label}>\n{envelope}{easing}{morph}{elements}{indent}</DOMFrame>\n",
         frame.index,
         frame.duration.max(1)
     )
@@ -1855,9 +1855,9 @@ mod tests {
         let mut doc = book(Vec::new());
         doc.scenes[0].layers = vec![held];
         let xml = document_xml(&doc);
-        assert_eq!(xml.matches("<FrameLabel").count(), 2);
-        assert!(xml.contains("<FrameLabel name=\"wind up\"/>"));
-        assert!(xml.contains("<FrameLabel name=\"hit &amp; run\"/>"));
+        assert_eq!(xml.matches("labelType=\"name\"").count(), 2);
+        assert!(xml.contains("name=\"wind up\" labelType=\"name\""));
+        assert!(xml.contains("name=\"hit &amp; run\" labelType=\"name\""));
         let import = crate::xfl_read::parse(&xml, "Book", &[]).expect("parse");
         let imported = &import.doc.scenes[0].layers[0];
         let labels = imported

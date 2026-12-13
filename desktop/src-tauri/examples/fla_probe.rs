@@ -213,7 +213,7 @@ impl Census {
         put("DOMFrame", count_tag(text, "DOMFrame"));
         put("Edge", count_tag(text, "Edge"));
         put("EdgeCubics", count_tag_with(text, "Edge", "cubics=\""));
-        put("FrameLabel", count_tag(text, "FrameLabel"));
+        put("FrameLabel", count_tag(text, "FrameLabel") + count_tag_with(text, "DOMFrame", "labelType=\"name\""));
         put("DOMStaticText", count_tag(text, "DOMStaticText"));
         put("DOMBitmapItem", count_tag(text, "DOMBitmapItem"));
         put("DOMSoundItem", count_tag(text, "DOMSoundItem"));

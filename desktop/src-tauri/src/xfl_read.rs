@@ -1021,7 +1021,10 @@ fn frames(holder: &Element, media: &Media, notes: &mut Notes, driver: bool) -> (
         let motion = kind == "motion" || mode == KEY_MOTION;
         let morph = kind == "shape" || mode == KEY_SHAPE;
         let classic = !kind.is_empty() && kind != "none";
-        if mode != KEY_PLAIN && !motion && !morph && shapes.is_empty() && sound.is_none() {
+        let label = frame.attr("name")
+            .filter(|label| !label.is_empty() && frame.attr("labelType").unwrap_or("name") == "name")
+            .or_else(|| child(frame, "FrameLabel").and_then(|label| label.attr("name")));
+        if mode != KEY_PLAIN && !motion && !morph && shapes.is_empty() && sound.is_none() && label.is_none() {
             continue;
         }
         if keys.iter().any(|key| key.frame == index) {
@@ -1040,9 +1043,7 @@ fn frames(holder: &Element, media: &Media, notes: &mut Notes, driver: bool) -> (
             transform: Transform::default(),
             tween: motion || morph || classic,
             easing: easing(frame, notes),
-            label: child(frame, "FrameLabel")
-                .and_then(|label| label.attr("name"))
-                .map(|label| label.to_string()),
+            label: label.map(str::to_string),
         });
     }
     keys.sort_by_key(|key| key.frame);
@@ -1174,9 +1175,11 @@ fn easing(frame: &Element, notes: &mut Notes) -> Easing {
         notes.easing += 1;
         return Easing::linear();
     }
-    let method = child(frame, "tweens")
-        .and_then(|tweens| child(tweens, "Ease"))
-        .and_then(|ease| ease.attr("method"))
+    let ease = child(frame, "tweens").and_then(|tweens| {
+        named(tweens, "Ease").into_iter().find(|ease| ease.attr("target").unwrap_or("all") == "all")
+            .or_else(|| child(tweens, "Ease"))
+    });
+    let method = ease.and_then(|ease| ease.attr("method"))
         .or_else(|| frame.attr("easeMethodName"));
     match method.map(preset) {
         Some(Some(value)) => value,
@@ -1184,7 +1187,22 @@ fn easing(frame: &Element, notes: &mut Notes) -> Easing {
             notes.easing += 1;
             Easing::linear()
         }
-        None => Easing::linear(),
+        None => {
+            let acceleration = frame.number("acceleration", 0.0);
+            let intensity = ease.filter(|ease| ease.attr("target").unwrap_or("all") == "all")
+                .map_or(acceleration, |ease| ease.number("intensity", acceleration));
+            let amount = intensity.clamp(-100.0, 100.0) / 100.0;
+            if amount == 0.0 {
+                return Easing::linear();
+            }
+            Easing {
+                x1: 1.0 / 3.0,
+                y1: (1.0 + amount) / 3.0,
+                x2: 2.0 / 3.0,
+                y2: (2.0 + amount) / 3.0,
+                ..Easing::linear()
+            }
+        }
     }
 }
 
@@ -2515,6 +2533,54 @@ mod tests {
                 panic!("expected text");
             };
             assert_eq!(family, want);
+        }
+    }
+
+    #[test]
+    fn native_and_legacy_frame_labels_survive_exchange_on_empty_keys() {
+        let frames = concat!(
+            "<DOMFrame index=\"0\" keyMode=\"256\" name=\"turn &amp; jump\" labelType=\"name\"><elements/></DOMFrame>",
+            "<DOMFrame index=\"2\" keyMode=\"9728\" name=\"turn &amp; jump\" labelType=\"name\"><elements/></DOMFrame>",
+            "<DOMFrame index=\"4\" keyMode=\"256\"><FrameLabel name=\"legacy\"/><elements/></DOMFrame>"
+        );
+        let import = parse(&stage_xml(&art(frames)), "Imported", &[]).expect("parse");
+        let labels = |doc: &Document| {
+            doc.scenes[0].layers[0].keys.iter()
+                .map(|key| (key.frame, key.label.clone()))
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![
+            (0, Some("turn & jump".to_string())),
+            (2, Some("turn & jump".to_string())),
+            (4, Some("legacy".to_string())),
+        ];
+        assert_eq!(labels(&import.doc), expected);
+        let (xml, members) = crate::xfl::export_package(&import.doc);
+        let restored = parse(&xml, "Restored", &members).expect("restore");
+        assert_eq!(labels(&restored.doc), expected);
+    }
+
+    #[test]
+    fn classic_easing_intensity_survives_exchange() {
+        for (acceleration, tweens, midpoint) in [
+            (100, "<Ease target=\"all\" intensity=\"-100\"/>", 0.25),
+            (100, "<Ease target=\"all\" intensity=\"50\"/>", 0.625),
+            (100, "<Ease target=\"all\" intensity=\"0\"/>", 0.5),
+            (100, "", 0.75),
+            (-100, "", 0.25),
+        ] {
+            let first = format!(
+                "<DOMFrame index=\"0\" duration=\"12\" tweenType=\"motion\" keyMode=\"17921\" acceleration=\"{acceleration}\"><tweens>{tweens}</tweens><elements/></DOMFrame>"
+            );
+            let frames = format!("{first}{}", plain(12, 1, ""));
+            let import = parse(&stage_xml(&art(&frames)), "Imported", &[]).expect("parse");
+            assert!(import.notes.is_empty());
+            let key = &import.doc.scenes[0].layers[0].keys[0];
+            assert!(key.tween);
+            assert!((crate::document::ease_progress(0.5, &key.easing) - midpoint).abs() < 1e-9);
+            let (xml, members) = crate::xfl::export_package(&import.doc);
+            let restored = parse(&xml, "Restored", &members).expect("restore");
+            assert_eq!(restored.doc.scenes[0].layers[0].keys[0].easing, key.easing);
         }
     }
 
