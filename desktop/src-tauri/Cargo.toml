@@ -1,6 +1,6 @@
 [package]
 name = "stickmate"
-version = "0.1.77"
+version = "0.1.78"
 description = "StickMate desktop"
 edition = "2021"
 
