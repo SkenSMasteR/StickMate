@@ -1138,6 +1138,7 @@ export function cssEffects(effects: Effect[]): string {
 }
 
 export interface Layer {
+  attachedToCamera?: boolean;
   id: string;
   name: string;
   visible: boolean;
@@ -1155,9 +1156,17 @@ export interface Layer {
 }
 
 export interface Scene {
+  camera?: CameraTrack;
   id: string;
   name: string;
   layers: Layer[];
+}
+
+export interface CameraTrack {
+  name: string;
+  center: Point;
+  length: number;
+  keys: { frame: number; matrix: Affine | null; tween: boolean; easing: Easing }[];
 }
 
 export interface Document {
@@ -1222,7 +1231,7 @@ export function layerLength(layer: Layer): number {
 }
 
 export function sceneLength(scene: Scene): number {
-  return scene.layers.reduce((longest, layer) => Math.max(longest, layerLength(layer)), 1);
+  return scene.layers.reduce((longest, layer) => Math.max(longest, layerLength(layer)), Math.max(1, scene.camera?.length ?? 0));
 }
 
 export function findLayer<T extends { id: string; children: T[] }>(

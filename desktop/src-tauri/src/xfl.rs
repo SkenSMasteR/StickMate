@@ -3,7 +3,7 @@ use std::f64::consts::TAU;
 
 use crate::document::{
     polygon_vertices, shape_gradient, text_block_height, text_block_width, text_lines, Affine,
-    ColorTransform, Document, Easing, Gradient, Keyframe, Layer, LoopMode, Point, Scene, Shape, Symbol, SymbolBlend, SymbolFilter, SymbolFilterKind, SymbolKind,
+    CameraTrack, ColorTransform, Document, Easing, Gradient, Keyframe, Layer, LoopMode, Point, Scene, Shape, Symbol, SymbolBlend, SymbolFilter, SymbolFilterKind, SymbolKind,
     Transform, TextAlign,
 };
 use crate::path::PathNode;
@@ -214,6 +214,7 @@ pub enum Element {
     Text(XflText),
     Bitmap(XflBitmapInstance),
     Instance(XflInstance),
+    Camera(Affine),
     Group(Vec<Element>),
     RigGroup { matrix: Affine, members: Vec<Element> },
 }
@@ -231,6 +232,7 @@ pub struct XflFrame {
 }
 
 pub struct XflLayer {
+    pub attached_to_camera: bool,
     pub rigging: Option<usize>,
     pub name: String,
     pub color: String,
@@ -953,9 +955,47 @@ fn push_elements(
 }
 
 pub fn export_scene(scene: &Scene, library: &mut Library) -> XflScene {
+    let mut layers = export_layers(&scene.layers, library);
+    if let Some(camera) = &scene.camera {
+        for layer in &mut layers {
+            layer.parent = layer.parent.map(|index| index + 1);
+            layer.rigging = layer.rigging.map(|index| index + 1);
+            for frame in &mut layer.frames {
+                frame.parent = frame.parent.map(|index| index + 1);
+            }
+        }
+        layers.insert(0, export_camera(camera));
+    }
     XflScene {
         name: scene.name.clone(),
-        layers: export_layers(&scene.layers, library),
+        layers,
+    }
+}
+
+fn export_camera(camera: &CameraTrack) -> XflLayer {
+    XflLayer {
+        attached_to_camera: false,
+        rigging: None,
+        name: camera.name.clone(),
+        color: "#0099FF".to_string(),
+        visible: true,
+        locked: false,
+        kind: "camera".to_string(),
+        parent: None,
+        frames: camera.keys.iter().enumerate().map(|(index, key)| {
+            let next = camera.keys.get(index + 1);
+            XflFrame {
+                parent: None,
+                morph: None,
+                sound: None,
+                index: key.frame,
+                duration: next.map_or(camera.length, |next| next.frame).saturating_sub(key.frame).max(1),
+                tween: key.tween && key.matrix.is_some() && next.is_some_and(|next| next.matrix.is_some()),
+                easing: key.easing.clone(),
+                label: None,
+                elements: key.matrix.map(Element::Camera).into_iter().collect(),
+            }
+        }).collect(),
     }
 }
 
@@ -1024,6 +1064,7 @@ pub fn export_layer(layer: &Layer, index: usize, library: &mut Library) -> XflLa
 
 fn export_layer_with_driver(layer: &Layer, index: usize, library: &mut Library, driver: bool) -> XflLayer {
     XflLayer {
+        attached_to_camera: layer.attached_to_camera,
         rigging: None,
         name: layer.name.clone(),
         color: layer_color(index),
@@ -1262,6 +1303,9 @@ fn layer_xml(layer: &XflLayer, indent: &str, current: bool) -> String {
     if !layer.visible {
         flags.push_str(" visible=\"false\"");
     }
+    if layer.attached_to_camera {
+        flags.push_str(" attachedToCamera=\"true\"");
+    }
     if layer.locked {
         flags.push_str(" locked=\"true\"");
     }
@@ -1310,6 +1354,12 @@ fn write_elements(out: &mut String, container: &str, elements: &[Element], inden
             Element::Text(text) => out.push_str(&text_xml(text, &child_indent)),
             Element::Bitmap(instance) => out.push_str(&bitmap_xml(instance, &child_indent)),
             Element::Instance(instance) => out.push_str(&instance_xml(instance, &child_indent)),
+            Element::Camera(m) => {
+                out.push_str(&format!(
+                    "{child_indent}<DOMSymbolInstance libraryItemName=\"__Camera__\" name=\"___camera___instance\" centerPoint3DX=\"{}\" centerPoint3DY=\"{}\" isVisible=\"false\">\n{child_indent}     <matrix><Matrix a=\"{}\" b=\"{}\" c=\"{}\" d=\"{}\" tx=\"{}\" ty=\"{}\"/></matrix>\n{child_indent}     <transformationPoint><Point/></transformationPoint>\n{child_indent}</DOMSymbolInstance>\n",
+                    m.e, m.f, m.a, m.b, m.c, m.d, m.e, m.f
+                ));
+            }
             Element::Group(members) => {
                 out.push_str(&format!("{child_indent}<DOMGroup>\n"));
                 write_elements(out, "members", members, &format!("{child_indent}     "));
@@ -1694,6 +1744,7 @@ mod tests {
 
     fn layer(keys: Vec<Keyframe>, length: u32) -> Layer {
         Layer {
+            attached_to_camera: false,
             id: "l1".to_string(),
             name: "Art".to_string(),
             visible: true,
@@ -1743,6 +1794,7 @@ mod tests {
             fps: 24,
             background: "#ffffff".to_string(),
             scenes: vec![Scene {
+                camera: None,
                 id: "s1".to_string(),
                 name: "Scene 1".to_string(),
                 layers: vec![layer(vec![key(0, shapes)], 1)],
@@ -1989,6 +2041,7 @@ mod tests {
             layer(vec![key(0, Vec::new())], 4),
         ];
         let scene = Scene {
+            camera: None,
             id: "s1".to_string(),
             name: "Scene 1".to_string(),
             layers: vec![folder],
@@ -2009,6 +2062,7 @@ mod tests {
         let mut art = layer(vec![key(0, Vec::new())], 1);
         art.masked = true;
         let scene = Scene {
+            camera: None,
             id: "s1".to_string(),
             name: "Scene 1".to_string(),
             layers: vec![clip, art],

@@ -2099,6 +2099,8 @@ impl Keyframe {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
+    #[serde(default, rename = "attachedToCamera", skip_serializing_if = "std::ops::Not::not")]
+    pub attached_to_camera: bool,
     pub id: String,
     pub name: String,
     pub visible: bool,
@@ -2125,6 +2127,7 @@ pub struct Layer {
 impl Layer {
     pub(crate) fn new(name: String) -> Self {
         Self {
+            attached_to_camera: false,
             id: new_id("l"),
             name,
             visible: true,
@@ -2143,6 +2146,7 @@ impl Layer {
 
     fn new_folder(name: String) -> Self {
         Self {
+            attached_to_camera: false,
             id: new_id("l"),
             name,
             visible: true,
@@ -2321,9 +2325,47 @@ fn validate_folders(layers: &[Layer], level: usize, ids: &mut Vec<String>) -> Re
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<CameraTrack>,
     pub id: String,
     pub name: String,
     pub layers: Vec<Layer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraTrack {
+    pub name: String,
+    pub center: Point,
+    pub length: u32,
+    pub keys: Vec<CameraKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraKey {
+    pub frame: u32,
+    pub matrix: Option<Affine>,
+    pub tween: bool,
+    pub easing: Easing,
+}
+
+impl CameraTrack {
+    fn view(&self, frame: u32) -> Option<Affine> {
+        let index = self.keys.partition_point(|key| key.frame <= frame).checked_sub(1)?;
+        let current = &self.keys[index];
+        let start = current.matrix?;
+        let matrix = if let Some(next) = self.keys.get(index + 1).filter(|next| current.tween && next.matrix.is_some()) {
+            let t = ease_progress(f64::from(frame - current.frame) / f64::from(next.frame - current.frame), &current.easing);
+            mix_placement(&start, &next.matrix.unwrap_or(start), t)
+        } else {
+            start
+        };
+        let mut view = crate::stroke::inverse(&matrix)?;
+        view.b += 0.0;
+        view.c += 0.0;
+        view.e += self.center.x;
+        view.f += self.center.y;
+        (view != Affine::default()).then_some(view)
+    }
 }
 
 fn validate_layer_masks(layers: &mut [Layer]) {
@@ -2521,19 +2563,20 @@ pub(crate) fn reseed_layers(layers: &mut [Layer]) {
 impl Scene {
     fn new(name: String) -> Self {
         Self {
+            camera: None,
             id: new_id("s"),
             name,
             layers: vec![Layer::new("Layer 1".to_string())],
         }
     }
 
-    #[cfg(test)]
     pub fn length(&self) -> u32 {
         self.layers
             .iter()
             .map(Layer::content_length)
             .max()
             .unwrap_or(1)
+            .max(self.camera.as_ref().map_or(0, |camera| camera.length))
             .max(1)
     }
 }
@@ -2714,8 +2757,15 @@ impl Document {
     fn evaluate_with_guides(&self, scene_id: &str, frame: u32, include_guides: bool) -> Result<EvalFrame, String> {
         let layers = self.timeline_layers(scene_id)?;
         let mut book = Placements::default();
-        let evaluated = if include_guides {
-            evaluate_layers_in(layers, frame, &self.symbols, &mut book, &mut LayerParents::new(layers, frame), true)
+        let camera = self.scenes.iter().find(|scene| scene.id == scene_id)
+            .and_then(|scene| scene.camera.as_ref()).and_then(|camera| camera.view(frame));
+        let evaluated = if include_guides || camera.is_some() {
+            let mut parents = LayerParents::new(layers, frame);
+            if let Some(view) = camera {
+                parents.view = Some(view);
+                collect_camera_attachment(layers, false, &mut parents.camera_attached);
+            }
+            evaluate_layers_in(layers, frame, &self.symbols, &mut book, &mut parents, include_guides)
         } else {
             evaluate_layers(layers, frame, &self.symbols, &mut book)
         };
@@ -2731,11 +2781,21 @@ struct LayerParents<'a> {
     layers: &'a [Layer],
     frame: u32,
     matrices: HashMap<String, Affine>,
+    view: Option<Affine>,
+    camera_attached: HashSet<&'a str>,
+}
+
+fn collect_camera_attachment<'a>(layers: &'a [Layer], attached: bool, ids: &mut HashSet<&'a str>) {
+    for layer in layers {
+        let attached = attached || layer.attached_to_camera;
+        if attached { ids.insert(&layer.id); }
+        if layer.folder { collect_camera_attachment(&layer.children, attached, ids); }
+    }
 }
 
 impl<'a> LayerParents<'a> {
     fn new(layers: &'a [Layer], frame: u32) -> Self {
-        Self { layers, frame, matrices: HashMap::new() }
+        Self { layers, frame, matrices: HashMap::new(), view: None, camera_attached: HashSet::new() }
     }
 
     fn matrix(&mut self, id: &str) -> Affine {
@@ -2787,6 +2847,9 @@ fn parented_matrix(layer: &Layer, frame: u32, transform: &Transform, parents: &m
 
 fn apply_layer_parent(layer: &Layer, frame: u32, item: &mut EvalLayer, parents: &mut LayerParents<'_>) {
     item.parent_matrix = layer.held_index(frame).and_then(|index| layer.keys[index].parent_layer.as_deref()).map(|parent| parents.matrix(parent));
+    if let Some(view) = parents.view.as_ref().filter(|_| !parents.camera_attached.contains(layer.id.as_str())) {
+        item.parent_matrix = Some(item.parent_matrix.as_ref().map_or(*view, |parent| compose_affine(view, parent)));
+    }
 }
 
 fn evaluate_layers(
@@ -13297,6 +13360,7 @@ mod tests {
 
     fn ink_layer(id: &str, opacity: f64, length: u32, keys: Vec<Keyframe>) -> Layer {
         Layer {
+            attached_to_camera: false,
             id: id.to_string(),
             name: "Art".to_string(),
             visible: true,

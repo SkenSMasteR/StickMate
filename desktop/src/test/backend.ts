@@ -5,7 +5,7 @@ import { preparedTransform } from "./backend/transforms";
 import { validateSymbolEdit } from "./backend/symbols";
 import { combineShapes } from "@/lib/boolean";
 import { mixStrokeStyle } from "@/lib/stroke";
-import { parentMatrixForLayer } from "@/lib/layer-parenting";
+import { parentMatrixForLayer, stageMatrixForLayer } from "@/lib/layer-parenting";
 import type { BoolOp } from "@/lib/boolean";
 import {
   affineFrom,
@@ -1979,12 +1979,13 @@ function evaluateFolder(
   symbols: SymbolDef[],
   book: Map<string, Shape[]>,
   roots: Layer[],
-  includeGuides = false
+  includeGuides = false,
+  scene?: Scene
 ): EvalLayer | null {
   if (!folder.visible) {
     return null;
   }
-  const children = evaluateLayers(folder.children, frame, symbols, book, roots, includeGuides);
+  const children = evaluateLayers(folder.children, frame, symbols, book, roots, includeGuides, scene);
   if (children.length === 0) {
     return null;
   }
@@ -2007,13 +2008,14 @@ function evaluateLayers(
   symbols: SymbolDef[] = [],
   book: Map<string, Shape[]> = new Map(),
   roots: Layer[] = layers,
-  includeGuides = false
+  includeGuides = false,
+  scene?: Scene
 ): EvalLayer[] {
   const evaluated: EvalLayer[] = [];
   layers.forEach((item, position) => {
     if (item.maskProvider || item.guide && !includeGuides) return;
     const evaluatedLayer = item.folder
-      ? evaluateFolder(item, frame, symbols, book, roots, includeGuides)
+      ? evaluateFolder(item, frame, symbols, book, roots, includeGuides, scene)
       : evaluateLayer(includeGuides && item.guide ? { ...item, guide: false } : item, frame);
     if (!evaluatedLayer) {
       return;
@@ -2023,9 +2025,16 @@ function evaluateLayers(
       const elapsed = Math.max(0, frame - heldFrame(item, frame));
       evaluatedLayer.shapes = expandShapes(evaluatedLayer.shapes, elapsed, symbols, book);
     }
-    const parent = parentOf(item, frame, roots);
-    if (parent) evaluatedLayer.parentMatrix = parent;
+    if (!item.folder) {
+      const parent = parentOf(item, frame, roots);
+      const display = scene ? stageMatrixForLayer(scene, item.id, frame, parent) : parent;
+      if (display) evaluatedLayer.parentMatrix = display;
+    }
     evaluatedLayer.mask = layerMask(layers, position, frame, symbols, book, roots);
+    const provider = evaluatedLayer.mask && maskProvider(layers, position);
+    if (provider && scene && evaluatedLayer.mask) {
+      evaluatedLayer.mask.parentMatrix = stageMatrixForLayer(scene, provider.id, frame, evaluatedLayer.mask.parentMatrix ?? null);
+    }
     evaluated.push(evaluatedLayer);
   });
   return evaluated;
@@ -3075,7 +3084,7 @@ mockIPC(
         for (let frame = start; frame <= end; frame += 1) {
           frames.push({
             frame,
-            layers: evaluateLayers(target.layers, frame, symbols, new Map(), target.layers, Boolean(a.includeGuides))
+            layers: evaluateLayers(target.layers, frame, symbols, new Map(), target.layers, Boolean(a.includeGuides), target.camera ? target : undefined)
           });
         }
         return frames;

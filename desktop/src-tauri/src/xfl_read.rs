@@ -7,7 +7,7 @@ use quick_xml::reader::Reader;
 use quick_xml::XmlVersion;
 
 use crate::document::{
-    apply_affine, new_id, Affine, Blend, ColorTransform, Document, Easing, Gradient, GradientStop, Keyframe, Layer,
+    apply_affine, new_id, Affine, Blend, CameraKey, CameraTrack, ColorTransform, Document, Easing, Gradient, GradientStop, Keyframe, Layer,
     LoopMode, Point, Scene, Shape, Symbol, SymbolBlend, SymbolFilter, SymbolFilterKind, SymbolKind, TextAlign, Transform,
 };
 use crate::path::PathNode;
@@ -236,7 +236,7 @@ fn symbol(
     let layers = child(&root, "timeline")
         .and_then(|timeline| child(timeline, "DOMTimeline"))
         .and_then(|timeline| child(timeline, "layers"))
-        .map(|holder| scene_layers(holder, media, notes))
+        .map(|holder| scene_layers(holder, media, notes, None).0)
         .unwrap_or_default();
     Some(Symbol {
         id: id.to_string(),
@@ -717,14 +717,18 @@ fn document(
     notes: &mut Notes,
     symbols: Vec<Symbol>,
 ) -> Document {
+    let width = stage(root, "width", notes);
+    let height = stage(root, "height", notes);
+    let center = Point { x: f64::from(width) / 2.0, y: f64::from(height) / 2.0 };
     let mut scenes = Vec::new();
     if let Some(holder) = child(root, "timelines") {
         for timeline in named(holder, "DOMTimeline") {
-            scenes.push(scene(timeline, scenes.len() + 1, media, notes));
+            scenes.push(scene(timeline, scenes.len() + 1, media, notes, center));
         }
     }
     if scenes.is_empty() {
         scenes.push(Scene {
+            camera: None,
             id: new_id("s"),
             name: "Scene 1".to_string(),
             layers: vec![blank_layer("Layer 1")],
@@ -734,8 +738,8 @@ fn document(
         sounds: std::mem::take(&mut *media.sound_data.borrow_mut()),
         id: new_id("d"),
         name: name.to_string(),
-        width: stage(root, "width", notes),
-        height: stage(root, "height", notes),
+        width,
+        height,
         fps: frame_rate(root, notes),
         background: background(root),
         scenes,
@@ -768,16 +772,15 @@ fn background(root: &Element) -> String {
     }
 }
 
-fn scene(timeline: &Element, index: usize, media: &Media, notes: &mut Notes) -> Scene {
-    let mut layers = Vec::new();
-    if let Some(holder) = child(timeline, "layers") {
-        layers = scene_layers(holder, media, notes);
-    }
+fn scene(timeline: &Element, index: usize, media: &Media, notes: &mut Notes, center: Point) -> Scene {
+    let (mut layers, camera) = child(timeline, "layers")
+        .map(|holder| scene_layers(holder, media, notes, Some(center))).unwrap_or_default();
     if layers.is_empty() {
         layers.push(blank_layer("Layer 1"));
     }
     let fallback = format!("Scene {index}");
     Scene {
+        camera,
         id: new_id("s"),
         name: timeline
             .attr("name")
@@ -800,6 +803,7 @@ fn blank_key(frame: u32) -> Keyframe {
 
 fn blank_layer(name: &str) -> Layer {
     Layer {
+        attached_to_camera: false,
         id: new_id("l"),
         name: name.to_string(),
         visible: true,
@@ -816,6 +820,36 @@ fn blank_layer(name: &str) -> Layer {
     }
 }
 
+fn camera_track(layer: &Element, center: Point, notes: &mut Notes) -> Option<CameraTrack> {
+    let holder = child(layer, "frames")?;
+    let mut keys = Vec::new();
+    let mut length = 0u32;
+    let mut cursor = 0u32;
+    for frame in named(holder, "DOMFrame") {
+        let index = frame.number("index", f64::from(cursor)).round().max(0.0) as u32;
+        let duration = frame.number("duration", 1.0).round().max(1.0) as u32;
+        cursor = index.checked_add(duration)?;
+        length = length.max(cursor);
+        let matrix = match child(frame, "elements").map(|elements| elements.children.as_slice()).unwrap_or(&[]) {
+            [] => None,
+            [instance] if instance.name == "DOMSymbolInstance" && instance.attr("libraryItemName") == Some("__Camera__") => {
+                let transform = matrix(instance).unwrap_or_default();
+                crate::stroke::inverse(&transform)?;
+                Some(transform)
+            }
+            _ => return None,
+        };
+        let tween = frame.attr("tweenType") == Some("motion") || frame.attr("keyMode") == Some(KEY_MOTION);
+        keys.push(CameraKey { frame: index, matrix, tween, easing: easing(frame, notes) });
+    }
+    if length == 0 || !keys.iter().any(|key| key.matrix.is_some()) {
+        return None;
+    }
+    keys.sort_by_key(|key| key.frame);
+    keys.dedup_by_key(|key| key.frame);
+    Some(CameraTrack { name: layer.attr("name").unwrap_or("Camera").to_string(), center, length, keys })
+}
+
 struct Parsed {
     layer: Layer,
     rigging: Option<i64>,
@@ -824,11 +858,20 @@ struct Parsed {
     masked: bool,
 }
 
-fn collect_layers(holder: &Element, media: &Media, notes: &mut Notes) -> Vec<Option<Parsed>> {
+fn collect_layers(holder: &Element, media: &Media, notes: &mut Notes, center: Option<Point>, camera: &mut Option<CameraTrack>) -> Vec<Option<Parsed>> {
     let mut out = Vec::new();
     for item in &holder.children {
         match item.name.as_str() {
-            "layers" => out.extend(collect_layers(item, media, notes)),
+            "layers" => out.extend(collect_layers(item, media, notes, center, camera)),
+            "DOMLayer" if layer_kind(item) == "camera" => {
+                if camera.is_none() {
+                    *camera = center.and_then(|center| camera_track(item, center, notes));
+                    if camera.is_none() { notes.camera += 1; }
+                } else {
+                    notes.camera += 1;
+                }
+                out.push(None);
+            }
             "DOMLayer" => out.push(parsed(item, media, notes)),
             _ => {}
         }
@@ -836,8 +879,9 @@ fn collect_layers(holder: &Element, media: &Media, notes: &mut Notes) -> Vec<Opt
     out
 }
 
-fn scene_layers(holder: &Element, media: &Media, notes: &mut Notes) -> Vec<Layer> {
-    let mut slots = collect_layers(holder, media, notes);
+fn scene_layers(holder: &Element, media: &Media, notes: &mut Notes, center: Option<Point>) -> (Vec<Layer>, Option<CameraTrack>) {
+    let mut camera = None;
+    let mut slots = collect_layers(holder, media, notes, center, &mut camera);
     let drivers = slots.iter().flatten().filter_map(|entry| entry.rigging.map(|index| (index.to_string(), entry.layer.id.clone())))
         .collect::<HashMap<_, _>>();
     for entry in slots.iter_mut().flatten() {
@@ -859,7 +903,7 @@ fn scene_layers(holder: &Element, media: &Media, notes: &mut Notes) -> Vec<Layer
         }
     }
     let roots: Vec<usize> = members.iter().copied().filter(|index| !placed[*index]).collect();
-    assembled(&slots, &kids, &clipped, &roots, notes)
+    (assembled(&slots, &kids, &clipped, &roots, notes), camera)
 }
 
 fn folder_parent(slots: &[Option<Parsed>], index: usize) -> Option<usize> {
@@ -922,20 +966,20 @@ fn assembled(
     out
 }
 
-fn parsed(el: &Element, media: &Media, notes: &mut Notes) -> Option<Parsed> {
-    let kind = el
+fn layer_kind(el: &Element) -> String {
+    el
         .attr("layerType")
         .or_else(|| el.attr("type"))
         .unwrap_or("normal")
         .to_ascii_lowercase()
-        .replace(' ', "");
+        .replace(' ', "")
+}
+
+fn parsed(el: &Element, media: &Media, notes: &mut Notes) -> Option<Parsed> {
+    let kind = layer_kind(el);
     let parent = usize::try_from(el.number("parentLayerIndex", -1.0) as i64).ok();
     let mask = kind == "mask";
     let masked = kind == "masked" || el.flag("masked", false);
-    if kind == "camera" {
-        notes.camera += 1;
-        return None;
-    }
     let guide = matches!(kind.as_str(), "guide" | "motionguide" | "guidedlayer") || el.flag("guide", false);
     if !guide && !matches!(kind.as_str(), "normal" | "mask" | "masked" | "folder") {
         notes.types += 1;
@@ -944,6 +988,7 @@ fn parsed(el: &Element, media: &Media, notes: &mut Notes) -> Option<Parsed> {
         return Some(Parsed {
             rigging: el.attr("layerRiggingIndex").and_then(|value| value.parse().ok()),
             layer: Layer {
+                attached_to_camera: el.flag("attachedToCamera", false),
                 id: new_id("l"),
                 name: el.attr("name").unwrap_or("Folder").to_string(),
                 visible: el.flag("visible", true),
@@ -984,6 +1029,7 @@ fn parsed(el: &Element, media: &Media, notes: &mut Notes) -> Option<Parsed> {
     Some(Parsed {
         rigging: el.attr("layerRiggingIndex").and_then(|value| value.parse().ok()),
         layer: Layer {
+            attached_to_camera: el.flag("attachedToCamera", false),
             id: new_id("l"),
             name: el.attr("name").unwrap_or("Layer").to_string(),
             visible: el.flag("visible", true),
@@ -2121,9 +2167,11 @@ mod tests {
             fps: 24,
             background: "#ffffff".to_string(),
             scenes: vec![Scene {
+                camera: None,
                 id: "s1".to_string(),
                 name: "Scene 1".to_string(),
                 layers: vec![Layer {
+                    attached_to_camera: false,
                     id: "l1".to_string(),
                     name: "Art".to_string(),
                     visible: true,
@@ -2708,6 +2756,42 @@ mod tests {
 
     fn shape_of(body: &str) -> Shape {
         placed_at(body).remove(0)
+    }
+
+    #[test]
+    fn camera_pan_projects_tweened_art_but_keeps_attached_layers_fixed() {
+        let camera_key = |index, duration, x: f64, tween| {
+            let flags = if tween { " tweenType=\"motion\" easeMethodName=\"circOut\"" } else { "" };
+            format!("<DOMFrame index=\"{index}\" duration=\"{duration}\" keyMode=\"9728\"{flags}><elements><DOMSymbolInstance libraryItemName=\"__Camera__\" isVisible=\"false\"><matrix><Matrix tx=\"{x}\" ty=\"180\"/></matrix></DOMSymbolInstance></elements></DOMFrame>")
+        };
+        let frames = format!("{}{}{}{}", plain(0, 1, ""), camera_key(1, 4, 320.0, false),
+            camera_key(5, 4, 409.35, true), camera_key(9, 4, 320.0, false));
+        let layers = format!(concat!(
+            "<DOMLayer name=\"Camera\" layerType=\"camera\"><frames>{}</frames></DOMLayer>",
+            "<DOMLayer name=\"Pinned folder\" layerType=\"folder\" attachedToCamera=\"true\"/>",
+            "<DOMLayer name=\"Pinned\" parentLayerIndex=\"1\"><frames>{}</frames></DOMLayer>",
+            "<DOMLayer name=\"Camera mask\" layerType=\"mask\" attachedToCamera=\"true\"><frames>{}</frames></DOMLayer>",
+            "<DOMLayer name=\"World\" layerType=\"masked\" parentLayerIndex=\"3\"><frames>{}</frames></DOMLayer>"
+        ), frames, plain(0, 10, &square(0.0)), plain(0, 10, &square(0.0)), plain(0, 10, &square(0.0)));
+        let import = parse(&stage_xml(&layers), "Camera", &[]).expect("camera import");
+        assert!(import.notes.is_empty(), "{:?}", import.notes);
+        let check = |doc: &Document| {
+            let scene = &doc.scenes[0];
+            assert_eq!(scene.length(), 13);
+            assert!(scene.layers[0].attached_to_camera);
+            for (frame, expected) in [(0, 0.0), (4, 0.0), (5, -89.35), (7, -89.35 * (1.0 - 0.75f64.sqrt())), (9, 0.0)] {
+                let evaluated = doc.evaluate(&scene.id, frame).expect("camera evaluation");
+                assert!(evaluated.layers[0].children[0].parent_matrix.is_none());
+                assert!(evaluated.layers[1].mask.as_ref().expect("camera mask").parent_matrix.is_none());
+                let actual = evaluated.layers[1].parent_matrix.map_or(0.0, |m| m.e);
+                assert!((actual - expected).abs() < 1e-9, "frame {frame}: {actual} != {expected}");
+            }
+        };
+        check(&import.doc);
+        let (xml, members) = xfl::export_package(&import.doc);
+        let restored = parse(&xml, "Camera", &members).expect("camera reimport");
+        assert_eq!(import.doc.scenes[0].camera, restored.doc.scenes[0].camera);
+        check(&restored.doc);
     }
 
     #[test]
@@ -3744,9 +3828,11 @@ mod tests {
             fps: 24,
             background: "#ffffff".to_string(),
             scenes: vec![Scene {
+                camera: None,
                 id: "s1".to_string(),
                 name: "Scene 1".to_string(),
                 layers: vec![Layer {
+                    attached_to_camera: false,
                     id: "l1".to_string(),
                     name: "Art".to_string(),
                     visible: true,

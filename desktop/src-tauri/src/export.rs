@@ -83,13 +83,7 @@ struct WebProject {
 }
 
 fn scene_length(scene: &Scene) -> u32 {
-    scene
-        .layers
-        .iter()
-        .map(|layer| layer.content_length())
-        .max()
-        .unwrap_or(1)
-        .max(1)
+    scene.length()
 }
 
 fn build_package(mut export: Document, options: &ExportOptions) -> Result<Package, String> {

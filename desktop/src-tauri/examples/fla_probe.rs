@@ -21,6 +21,9 @@ struct Metrics {
     tweens: usize,
     eased: usize,
     labels: usize,
+    cameras: usize,
+    camera_keys: usize,
+    attached_layers: usize,
     masks: usize,
     folders: usize,
     effects: usize,
@@ -37,6 +40,10 @@ impl Metrics {
         out.symbols = doc.symbols.len();
         out.sound_assets = doc.sounds.len();
         for scene in &doc.scenes {
+            if let Some(camera) = &scene.camera {
+                out.cameras += 1;
+                out.camera_keys += camera.keys.len();
+            }
             out.layers_of(&scene.layers);
         }
         for symbol in &doc.symbols {
@@ -48,6 +55,7 @@ impl Metrics {
     fn layers_of(&mut self, layers: &[Layer]) {
         for layer in layers {
             self.layers += 1;
+            self.attached_layers += usize::from(layer.attached_to_camera);
             self.effects += layer.effects.len();
             self.masks += usize::from(layer.mask_provider);
             self.folders += usize::from(layer.folder);
@@ -110,6 +118,9 @@ impl Metrics {
         out.push(format!("{prefix} tweens {}", self.tweens));
         out.push(format!("{prefix} eased {}", self.eased));
         out.push(format!("{prefix} labels {}", self.labels));
+        out.push(format!("{prefix} cameras {}", self.cameras));
+        out.push(format!("{prefix} camera_keyframes {}", self.camera_keys));
+        out.push(format!("{prefix} attached_layers {}", self.attached_layers));
         out.push(format!("{prefix} masks {}", self.masks));
         out.push(format!("{prefix} folders {}", self.folders));
         out.push(format!("{prefix} effects {}", self.effects));
@@ -303,7 +314,7 @@ fn coverage_rows(census: &Census, metrics: &Metrics) -> Vec<(&'static str, usize
         ("guide_layers", census.total(&["guide_layers", "motion_guide_layers"]), 0, 1),
         ("folder_layers", census.total(&["DOMLayerFolder"]), metrics.folders, 2),
         ("depth_layers", census.total(&["depth_layers"]), 0, 1),
-        ("camera_layers", census.total(&["camera_layers"]), 0, 1),
+        ("camera_layers", census.total(&["camera_layers"]), metrics.cameras, 1),
         ("sounds", census.total(&["DOMSoundItem", "SoundEnvelope"]), metrics.sound_assets + metrics.sound_cues, 1),
         (
             "filters",

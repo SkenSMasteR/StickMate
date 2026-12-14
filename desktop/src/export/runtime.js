@@ -291,7 +291,7 @@
   }
 
   function timelineLength(timeline) {
-    let length = 1;
+    let length = Math.max(1, timeline.camera?.length ?? 0);
     for (const layer of timeline.layers) {
       length = Math.max(length, layerLength(layer));
     }
@@ -571,6 +571,29 @@
       c: cos * shear - sin * scaleY, d: sin * shear + cos * scaleY,
       e: mix(a.e, b.e, t), f: mix(a.f, b.f, t)
     };
+  }
+
+  function cameraView(camera, frame) {
+    if (!camera) return null;
+    let lower = 0, upper = camera.keys.length;
+    while (lower < upper) {
+      const mid = (lower + upper) >>> 1;
+      if (camera.keys[mid].frame <= frame) lower = mid + 1;
+      else upper = mid;
+    }
+    const key = camera.keys[lower - 1], next = camera.keys[lower];
+    if (!key?.matrix) return null;
+    const m = key.tween && next?.matrix
+      ? mixPlacement(key.matrix, next.matrix, easeProgress((frame - key.frame) / (next.frame - key.frame), key.easing))
+      : key.matrix;
+    const det = m.a * m.d - m.b * m.c;
+    if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
+    const view = {
+      a: m.d / det, b: -m.b / det + 0, c: -m.c / det + 0, d: m.a / det,
+      e: (m.c * m.f - m.d * m.e) / det + camera.center.x,
+      f: (m.b * m.e - m.a * m.f) / det + camera.center.y
+    };
+    return view.a === 1 && view.b === 0 && view.c === 0 && view.d === 1 && view.e === 0 && view.f === 0 ? null : view;
   }
 
   function mixStops(a, b, t) {
@@ -1425,8 +1448,17 @@
     return provider && !provider.folder && (provider.maskProvider || !layers[previous].masked) ? provider : undefined;
   }
 
-  function layerParents(layers, frame) {
+  function layerParents(layers, frame, view = null) {
     const matrices = new Map();
+    const attached = new Set();
+    const collect = (items, inherited) => {
+      for (const layer of items) {
+        const pinned = inherited || layer.attachedToCamera;
+        if (pinned) attached.add(layer.id);
+        if (layer.folder) collect(layer.children || [], pinned);
+      }
+    };
+    if (view) collect(layers, false);
     const find = (items, id) => {
       for (const layer of items) {
         if (layer.id === id) return layer;
@@ -1435,7 +1467,7 @@
       }
       return null;
     };
-    return { matrix(id) {
+    return { viewFor(id) { return attached.has(id) ? null : view; }, matrix(id) {
       const path = [], seen = new Set();
       let current = id, inherited = IDENTITY_MATRIX;
       while (current) {
@@ -1464,6 +1496,17 @@
   function inheritedMatrix(layer, frame, parents) {
     const parent = heldKey(layer, frame)?.parentLayer;
     return parent ? parents.matrix(parent) : null;
+  }
+
+  function displayMatrix(layer, frame, parents) {
+    const parent = inheritedMatrix(layer, frame, parents);
+    const view = parents.viewFor(layer.id);
+    return !view ? parent : parent ? composeAffine(view, parent) : view;
+  }
+
+  function cameraLayerMatrix(scene, id, frame) {
+    const parents = layerParents(scene.layers, frame, cameraView(scene.camera, frame));
+    return parents.viewFor(id);
   }
 
   function layerParentMatrix(layers, id, frame) {
@@ -1602,7 +1645,7 @@
       transform: evaluated.transform,
       shapes: expandShapes(evaluated.shapes, elapsed, symbols, book)
     };
-    const parent = inheritedMatrix(provider, frame, parents);
+    const parent = displayMatrix(provider, frame, parents);
     if (parent) mask.parentMatrix = parent;
     return mask;
   }
@@ -1621,8 +1664,10 @@
         const elapsed = Math.max(0, frame - heldFrame(layer, frame));
         result.shapes = expandShapes(result.shapes, elapsed, symbols, book);
       }
-      const parent = inheritedMatrix(layer, frame, parents);
-      if (parent) result.parentMatrix = parent;
+      if (!layer.folder) {
+        const parent = displayMatrix(layer, frame, parents);
+        if (parent) result.parentMatrix = parent;
+      }
       result.mask = layerMask(layers, position, frame, symbols, book, parents);
       evaluated.push(result);
     });
@@ -2616,7 +2661,8 @@
         }
         scene = scenes[index];
       }
-      return evaluateLayers(scene.layers, local, project.symbols || [], new Map());
+      const parents = layerParents(scene.layers, local, cameraView(scene.camera, local));
+      return evaluateLayers(scene.layers, local, project.symbols || [], new Map(), parents);
     }
 
     function surface(depth) {
@@ -2791,7 +2837,7 @@
     return player;
   }
 
-  const api = { load, audioPlan, createAudio, layerParentMatrix, strokeOutline, nativeStroke, strokePlacement, bakeShape, strokeWidthAt, mixStrokeStyle, strokeFrame, strokeNearest, polygonVertices, gradientGeometry };
+  const api = { load, audioPlan, createAudio, layerParentMatrix, cameraLayerMatrix, strokeOutline, nativeStroke, strokePlacement, bakeShape, strokeWidthAt, mixStrokeStyle, strokeFrame, strokeNearest, polygonVertices, gradientGeometry };
   root.StickMate = api;
   if (typeof module === "object" && module.exports) {
     module.exports = api;

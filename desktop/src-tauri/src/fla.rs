@@ -450,6 +450,7 @@ mod tests {
             fps: 30,
             background: "#ffffff".to_string(),
             scenes: vec![Scene {
+                camera: None,
                 id: "s1".to_string(),
                 name: "Scene 1".to_string(),
                 layers: Vec::new(),
@@ -680,6 +681,7 @@ mod tests {
             name: "Dot".to_string(),
             kind: crate::document::SymbolKind::MovieClip,
             layers: vec![Layer {
+                attached_to_camera: false,
                 id: "l2".to_string(),
                 name: "Dot Art".to_string(),
                 visible: true,
@@ -715,6 +717,7 @@ mod tests {
 
     fn plain_layer() -> Layer {
         Layer {
+            attached_to_camera: false,
             id: "l1".to_string(),
             name: "Art".to_string(),
             visible: true,

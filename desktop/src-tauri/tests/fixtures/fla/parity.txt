@@ -38,6 +38,9 @@ IMPORT keyframes 38
 IMPORT tweens 1
 IMPORT eased 0
 IMPORT labels 0
+IMPORT cameras 0
+IMPORT camera_keyframes 0
+IMPORT attached_layers 0
 IMPORT masks 0
 IMPORT folders 0
 IMPORT effects 0
@@ -122,6 +125,9 @@ IMPORT keyframes 166
 IMPORT tweens 53
 IMPORT eased 53
 IMPORT labels 0
+IMPORT cameras 1
+IMPORT camera_keyframes 5
+IMPORT attached_layers 1
 IMPORT masks 0
 IMPORT folders 0
 IMPORT effects 0
@@ -138,11 +144,10 @@ IMPORT shapes Path 42
 IMPORT shapes Group 0
 IMPORT shapes Figure 0
 IMPORT shapes Instance 17
-IMPORT notes 4
+IMPORT notes 3
 NOTE 96 symbol instances were skipped
 NOTE 204 library symbols were not imported
 NOTE 1 frame sound was skipped
-NOTE 1 camera layer was skipped
 VALID imported ok
 COVERAGE library_symbols 6 6 2
 COVERAGE placements 117 17 3
@@ -156,14 +161,14 @@ COVERAGE mask_layers 0 0 3
 COVERAGE guide_layers 2 0 1
 COVERAGE folder_layers 0 0 2
 COVERAGE depth_layers 0 0 1
-COVERAGE camera_layers 1 0 1
+COVERAGE camera_layers 1 1 1
 COVERAGE sounds 4 0 1
 COVERAGE filters 0 0 2
 COVERAGE brush_widths 80 0 2
 COVERAGE motion_keys 51 53 2
 COVERAGE shape_keys 11 0 1
 COVERAGE custom_easing 46 53 2
-SCORE 57.98
+SCORE 62.33
 ROUNDTRIP edge_nodes 123 -> edge_nodes 124
 
 FILE layers.fla
@@ -206,6 +211,9 @@ IMPORT keyframes 35
 IMPORT tweens 6
 IMPORT eased 6
 IMPORT labels 0
+IMPORT cameras 1
+IMPORT camera_keyframes 5
+IMPORT attached_layers 1
 IMPORT masks 0
 IMPORT folders 0
 IMPORT effects 0
@@ -222,11 +230,10 @@ IMPORT shapes Path 2
 IMPORT shapes Group 0
 IMPORT shapes Figure 0
 IMPORT shapes Instance 1
-IMPORT notes 4
+IMPORT notes 3
 NOTE 28 symbol instances were skipped
 NOTE 209 library symbols were not imported
 NOTE 1 frame sound was skipped
-NOTE 1 camera layer was skipped
 VALID imported ok
 COVERAGE library_symbols 4 1 2
 COVERAGE placements 214 1 3
@@ -240,12 +247,12 @@ COVERAGE mask_layers 1 0 3
 COVERAGE guide_layers 3 0 1
 COVERAGE folder_layers 0 0 2
 COVERAGE depth_layers 0 0 1
-COVERAGE camera_layers 1 0 1
+COVERAGE camera_layers 1 1 1
 COVERAGE sounds 4 0 1
 COVERAGE filters 0 0 2
 COVERAGE brush_widths 0 0 2
 COVERAGE motion_keys 117 6 2
 COVERAGE shape_keys 0 0 1
 COVERAGE custom_easing 78 6 2
-SCORE 15.16
+SCORE 19.50
 ROUNDTRIP edge_nodes 43 -> edge_nodes 44

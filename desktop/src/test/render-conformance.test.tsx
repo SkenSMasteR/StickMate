@@ -1630,9 +1630,24 @@ function recorder(index: number): CanvasRenderingContext2D {
   return target as unknown as CanvasRenderingContext2D;
 }
 
-type Fixture = "parenting" | "shapes" | "direct" | "folders" | "figure" | "placements" | "placementTween";
+type Fixture = "parenting" | "shapes" | "direct" | "folders" | "figure" | "placements" | "placementTween" | "camera";
 
 function scenesFor(fixture: Fixture): Scene[] {
+  if (fixture === "camera") {
+    const matrix = (x: number): Affine => ({ a: 1, b: 0, c: 0, d: 1, e: x, f: 50 });
+    const art: Shape = { kind: "Rect", x: 40, y: 20, w: 30, h: 20, fill: "#ef4444", stroke: "none", width: 0 };
+    return [{
+      id: "s0", name: "Camera",
+      camera: { name: "Camera", center: { x: 100, y: 50 }, length: 3, keys: [
+        { frame: 0, matrix: matrix(124), tween: true, easing: { ...linearEasing } },
+        { frame: 2, matrix: matrix(100), tween: false, easing: { ...linearEasing } }
+      ] },
+      layers: [
+        leafLayer("fixed", "Fixed", [{ ...art, y: 45, fill: "#3b82f6" }], { attachedToCamera: true, length: 3 }),
+        leafLayer("world", "World", [art], { length: 3 })
+      ]
+    }];
+  }
   if (fixture === "parenting") {
     const scenes = fixtureScenes();
     const layers = scenes[0].layers;
@@ -1760,6 +1775,15 @@ beforeEach(() => {
 });
 
 describe("editor and export renderer conformance", () => {
+  test("camera pan keeps attached layers fixed in the editor and export", async () => {
+    const { id, svg } = await mountEditor("camera");
+    const frames = await docEvaluate(id, "s0", 0, 2);
+    expect(frames.map(({ layers }) => layers[1].parentMatrix?.e ?? 0)).toEqual([-24, -12, 0]);
+    expect(frames.every(({ layers }) => !layers[0].parentMatrix)).toBe(true);
+    expect(fromSvg(svg)).toEqual(fromEvaluation(frames[0].layers));
+    for (const frame of frames) expect(traceAt(frame.frame, 1, "camera")).toEqual(fromEvaluation(frame.layers));
+  });
+
   test("affine guide parents match in SVG, masks and exported Canvas playback", async () => {
     const { id, svg } = await mountEditor("parenting");
     const frames = await docEvaluate(id, "s0", 0, 3);

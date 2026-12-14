@@ -344,6 +344,7 @@ mod tests {
     impl Fixture {
         fn new(tag: &str, keys: Vec<Keyframe>, length: u32) -> Self {
             let layer = Layer {
+                attached_to_camera: false,
                 id: new_id("l"),
                 name: "Layer 1".to_string(),
                 visible: true,
@@ -370,6 +371,7 @@ mod tests {
                 fps: 24,
                 background: "#ffffff".to_string(),
                 scenes: vec![Scene {
+                    camera: None,
                     id: new_id("s"),
                     name: "Scene 1".to_string(),
                     layers: vec![layer],
@@ -738,6 +740,7 @@ mod tests {
     #[test]
     fn locked_layer_rejects_every_mutation() {
         let layer = Layer {
+            attached_to_camera: false,
             id: new_id("l"),
             name: "Layer 1".to_string(),
             visible: true,
