@@ -14,6 +14,8 @@ use crate::path::PathNode;
 use crate::stroke::{StrokeCap, StrokeJoin, StrokeScale, StrokeStyle, WidthMarker};
 use crate::xfl;
 
+mod art_brush;
+
 const PROJECT_LIMIT: usize = 8 * 1024 * 1024;
 const ELEMENT_LIMIT: usize = 300_000;
 const SYMBOL_LIMIT: usize = 20_000;
@@ -56,6 +58,7 @@ struct BitmapSource {
 }
 
 struct Media<'a> {
+    brushes: HashMap<usize, art_brush::Brush>,
     sounds: HashMap<String, SoundSource>,
     sound_data: RefCell<Vec<crate::sound::SoundAsset>>,
     items: HashMap<String, BitmapSource>,
@@ -160,6 +163,7 @@ fn media_of<'a>(root: &Element, members: &'a [(String, Vec<u8>)]) -> Media<'a> {
         }
     }
     Media {
+        brushes: art_brush::library(root, members),
         sounds,
         sound_data: RefCell::new(Vec::new()),
         items,
@@ -550,6 +554,10 @@ fn prune_shapes(shapes: &mut Vec<Shape>, ids: &HashSet<String>, notes: &mut Note
 }
 
 fn build(xml: &str) -> Result<Element, String> {
+    build_with_depth(xml, ELEMENT_LIMIT)
+}
+
+fn build_with_depth(xml: &str, depth: usize) -> Result<Element, String> {
     let invalid = "the .xfl document is not valid xml".to_string();
     let mut reader = Reader::from_str(xml);
     let mut stack: Vec<Element> = Vec::new();
@@ -562,7 +570,7 @@ fn build(xml: &str) -> Result<Element, String> {
         match event {
             Event::Start(start) => {
                 opened += 1;
-                if opened > ELEMENT_LIMIT {
+                if opened > ELEMENT_LIMIT || stack.len() >= depth {
                     return Err("the .xfl document is too large".to_string());
                 }
                 stack.push(element(start.local_name().as_ref(), &start));
@@ -1272,7 +1280,7 @@ fn elements(holder: &Element, parent: &Affine, media: &Media, notes: &mut Notes)
         let local = matrix(item);
         let place = local.unwrap_or(*parent);
         match item.name.as_str() {
-            "DOMShape" => out.extend(shape(item, place, notes)),
+            "DOMShape" => out.extend(shape(item, place, media, notes)),
             "DOMStaticText" | "DOMDynamicText" | "DOMInputText" => {
                 out.extend(text(item, place));
             }
@@ -1397,12 +1405,12 @@ fn matrix(el: &Element) -> Option<Affine> {
     })
 }
 
-fn shape(el: &Element, place: Affine, notes: &mut Notes) -> Vec<Shape> {
+fn shape(el: &Element, place: Affine, media: &Media, notes: &mut Notes) -> Vec<Shape> {
     if child(el, "filters").is_some() {
         notes.filters += 1;
     }
     let fills = fills(el, &place, notes);
-    let strokes = strokes(el, &place, notes);
+    let strokes = strokes(el, &place, media, notes);
     let mut painted: Vec<FaceRun> = Vec::new();
     let mut halves: Vec<HalfEdge> = Vec::new();
     let mut fills_out: Vec<Shape> = Vec::new();
@@ -1424,8 +1432,32 @@ fn shape(el: &Element, place: Affine, notes: &mut Notes) -> Vec<Shape> {
                     .and_then(|index| paint_at(&fills, index));
                 let last = run.nodes.len() - 1;
                 let ring = run.nodes.len() > 3 && same(&run.nodes[0].point, &run.nodes[last].point);
+                let nodes = if ring { &run.nodes[..last] } else { &run.nodes };
+                let stroke = stroke.filter(|stroke| {
+                    let Some(brush) = stroke.brush else { return true; };
+                    let Some(outlines) = brush.map(nodes, ring, stroke.width, &stroke.style.widths, stroke.style.miter_limit) else {
+                        notes.brush += 1;
+                        return true;
+                    };
+                    let mut artwork = outlines.into_iter().map(|nodes| Shape::Path {
+                        stroke_style: None,
+                        nodes: placed(nodes, &place),
+                        closed: true,
+                        fill: stroke.ink.clone(),
+                        stroke: "none".to_string(),
+                        width: 0.0,
+                        gradient: None,
+                    }).collect::<Vec<_>>();
+                    if artwork.len() == 1 {
+                        strokes_out.append(&mut artwork);
+                    } else {
+                        strokes_out.push(Shape::Group { blend: None, clip: None, color: None, filters: Vec::new(), children: artwork });
+                    }
+                    false
+                });
                 if ring {
-                    let (stroke_ink, width, stroke_style) = stroke.map_or(("none".to_string(), 0.0, None), |(ink, width, style)| (ink, width, Some(style)));
+                    let (stroke_ink, width, stroke_style) = stroke.map_or(("none".to_string(), 0.0, None), |stroke|
+                        (stroke.ink.clone(), stroke.width, Some(stroke.style.clone())));
                     let (fill, gradient) = seal.map_or(("none".to_string(), None), |paint| {
                         (paint.ink, paint.gradient)
                     });
@@ -1441,13 +1473,13 @@ fn shape(el: &Element, place: Affine, notes: &mut Notes) -> Vec<Shape> {
                     }
                     continue;
                 }
-                if let Some((ink, width, style)) = stroke {
-                    strokes_out.push(Shape::Path { stroke_style: Some(style),
+                if let Some(stroke) = stroke {
+                    strokes_out.push(Shape::Path { stroke_style: Some(stroke.style.clone()),
                         nodes: placed(run.nodes.clone(), &place),
                         closed: false,
                         fill: "none".to_string(),
-                        stroke: ink,
-                        width,
+                        stroke: stroke.ink.clone(),
+                        width: stroke.width,
                         gradient: None,
                     });
                 }
@@ -1730,11 +1762,11 @@ fn paint_at(styles: &[(usize, Option<Paint>)], index: usize) -> Option<Paint> {
         .and_then(|(_, paint)| paint.clone())
 }
 
-fn stroke_at(styles: &[(usize, Option<(String, f64, StrokeStyle)>)], index: usize) -> Option<(String, f64, StrokeStyle)> {
+fn stroke_at<'a, 'b>(styles: &'a [(usize, Option<StrokePaint<'b>>)], index: usize) -> Option<&'a StrokePaint<'b>> {
     styles
         .iter()
         .find(|(position, _)| *position == index)
-        .and_then(|(_, ink)| ink.clone())
+        .and_then(|(_, ink)| ink.as_ref())
 }
 
 #[derive(Clone)]
@@ -1838,11 +1870,19 @@ fn ink_of(value: &Element) -> String {
     )
 }
 
-fn strokes(el: &Element, place: &Affine, notes: &mut Notes) -> Vec<(usize, Option<(String, f64, StrokeStyle)>)> {
+struct StrokePaint<'a> {
+    ink: String,
+    width: f64,
+    style: StrokeStyle,
+    brush: Option<&'a art_brush::Brush>,
+}
+
+fn strokes<'a>(el: &Element, place: &Affine, media: &'a Media<'_>, notes: &mut Notes) -> Vec<(usize, Option<StrokePaint<'a>>)> {
     let mut out = Vec::new();
     for holder in named(el, "strokes") {
         for style in named(holder, "StrokeStyle") {
             let index = style.number("index", 1.0).round().max(1.0) as usize;
+            let mut brush = None;
             let ink = match style.children.first() {
                 None => None,
                 Some(value) if value.name == "SolidStroke" => {
@@ -1853,7 +1893,9 @@ fn strokes(el: &Element, place: &Affine, notes: &mut Notes) -> Vec<(usize, Optio
                     Some((color, value.attr("weight").map(|_| value.number("weight", 0.0)).unwrap_or_else(|| value.number("w", 0.0) / TWIPS)))
                 }
                 Some(value) if value.name == "PaintBrushStroke" => {
-                    notes.brush += 1;
+                    brush = value.attr("paintBrushDefinition").and_then(|id| id.parse().ok())
+                        .and_then(|id| media.brushes.get(&id)).filter(|_| value.attr("scaleMode") != Some("none"));
+                    if brush.is_none() { notes.brush += 1; }
                     let color = child(value, "fill")
                         .and_then(|fill| child(fill, "SolidColor"))
                         .map(ink_of)
@@ -1874,7 +1916,7 @@ fn strokes(el: &Element, place: &Affine, notes: &mut Notes) -> Vec<(usize, Optio
                 }).collect()).unwrap_or_default(),
             }).unwrap_or_default();
             let profile = if profile.validate().is_ok() { profile } else { StrokeStyle { widths: Vec::new(), ..profile } };
-            out.push((index, ink.map(|(color, width)| (color, width.max(0.5), profile))));
+            out.push((index, ink.map(|(ink, width)| StrokePaint { ink, width: width.max(0.5), style: profile, brush })));
         }
     }
     out
@@ -2404,6 +2446,54 @@ mod tests {
         assert!((out.y - 1.3333333).abs() < 1e-5);
         let held = nodes[1].handle_in.clone().expect("handle in");
         assert!((held.x + 2.4583333).abs() < 1e-5);
+    }
+
+    #[test]
+    fn art_brush_uses_its_vector_tip_and_guide_scaling() {
+        let svg = concat!(
+            r#"<svg viewBox="0 0 64 16"><defs><g id="arrow"><path d="M0 5 L48 5 L48 0 L64 8 L48 16 L48 11 L0 11 Z"/></g></defs>"#,
+            r##"<use href="#arrow" transform="matrix(1 0 0 1 0 0)"/></svg>"##
+        );
+        let imported = art_brush_sample(svg, "!400 600|4400 600");
+        assert!(imported.notes.is_empty(), "{:?}", imported.notes);
+        let [Shape::Path { nodes, fill, stroke, closed: true, .. }] = imported.doc.scenes[0].layers[0].keys[0].shapes.as_slice()
+            else { panic!("expected vector artwork") };
+        assert_eq!(fill, "#144d80");
+        assert_eq!(stroke, "none");
+        assert!(nodes.iter().any(|node| same(&node.point, &Point { x: 204.0, y: 22.0 })));
+        assert!(nodes.iter().any(|node| same(&node.point, &Point { x: 220.0, y: 30.0 })));
+        let (xml, members) = xfl::export_package(&imported.doc);
+        let restored = parse(&xml, "Brush", &members).expect("restore brush outlines");
+        let [restored_shape] = restored.doc.scenes[0].layers[0].keys[0].shapes.as_slice() else { panic!("restored brush outline") };
+        let bounds = crate::document::shape_bounds(restored_shape);
+        assert_eq!((bounds.x, bounds.y, bounds.w, bounds.h), (20.0, 22.0, 200.0, 16.0));
+    }
+
+    #[test]
+    fn an_unsupported_art_brush_keeps_the_visible_plain_stroke() {
+        let imported = art_brush_sample(r#"<svg viewBox="0 0 64 16"><use href="other.svg#arrow"/></svg>"#,
+            "!400 600|4400 600");
+        assert_eq!(imported.notes, vec!["1 brush stroke was imported as a plain stroke"]);
+        let [Shape::Path { fill, stroke, closed: false, .. }] = imported.doc.scenes[0].layers[0].keys[0].shapes.as_slice()
+            else { panic!("expected plain stroke fallback") };
+        assert_eq!(fill, "none");
+        assert_eq!(stroke, "#144d80");
+    }
+
+    fn art_brush_sample(svg: &str, edges: &str) -> Import {
+        let brush = serde_json::json!({
+            "FlashPaintBrushType": "ArtBrush", "artDirection": "0", "scaleOptionm": "2",
+            "leftEdgePercentage": "0", "rightEdgePercentage": "75", "svgData": svg
+        });
+        let definitions = format!("<paintbrushdefinitions><paintbrushdefinition index=\"1\" brushParam=\"{}\"/></paintbrushdefinitions>", xfl::escape(&brush.to_string()));
+        let shape = format!(concat!(
+            "<DOMShape><strokes><StrokeStyle index=\"1\"><PaintBrushStroke paintBrushDefinition=\"1\" weight=\"16\">",
+            "<fill><SolidColor color=\"#144d80\"/></fill></PaintBrushStroke></StrokeStyle></strokes>",
+            "<edges><Edge strokeStyle=\"1\" edges=\"{}\"/></edges></DOMShape>"
+        ), edges);
+        let xml = stage_xml(&art(&plain(0, 1, &shape))).replace("<timelines>",
+            "<brushdefinitions><Include href=\"PaintBrushDefinitions.xml\"/></brushdefinitions><timelines>");
+        parse(&xml, "Brush", &[("PaintBrushDefinitions.xml".to_string(), definitions.into_bytes())]).expect("import brush")
     }
 
     #[test]
