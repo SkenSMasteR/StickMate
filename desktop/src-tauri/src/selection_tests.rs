@@ -27,7 +27,7 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Shape {
 }
 
 fn instance(id: &str, matrix: Affine, visible: bool) -> Shape {
-    Shape::Instance { symbol: id.into(), name: "Head".into(), matrix: Some(matrix), visible,
+    Shape::Instance { blend: None, symbol: id.into(), name: "Head".into(), matrix: Some(matrix), visible,
         first_frame: 0, looping: LoopMode::Loop, color: None, filters: vec![] }
 }
 
@@ -59,7 +59,7 @@ fn animated_and_nested_symbol_bounds_follow_the_playhead_without_origin_pollutio
     let doc = f.store.get(&f.doc.id).unwrap();
     let layer = &doc.symbols[0].layers[0].id;
     f.store.draw(&f.doc.id, &format!("symbol:{child}"), layer, 4, rect(200.0, 50.0, 20.0, 20.0)).unwrap();
-    let group = Shape::Group { children: vec![instance(&child, Affine::default(), false), instance(&child, Affine::default(), true)], clip: None, color: None, filters: vec![] };
+    let group = Shape::Group { blend: None, children: vec![instance(&child, Affine::default(), false), instance(&child, Affine::default(), true)], clip: None, color: None, filters: vec![] };
     let parent = f.symbol("Parent", group);
     f.draw(0, instance(&parent, Affine::default(), true));
     let bounds = f.store.measure_shapes(&f.doc.id, f.scene(), f.layer(), 0, &[0]).unwrap()[0];
@@ -188,7 +188,7 @@ fn mirrored_and_skewed_symbols_keep_text_bitmap_and_rig_artwork_finite() {
     let text = serde_json::from_value(serde_json::json!({ "kind":"Text", "x":20,"y":80,"text":"ABC","size":20,"family":"Segoe UI","color":"#000000" })).unwrap();
     let bitmap = serde_json::from_value(serde_json::json!({ "kind":"Bitmap", "x":100,"y":60,"w":30,"h":20,
         "source":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7AAAAABJRU5ErkJggg==" })).unwrap();
-    let id = f.symbol("Mixed", Shape::Group { children: vec![text, bitmap, Shape::Figure { figure: crate::rig::humanoid(160.0, 80.0, 50.0) }], clip: None, color: None, filters: vec![] });
+    let id = f.symbol("Mixed", Shape::Group { blend: None, children: vec![text, bitmap, Shape::Figure { figure: crate::rig::humanoid(160.0, 80.0, 50.0) }], clip: None, color: None, filters: vec![] });
     let matrix = Affine { a: 1.0, b: 0.2, c: 0.6, d: -1.0, e: 100.0, f: 200.0 };
     f.draw(0, instance(&id, matrix, true));
     let doc = f.store.get(&f.doc.id).unwrap();

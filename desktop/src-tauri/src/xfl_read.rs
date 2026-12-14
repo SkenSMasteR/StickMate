@@ -8,7 +8,7 @@ use quick_xml::XmlVersion;
 
 use crate::document::{
     apply_affine, new_id, Affine, Blend, ColorTransform, Document, Easing, Gradient, GradientStop, Keyframe, Layer,
-    LoopMode, Point, Scene, Shape, Symbol, SymbolFilter, SymbolFilterKind, SymbolKind, TextAlign, Transform,
+    LoopMode, Point, Scene, Shape, Symbol, SymbolBlend, SymbolFilter, SymbolFilterKind, SymbolKind, TextAlign, Transform,
 };
 use crate::path::PathNode;
 use crate::stroke::{StrokeCap, StrokeJoin, StrokeScale, StrokeStyle, WidthMarker};
@@ -332,6 +332,11 @@ fn instance_filters(el: &Element, notes: &mut Notes) -> Vec<SymbolFilter> {
 fn instance(el: &Element, mut place: Affine, media: &Media, notes: &mut Notes) -> Option<Shape> {
     let filters = instance_filters(el, notes);
     let id = media.library.get(el.attr("libraryItemName")?)?;
+    let blend = el.attr("blendMode").filter(|mode| *mode != "normal").and_then(|mode| {
+        let blend = serde_json::from_value::<SymbolBlend>(serde_json::Value::String(mode.to_string())).ok();
+        if blend.is_none() { notes.blend += 1; }
+        blend
+    });
     if el.flag("FlipX", false) {
         place.a = -place.a;
         place.c = -place.c;
@@ -341,6 +346,7 @@ fn instance(el: &Element, mut place: Affine, media: &Media, notes: &mut Notes) -
         place.d = -place.d;
     }
     Some(Shape::Instance {
+        blend,
         filters,
         color: instance_color(el),
         symbol: id.clone(),
@@ -1237,7 +1243,7 @@ fn elements(holder: &Element, parent: &Affine, media: &Media, notes: &mut Notes)
                     let place = local.map_or(*parent, |m| xfl::compose(parent, &m));
                     let children = elements(members, &place, media, notes);
                     if !children.is_empty() {
-                        out.push(Shape::Group { clip: None, children, color: None, filters: Vec::new() });
+                        out.push(Shape::Group { blend: None, clip: None, children, color: None, filters: Vec::new() });
                     }
                 }
             }
@@ -2185,8 +2191,8 @@ mod tests {
             bitmap(""), bitmap("<matrix><Matrix/></matrix>"),
         );
         let shapes = placed(&format!("<DOMGroup>{shift}<members>{path}{nested}</members></DOMGroup>"));
-        let [Shape::Group { clip: _, filters: _, color: _, children }] = shapes.as_slice() else { panic!("outer group") };
-        let [Shape::Path { nodes, .. }, Shape::Group { clip: _, filters: _, color: _, children }] = children.as_slice() else { panic!("path and nested group") };
+        let [Shape::Group { children, .. }] = shapes.as_slice() else { panic!("outer group") };
+        let [Shape::Path { nodes, .. }, Shape::Group { children, .. }] = children.as_slice() else { panic!("path and nested group") };
         assert_eq!(nodes[0].point, Point { x: 4.0, y: 5.0 });
         let [Shape::Bitmap { x, y, w, h, .. }, Shape::Bitmap { x: ix, y: iy, w: iw, h: ih, .. }] = children.as_slice() else { panic!("bitmap members") };
         assert_eq!((*x, *y, *w, *h), (12.0, 14.0, 80.0, 60.0));
@@ -2836,6 +2842,7 @@ mod tests {
         ));
         match shape {
             Shape::Instance {
+                blend: _,
                 filters: _,
                 color: _,
                 symbol,
@@ -2864,6 +2871,38 @@ mod tests {
             }
             other => panic!("expected a placement, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn instance_blends_round_trip_and_isolate_nested_artwork() {
+        let modes = [SymbolBlend::Add, SymbolBlend::Overlay, SymbolBlend::Invert, SymbolBlend::HardLight];
+        let nested = modes.iter().map(|mode| {
+            placement(&format!("libraryItemName=\"Guy\" blendMode=\"{}\"", mode.name()), "")
+        }).collect::<String>();
+        let members = [
+            symbol_member("Guy", "id-1", &art(&plain(0, 1, &square(0.0)))),
+            symbol_member("Nested", "id-2", &art(&plain(0, 1, &nested))),
+        ];
+        let body = format!("{}{}", placement("libraryItemName=\"Nested\"", ""),
+            placement("libraryItemName=\"Guy\" blendMode=\"subtract\"", ""));
+        let xml = library_stage(&format!("{}{}", include("Guy.xml", "id-1"), include("Nested.xml", "id-2")),
+            &art(&plain(0, 1, &body)));
+        let imported = parse(&xml, "Blends", &members).expect("parse");
+        assert_eq!(imported.notes, vec!["1 blend mode was imported as normal"]);
+        let check = |doc: &Document| {
+            let result = doc.evaluate(&doc.scenes[0].id, 0).expect("evaluate");
+            let [Shape::Group { blend: Some(SymbolBlend::Layer), children, .. }, Shape::Group { blend: None, .. }]
+                = result.layers[0].shapes.as_slice() else { panic!("blending symbol groups") };
+            assert_eq!(children.len(), modes.len());
+            for (child, mode) in children.iter().zip(modes) {
+                assert!(matches!(child, Shape::Group { blend: Some(blend), .. } if *blend == mode));
+            }
+        };
+        check(&imported.doc);
+        let (xml, members) = xfl::export_package(&imported.doc);
+        let restored = parse(&xml, "Blends", &members).expect("restore");
+        assert!(restored.notes.is_empty());
+        check(&restored.doc);
     }
 
     #[test]
@@ -2954,8 +2993,8 @@ mod tests {
             let restored = parse(&xml, "Restored", &members).unwrap();
             let after = restored.doc.evaluate(&restored.doc.scenes[0].id, 0).unwrap();
             assert_eq!(before.layers[1].parent_matrix, after.layers[1].parent_matrix);
-            let before = crate::document::shape_bounds(&Shape::Group { children: before.layers[0].shapes.clone(), clip: None, filters: vec![], color: None });
-            let after = crate::document::shape_bounds(&Shape::Group { children: after.layers[0].shapes.clone(), clip: None, filters: vec![], color: None });
+            let before = crate::document::shape_bounds(&Shape::Group { blend: None, children: before.layers[0].shapes.clone(), clip: None, filters: vec![], color: None });
+            let after = crate::document::shape_bounds(&Shape::Group { blend: None, children: after.layers[0].shapes.clone(), clip: None, filters: vec![], color: None });
             for (a, b) in [(before.x, after.x), (before.y, after.y), (before.w, after.w), (before.h, after.h)] {
                 assert!((a - b).abs() < 0.01, "driver bounds changed: {a} != {b}");
             }
@@ -2973,9 +3012,9 @@ mod tests {
         let scene = &import.doc.scenes[0].id;
         let first = import.doc.evaluate(scene, 0).expect("first");
         let next = import.doc.evaluate(scene, 1).expect("next");
-        let [Shape::Group { clip: _, filters: _, color: _, children }] = first.layers[0].shapes.as_slice() else { panic!("instance") };
+        let [Shape::Group { children, .. }] = first.layers[0].shapes.as_slice() else { panic!("instance") };
         assert!(children.is_empty());
-        let [Shape::Group { clip: _, filters: _, color: _, children }] = next.layers[0].shapes.as_slice() else { panic!("instance") };
+        let [Shape::Group { children, .. }] = next.layers[0].shapes.as_slice() else { panic!("instance") };
         assert!(!children.is_empty());
     }
 
@@ -2987,6 +3026,7 @@ mod tests {
         ));
         match shape {
             Shape::Instance {
+                blend: _,
                 filters: _,
                 color: _,
                 symbol,

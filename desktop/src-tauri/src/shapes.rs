@@ -554,7 +554,7 @@ mod tests {
             | Shape::Text { x, y, .. } => Point { x: *x, y: *y },
             Shape::Stroke { points, .. } => points[0].clone(),
             Shape::Path { nodes, .. } => nodes[0].point.clone(),
-            Shape::Group { clip: _, filters: _, color: _, children } => anchor(&children[0]),
+            Shape::Group { children, .. } => anchor(&children[0]),
             Shape::Figure { figure } => Point {
                 x: figure.x,
                 y: figure.y,
@@ -681,6 +681,7 @@ mod tests {
         stage.draw(
             &stage.source.clone(),
             Shape::Instance {
+                blend: None,
                 filters: Vec::new(),
                 color: None,
                 symbol: "y1".to_string(),
@@ -699,6 +700,7 @@ mod tests {
         assert_eq!(moved.len(), 1);
         match &moved[0] {
             Shape::Instance {
+                blend: _,
                 filters: _,
                 color: _,
                 symbol,

@@ -67,6 +67,7 @@ fn symbol_name(doc: &Document, name: &str, except: Option<&str>) -> Result<Strin
 
 fn instance(symbol: &str, origin: Point) -> Shape {
     Shape::Instance {
+        blend: None,
         symbol: symbol.into(), name: String::new(), visible: true,
         matrix: Some(Affine { e: origin.x, f: origin.y, ..Affine::default() }),
         first_frame: 0, looping: LoopMode::Loop, color: None, filters: Vec::new(),
@@ -309,7 +310,7 @@ mod tests {
         f.store.place_symbol(&f.doc.id, &ta, &a.layers[0].id, 0, &b.id, Point::default()).unwrap();
         let before = f.store.get(&f.doc.id).unwrap();
         assert!(f.store.place_symbol(&f.doc.id, &tb, &b.layers[0].id, 0, &a.id, Point::default()).is_err());
-        assert!(f.store.draw(&f.doc.id, &tb, &b.layers[0].id, 0, Shape::Group { children: vec![instance(&a.id, Point::default())], clip: None, color: None, filters: vec![] }).is_err());
+        assert!(f.store.draw(&f.doc.id, &tb, &b.layers[0].id, 0, Shape::Group { blend: None, children: vec![instance(&a.id, Point::default())], clip: None, color: None, filters: vec![] }).is_err());
         assert!(f.store.replace_shape(&f.doc.id, &ta, &a.layers[0].id, 0, 0, instance(&a.id, Point::default())).is_err());
         assert_eq!(f.store.get(&f.doc.id).unwrap(), before);
     }

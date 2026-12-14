@@ -839,6 +839,7 @@
       }
       return {
         kind: "Group",
+        blend: a.blend,
         color: mixColorTransform(a.color, b.color, t),
         clip: a.clip,
         filters: mixSymbolFilters(a.filters, b.filters, t),
@@ -1038,6 +1039,7 @@
     if (shape.kind === "Group") {
       return {
         kind: "Group",
+        blend: shape.blend,
         color: shape.color,
         clip: shape.clip?.map((child) => transformShape(child, matrix, sx, sy, rotation)),
         filters: shape.filters,
@@ -1347,7 +1349,7 @@
   function expandShape(shape, elapsed, symbols, book) {
     if (shape.kind === "Group") {
       return [
-        { kind: "Group", color: shape.color, clip: shape.clip ? expandShapes(shape.clip, elapsed, symbols, book) : shape.clip, filters: shape.filters, children: expandShapes(shape.children, elapsed, symbols, book) }
+        { ...shape, clip: shape.clip ? expandShapes(shape.clip, elapsed, symbols, book) : shape.clip, children: expandShapes(shape.children, elapsed, symbols, book) }
       ];
     }
     if (shape.kind === "Figure") {
@@ -1376,12 +1378,14 @@
       elapsed
     );
     const matrix = shape.matrix || IDENTITY_MATRIX;
+    const { children, isolate } = symbolShapes(index, local, symbols, book);
     return [
       {
         kind: "Group",
+        blend: shape.blend || (isolate ? "layer" : undefined),
         color: shape.color,
         filters: shape.filters,
-        children: symbolShapes(index, local, symbols, book).map(function (item) {
+        children: children.map(function (item) {
           const baked = bakeShape(item, matrix);
           return baked ? baked : item;
         })
@@ -1389,19 +1393,25 @@
     ];
   }
 
+  function blendsWithSiblings(shape) {
+    if (shape.kind === "Group") {
+      if (shape.blend) return shape.blend !== "layer";
+      return !shape.clip && !shape.color && !shape.filters?.length && shape.children.some(blendsWithSiblings);
+    }
+    return shape.kind === "Figure" && shape.figure.bones.some((bone) => bone.art.some(blendsWithSiblings));
+  }
+
   function symbolShapes(index, frame, symbols, book) {
     const symbol = symbols[index];
-    if (!symbol) {
-      return [];
-    }
     const key = symbol.id + ":" + frame;
     if (book.has(key)) {
-      return book.get(key).slice();
+      return book.get(key);
     }
-    book.set(key, []);
-    const out = symbolLayers(symbol.layers, frame, 1, symbols, book);
+    book.set(key, { children: [], isolate: false });
+    const children = symbolLayers(symbol.layers, frame, 1, symbols, book);
+    const out = { children, isolate: children.some(blendsWithSiblings) };
     book.set(key, out);
-    return out.slice();
+    return out;
   }
 
   function maskProvider(layers, position) {
@@ -2095,8 +2105,53 @@
     if (closed) ctx.closePath();
   }
 
+  const blendSurfaces = new WeakMap();
+
+  function drawBlendedGroup(ctx, shape, images, stageScale, outlineOnly) {
+    const matrix = ctx.getTransform();
+    const bounds = devicePaintBounds(shape, matrix, ctx, stageScale);
+    if (!bounds) return;
+    const left = Math.max(0, Math.floor(bounds.x));
+    const top = Math.max(0, Math.floor(bounds.y));
+    const width = Math.min(ctx.canvas.width, Math.ceil(bounds.x + bounds.w)) - left;
+    const height = Math.min(ctx.canvas.height, Math.ceil(bounds.y + bounds.h)) - top;
+    if (width <= 0 || height <= 0) return;
+    let surface = blendSurfaces.get(ctx.canvas);
+    if (!surface) {
+      surface = document.createElement("canvas");
+      blendSurfaces.set(ctx.canvas, surface);
+    }
+    if (surface.width !== width) surface.width = width;
+    if (surface.height !== height) surface.height = height;
+    const target = surface.getContext("2d");
+    target.setTransform(1, 0, 0, 1, 0, 0);
+    target.globalAlpha = 1;
+    target.globalCompositeOperation = "source-over";
+    target.clearRect(0, 0, width, height);
+    target.setTransform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e - left, matrix.f - top);
+    drawShape(target, { ...shape, blend: undefined }, images, stageScale, outlineOnly);
+    if (shape.blend === "invert") {
+      target.save();
+      target.setTransform(1, 0, 0, 1, 0, 0);
+      target.globalCompositeOperation = "source-in";
+      target.fillStyle = "#ffffff";
+      target.fillRect(0, 0, width, height);
+      target.restore();
+    }
+    const operations = { add: "lighter", hardlight: "hard-light", invert: "difference", layer: "source-over" };
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = operations[shape.blend] || shape.blend;
+    ctx.drawImage(surface, left, top);
+    ctx.restore();
+  }
+
   function drawShape(ctx, shape, images, stageScale = 1, outlineOnly = false) {
     if (shape.kind === "Group") {
+      if (shape.blend) {
+        drawBlendedGroup(ctx, shape, images, stageScale, outlineOnly);
+        return;
+      }
       if (shape.clip) {
         drawClippedGroup(ctx, shape, images, stageScale, outlineOnly);
         return;

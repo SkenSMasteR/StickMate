@@ -673,6 +673,19 @@ function ShapeNode({
         transform={`matrix(${[inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f].join(" ")})`}>
         <g data-color-content transform={`matrix(${[filterFrame.a, filterFrame.b, filterFrame.c, filterFrame.d, filterFrame.e, filterFrame.f].join(" ")})`}>{children}</g>
       </g> : children}</>;
+    const blend = shape.blend;
+    const blendStyle: CSSProperties = blend === "layer" ? { isolation: "isolate" } : {
+      mixBlendMode: blend === "add" ? "plus-lighter" : blend === "hardlight" ? "hard-light"
+        : blend === "invert" ? "difference" : blend
+    };
+    const art = shape.clip ? <>
+      <defs><mask id={clipId} maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" style={{ maskType: "alpha" }}
+        x={clipBox!.x - 1} y={clipBox!.y - 1} width={clipBox!.w + 2} height={clipBox!.h + 2}>
+        <g ref={clipContent}>{shape.clip.map((child, index) => <ShapeNode key={index} shape={child} uid={`${uid}-mask-${index}`}
+          interactive={false} cursor={cursor} selected={false} onDown={() => undefined} outlineOnly strokeMatrix={strokeMatrix} />)}</g>
+      </mask></defs>
+      <g mask={`url(#${clipId})`}>{content}</g>
+    </> : content;
     return (
       <g
         data-group
@@ -692,14 +705,9 @@ function ShapeNode({
             strokeWidth={12}
           />
         )}
-        {shape.clip ? <>
-          <defs><mask id={clipId} maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" style={{ maskType: "alpha" }}
-            x={clipBox!.x - 1} y={clipBox!.y - 1} width={clipBox!.w + 2} height={clipBox!.h + 2}>
-            <g ref={clipContent}>{shape.clip.map((child, index) => <ShapeNode key={index} shape={child} uid={`${uid}-mask-${index}`}
-              interactive={false} cursor={cursor} selected={false} onDown={() => undefined} outlineOnly strokeMatrix={strokeMatrix} />)}</g>
-          </mask></defs>
-          <g mask={`url(#${clipId})`}>{content}</g>
-        </> : content}
+        {blend ? <g data-symbol-blend={blend} style={blendStyle}>
+          {blend === "invert" ? <g style={{ filter: "brightness(0) invert(1)" }}>{art}</g> : art}
+        </g> : art}
         {outline}
       </g>
     );

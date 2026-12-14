@@ -738,6 +738,7 @@ export function transformShape(
   if (shape.kind === "Group") {
     return {
       kind: "Group",
+      blend: shape.blend,
       color: shape.color,
       clip: shape.clip?.map((child) => transformShape(child, matrix, sx, sy, rotation)),
       filters: shape.filters,
@@ -1664,6 +1665,7 @@ export function curvedEllipse(shape: Shape, rotation: number): Shape {
   if (shape.kind === "Group") {
     return {
       kind: "Group",
+      blend: shape.blend,
       color: shape.color,
       clip: shape.clip?.map((child) => curvedEllipse(child, rotation)),
       filters: shape.filters,
@@ -1831,16 +1833,26 @@ function expandShape(
     elapsed
   );
   const matrix = shape.matrix ?? { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  const children = symbolShapes(index, local, symbols, book);
   return [
     {
       kind: "Group",
+      blend: shape.blend ?? (children.some(blendsWithSiblings) ? "layer" : undefined),
       color: shape.color,
       filters: shape.filters,
-      children: symbolShapes(index, local, symbols, book).map(
+      children: children.map(
         (item) => bakeShape(item, matrix) ?? item
       )
     }
   ];
+}
+
+function blendsWithSiblings(shape: Shape): boolean {
+  if (shape.kind === "Group") {
+    if (shape.blend) return shape.blend !== "layer";
+    return !shape.clip && !shape.color && !shape.filters?.length && shape.children.some(blendsWithSiblings);
+  }
+  return shape.kind === "Figure" && shape.figure.bones.some((bone) => bone.art.some(blendsWithSiblings));
 }
 
 function symbolShapes(

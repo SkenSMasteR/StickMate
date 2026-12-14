@@ -146,10 +146,11 @@ export type Shape =
       width: number;
       gradient?: Gradient | null;
     }
-  | { kind: "Group"; children: Shape[]; clip?: Shape[] | null; color?: ColorTransform | null; filters?: SymbolFilter[] }
+  | { kind: "Group"; children: Shape[]; clip?: Shape[] | null; color?: ColorTransform | null; filters?: SymbolFilter[]; blend?: SymbolBlend }
   | { kind: "Figure"; figure: Figure }
   | {
       kind: "Instance";
+      blend?: SymbolBlend;
       symbol: string;
       name: string;
       matrix?: Affine | null;
@@ -1080,6 +1081,8 @@ export interface StrokeStyle {
   matrix: Affine;
   widths: WidthMarker[];
 }
+
+export type SymbolBlend = "add" | "darken" | "difference" | "hardlight" | "invert" | "layer" | "lighten" | "multiply" | "overlay" | "screen";
 
 export type Blend =
   | "normal"

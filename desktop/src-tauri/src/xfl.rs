@@ -3,7 +3,7 @@ use std::f64::consts::TAU;
 
 use crate::document::{
     polygon_vertices, shape_gradient, text_block_height, text_block_width, text_lines, Affine,
-    ColorTransform, Document, Easing, Gradient, Keyframe, Layer, LoopMode, Point, Scene, Shape, Symbol, SymbolFilter, SymbolFilterKind, SymbolKind,
+    ColorTransform, Document, Easing, Gradient, Keyframe, Layer, LoopMode, Point, Scene, Shape, Symbol, SymbolBlend, SymbolFilter, SymbolFilterKind, SymbolKind,
     Transform, TextAlign,
 };
 use crate::path::PathNode;
@@ -70,6 +70,7 @@ pub struct XflSymbol {
 }
 
 pub struct XflInstance {
+    pub blend: Option<SymbolBlend>,
     pub color: Option<ColorTransform>,
     pub filters: Vec<SymbolFilter>,
     pub item: String,
@@ -884,6 +885,7 @@ fn push_elements(
                 }));
             }
             Shape::Instance {
+                blend,
                 symbol,
                 name,
                 matrix: local,
@@ -901,6 +903,7 @@ fn push_elements(
                     .map_or_else(|| *matrix, |inner| compose(matrix, inner));
                 let (item_name, kind, label) = (item.name.clone(), item.kind, name.clone());
                 out.push(Element::Instance(XflInstance {
+                    blend: *blend,
                     color: color.clone(),
                     filters: filters.clone(),
                     item: item_name,
@@ -1593,6 +1596,9 @@ fn instance_xml(instance: &XflInstance, indent: &str) -> String {
     if !instance.visible {
         flags.push_str(" isVisible=\"false\"");
     }
+    if let Some(blend) = instance.blend {
+        flags.push_str(&format!(" blendMode=\"{}\"", blend.name()));
+    }
     if instance.first_frame > 0 {
         flags.push_str(&format!(" firstFrame=\"{}\"", instance.first_frame));
     }
@@ -2097,12 +2103,12 @@ mod tests {
     #[test]
     fn nested_groups_keep_member_order_placement_and_tween_on_round_trip() {
         let source = crate::media::data_url("png", &png(20, 10));
-        let group = Shape::Group { clip: None,
+        let group = Shape::Group { blend: None, clip: None,
             filters: Vec::new(),
             color: None,
             children: vec![
                 rect(0.0, 0.0, 2.0, 2.0),
-                Shape::Group { clip: None,
+                Shape::Group { blend: None, clip: None,
                     filters: Vec::new(),
                     color: None,
                     children: vec![
@@ -2126,10 +2132,10 @@ mod tests {
         let keys = &imported.doc.scenes[0].layers[0].keys;
         assert!(keys[0].tween);
         assert_eq!(keys[1].frame, 5);
-        let [Shape::Group { clip: _, filters: _, color: _, children }] = keys[0].shapes.as_slice() else {
+        let [Shape::Group { children, .. }] = keys[0].shapes.as_slice() else {
             panic!("expected one group on the keyframe");
         };
-        let [Shape::Path { nodes, .. }, Shape::Group { clip: _, filters: _, color: _, children }] = children.as_slice() else {
+        let [Shape::Path { nodes, .. }, Shape::Group { children, .. }] = children.as_slice() else {
             panic!("expected a path followed by a nested group");
         };
         assert_eq!(nodes[0].point.x, 10.0);
